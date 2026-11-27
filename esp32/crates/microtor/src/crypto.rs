@@ -314,6 +314,27 @@ pub fn hs_service_open_intro(
     header: &[u8],
     rest: &[u8],
 ) -> Result<IntroOpened, Error> {
+    hs_service_open_intro_any(
+        enc_secret,
+        enc_public,
+        auth_key,
+        std::slice::from_ref(subcred),
+        header,
+        rest,
+    )
+}
+
+/// [`hs_service_open_intro`] for a service that cannot tell which of its time periods the
+/// client used: the curve operation is done once and each subcredential is tried on its
+/// result.
+pub fn hs_service_open_intro_any(
+    enc_secret: &StaticSecret,
+    enc_public: &[u8; 32],
+    auth_key: &[u8; 32],
+    subcreds: &[[u8; 32]],
+    header: &[u8],
+    rest: &[u8],
+) -> Result<IntroOpened, Error> {
     if rest.len() < 32 + 32 {
         return Err(Error::Proto("short introduce2"));
     }
@@ -323,12 +344,15 @@ pub fn hs_service_open_intro(
     if !dh.was_contributory() {
         return Err(Error::Proto("introduce2: degenerate key"));
     }
-    let (enc_key, mac_key) =
-        hs_intro_keys(dh.as_bytes(), auth_key, &client_pk, enc_public, subcred);
-    let expected = hs_mac(&mac_key, &[header, &client_pk, ciphertext]);
-    if !ct_eq(&expected, mac) {
-        return Err(Error::Proto("introduce2: bad mac"));
-    }
+    let enc_key = subcreds
+        .iter()
+        .find_map(|subcred| {
+            let (enc_key, mac_key) =
+                hs_intro_keys(dh.as_bytes(), auth_key, &client_pk, enc_public, subcred);
+            let expected = hs_mac(&mac_key, &[header, &client_pk, ciphertext]);
+            ct_eq(&expected, mac).then_some(enc_key)
+        })
+        .ok_or(Error::Proto("introduce2: bad mac"))?;
     let mut plaintext = ciphertext.to_vec();
     aes256_ctr_apply(&enc_key, &[0u8; 16], &mut plaintext);
     Ok(IntroOpened {
@@ -545,6 +569,26 @@ pub fn x25519_keypair() -> (StaticSecret, [u8; 32]) {
     (secret, public)
 }
 
+/// Time one key generation and one shared-secret computation, averaged over `rounds`. A
+/// circuit handshake is one of the first and two of the second, so on a small processor
+/// these two figures say what a circuit costs.
+pub fn x25519_timing(rounds: u32) -> (std::time::Duration, std::time::Duration) {
+    let rounds = rounds.max(1);
+    let (peer, _) = x25519_keypair();
+    let peer = PublicKey::from(&peer);
+    let started = std::time::Instant::now();
+    let mut secret = StaticSecret::from(rand_array::<32>());
+    for _ in 0..rounds {
+        secret = x25519_keypair().0;
+    }
+    let keygen = started.elapsed() / rounds;
+    let started = std::time::Instant::now();
+    for _ in 0..rounds {
+        std::hint::black_box(secret.diffie_hellman(&peer));
+    }
+    (keygen, started.elapsed() / rounds)
+}
+
 // ---------------------------------------------------------------------------------------------
 // RSA signature opening for directory documents
 
@@ -659,6 +703,29 @@ mod tests {
             &opened.plaintext[..20],
             &hex_decode("6BD364C12638DD5C3BE23D76ACA05B04E6CE932C").unwrap()[..]
         );
+        // A service with two live time periods finds the right one, in either position.
+        let other = [7u8; 32];
+        for subcreds in [[other, subcred], [subcred, other]] {
+            let any = hs_service_open_intro_any(
+                &enc_secret,
+                &enc_public,
+                &auth_key,
+                &subcreds,
+                header,
+                rest,
+            )
+            .unwrap();
+            assert_eq!(any.plaintext, opened.plaintext);
+        }
+        assert!(hs_service_open_intro_any(
+            &enc_secret,
+            &enc_public,
+            &auth_key,
+            &[other],
+            header,
+            rest
+        )
+        .is_err());
         let y = StaticSecret::from(h32(
             "68CB5188CA0CD7924250404FAB54EE1392D3D2B9C049A2E446513875952F8F55",
         ));

@@ -22,10 +22,12 @@ client (`shadenet` 0.7.5, embedded Arti):
 | Listed in the public canopy | both Sepolia Elders answered `staked=true`; the signed directory carries the board's entry; the client verifies that directory |
 | Double-spend of one proof slot | refused `over-spend-slashed`; the board recovered the secret, signed and sent the slash; confirmed on Sepolia (`0xcc3ee338…da55f4`) |
 | RLN Groth16 proof check on the board (parse + pairing) | 1.1 s |
-| Boot to published onion service | 66 to 239 s (the consensus download is most of it) |
+| Boot to published onion service | 56 to 57 s (140 to 239 s before Wi-Fi power save was turned off) |
+| Time for a stock Tor client to connect, new rendezvous each time | median 2.1 s, 1.6 to 2.8 s over 13 tries; a desktop node on the same network measured 1.5 to 1.8 s median |
+| Rendezvous on the board, introduction received to joined | 0.35 to 0.8 s (1.2 to 1.4 s before the spare circuit) |
 | Tor consensus verified on the board | 9 of 9 directory-authority signatures, 9,600 relays |
 | 1 MB download through the board | about 60 KB/s |
-| Free heap while serving / lowest seen | 91 to 104 KB, flat over an 18 minute run with seven session books / 26 KB during boot, 10 KB during a slash |
+| Free heap idle / with four rendezvous circuits held open / lowest during boot | about 105 KB / 64 KB, largest block 43 KB / 29 KB |
 | Firmware image | 1.88 MB, 72 % of the 2.5 MB app partition |
 
 The same crates run on a desktop (`crates/host`), where the onion service was also reached by a
@@ -62,6 +64,18 @@ benchmarks of the verifier.
   two.
 - **Heavy jobs take turns.** A directory refresh, a descriptor build or fetch, an HTTPS
   request and a proof check never overlap.
+- **Wi-Fi power save is off.** The ESP-IDF default lets the access point hold every packet
+  for the station until its next DTIM beacon (205 ms here). Each circuit round trip cost
+  about 330 ms with it on, the consensus download took 35 s or more instead of 13 s, and
+  boot to reachable took two to four minutes instead of one.
+- **One circuit is built ahead of time.** A curve operation takes 22 ms on this chip and a
+  circuit needs nine, plus three round trips. A two-hop spare is kept ready, so meeting a
+  client at its rendezvous point is one handshake and one round trip.
+- **Idle connections give way.** A rendezvous build stuck on an unresponsive relay is
+  abandoned after a few seconds and tried another way. When all rendezvous slots are taken,
+  a circuit with no stream for 5 s is closed for the new client instead of the new client
+  being dropped. When a proof check cannot get its 32 KB stack, idle circuits and the spare
+  are closed to make room. A relay hop's cipher state is 1,120 bytes, not 1,872.
 - **Background jobs take turns too.** A directory refresh, a descriptor publish (its uploads
   included), an announce to an Elder and an HTTPS request each hold tens of kilobytes for
   seconds. One runs at a time; a proof check does not queue behind them. Before this, a
@@ -188,7 +202,7 @@ Implemented:
 ## Known weak spots
 
 - **Memory is the tight resource.** Free heap has been seen as low as 10 KB (during a
-  slash, before background jobs took turns; not measured since) and 26 KB (during boot). An
+  slash, before background jobs took turns; not measured since) and 29 KB (during boot). An
   allocation failure restarts the node, which costs a few minutes of reachability. Three
   busy tunnels at once have not been tried.
 - **No long soak.** The longest continuous run so far is tens of minutes, not days; the

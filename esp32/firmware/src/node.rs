@@ -227,6 +227,13 @@ pub fn run(mut platform: Platform) -> Result<()> {
     let started = Instant::now();
     let node =
         Node::new(service.clone(), config).map_err(|e| anyhow!("node configuration: {e}"))?;
+    let (keygen, shared) = microtor::crypto::x25519_timing(4);
+    println!(
+        "NODE x25519_keygen_us={} x25519_shared_us={} hop_state_bytes={}",
+        keygen.as_micros(),
+        shared.as_micros(),
+        microtor::cell::HOP_STATE_BYTES
+    );
     println!(
         "NODE onion={} epoch_seconds={} roots={} members={} artifact={} key_prepare_ms={}",
         service.onion(),

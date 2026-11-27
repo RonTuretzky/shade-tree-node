@@ -5,7 +5,7 @@
 //! rendezvous point it named. Streams the client opens are handed to the application through
 //! [`OnionService::accept`].
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::rc::Rc;
@@ -17,7 +17,7 @@ use x25519_dalek::StaticSecret;
 use crate::cell::{end_reason, relay};
 use crate::circuit::{Circuit, PendingStream, RelayInfo, Stream};
 use crate::crypto::{
-    aes256_ctr_apply, ed_blind_public, hs_mac, hs_service_open_intro, hs_service_rendezvous,
+    aes256_ctr_apply, ed_blind_public, hs_mac, hs_service_open_intro_any, hs_service_rendezvous,
     rand_array, rand_u32, x25519_keypair, EdExpanded, HsNtorClient,
 };
 use crate::dir::{dir_get, dir_post, ConsensusMeta};
@@ -33,6 +33,17 @@ use crate::{Error, Result};
 
 /// Rendezvous circuits torn down after this long with no stream open.
 const REND_IDLE: Duration = Duration::from_secs(60);
+/// When every rendezvous slot is taken, one that has had no stream for this long gives way
+/// to a new introduction. A client opens its stream within a round trip of the rendezvous,
+/// so a circuit this quiet is one its client is merely keeping around.
+const REND_EVICT_AFTER: Duration = Duration::from_secs(5);
+/// Bounds on reaching the rendezvous point. A client stops waiting after some seconds, so a
+/// build stuck on one unresponsive relay is abandoned and tried through another.
+const REND_EXTEND_TIMEOUT: Duration = Duration::from_secs(4);
+const REND_BUILD_TIMEOUT: Duration = Duration::from_secs(6);
+const REND_BUILD_ATTEMPTS: usize = 2;
+/// After memory was asked back, how long before a spare circuit is built again.
+const SPARE_PAUSE: Duration = Duration::from_secs(20);
 /// Descriptors are valid for three hours on the directories; refresh well inside that.
 const REPUBLISH_EVERY: Duration = Duration::from_secs(75 * 60);
 const INTRO_REPLAY_WINDOW: usize = 64;
@@ -79,11 +90,22 @@ pub struct ServiceStats {
     pub introductions: u64,
     pub rendezvous_ok: u64,
     pub rendezvous_failed: u64,
+    /// Idle rendezvous circuits closed to make room for a new introduction.
+    pub rendezvous_evicted: u64,
     pub streams: u64,
     pub publishes: u64,
     pub uploads_ok: u64,
     pub uploads_failed: u64,
     pub refreshes: u64,
+}
+
+/// One rendezvous in progress or joined, as the slot accounting sees it.
+struct RendSlot {
+    joined: Cell<bool>,
+    busy: Cell<bool>,
+    idle_since: Cell<Instant>,
+    /// Told to close: its slot has already been given to a newer introduction.
+    evicted: Cell<bool>,
 }
 
 struct State {
@@ -98,6 +120,7 @@ struct State {
     last_publish: Option<Instant>,
     incoming: VecDeque<PendingStream>,
     rendezvous: usize,
+    rend_slots: Vec<Rc<RendSlot>>,
     seen_cookies: VecDeque<[u8; 20]>,
     stats: ServiceStats,
     /// At least one descriptor upload has succeeded since the last change.
@@ -145,6 +168,7 @@ impl OnionService {
                 last_publish: None,
                 incoming: VecDeque::new(),
                 rendezvous: 0,
+                rend_slots: Vec::new(),
                 seen_cookies: VecDeque::new(),
                 stats: ServiceStats::default(),
                 reachable: false,
@@ -171,6 +195,27 @@ impl OnionService {
     /// True once a descriptor naming live introduction points has been uploaded.
     pub fn is_published(&self) -> bool {
         self.state.borrow().reachable
+    }
+
+    /// Give memory back when the application cannot get what it needs: close the rendezvous
+    /// circuits no stream is using and let go of the spare circuit for a while. Returns how
+    /// many circuits were told to close; they are gone within a second.
+    pub fn shed_idle(&self) -> usize {
+        self.tor.release_spare(SPARE_PAUSE);
+        let mut s = self.state.borrow_mut();
+        let quiet: Vec<Rc<RendSlot>> = s
+            .rend_slots
+            .iter()
+            .filter(|r| r.joined.get() && !r.busy.get() && !r.evicted.get())
+            .filter(|r| r.idle_since.get().elapsed() >= Duration::from_secs(1))
+            .cloned()
+            .collect();
+        for slot in &quiet {
+            slot.evicted.set(true);
+            s.rendezvous -= 1;
+            s.stats.rendezvous_evicted += 1;
+        }
+        quiet.len()
     }
 
     pub fn intro_count(&self) -> usize {
@@ -268,6 +313,7 @@ impl OnionService {
             attempt += 1;
         }
         log::info!("onion service {} starting", self.onion());
+        self.tor.keep_spare();
         for slot in 0..self.config.intro_points {
             let svc = self.clone();
             spawn(async move { svc.intro_task(slot).await });
@@ -384,10 +430,11 @@ impl OnionService {
                 continue;
             }
             log::info!("introduction received at point {slot}");
+            let received = Instant::now();
             let svc = self.clone();
             let keys = keys.clone();
             spawn(async move {
-                if let Err(e) = svc.rendezvous(&keys.0, &keys.1, msg.data).await {
+                if let Err(e) = svc.rendezvous(&keys.0, &keys.1, msg.data, received).await {
                     log::info!("rendezvous failed: {e}");
                     svc.state.borrow_mut().stats.rendezvous_failed += 1;
                 }
@@ -400,6 +447,7 @@ impl OnionService {
         enc_secret: &StaticSecret,
         intro: &IntroInfo,
         body: Vec<u8>,
+        received: Instant,
     ) -> Result<()> {
         // LEGACY_KEY_ID (20) | AUTH_KEY_TYPE (1) | AUTH_KEY_LEN (2) | AUTH_KEY | N_EXT | exts
         let bad = Error::Proto("malformed introduce2");
@@ -424,20 +472,15 @@ impl OnionService {
             .iter()
             .map(|p| p.subcred)
             .collect();
-        let opened = subcreds
-            .iter()
-            .find_map(|subcred| {
-                hs_service_open_intro(
-                    enc_secret,
-                    &intro.enc_key,
-                    &intro.auth_key,
-                    subcred,
-                    header,
-                    rest,
-                )
-                .ok()
-            })
-            .ok_or(Error::Proto("introduce2 did not authenticate"))?;
+        let opened = hs_service_open_intro_any(
+            enc_secret,
+            &intro.enc_key,
+            &intro.auth_key,
+            &subcreds,
+            header,
+            rest,
+        )
+        .map_err(|_| Error::Proto("introduce2 did not authenticate"))?;
 
         // RENDEZVOUS_COOKIE (20) | N_EXT | exts | ONION_KEY_TYPE | LEN (2) | KEY | link specifiers
         let p = &opened.plaintext;
@@ -470,15 +513,65 @@ impl OnionService {
             }
             s.seen_cookies.push_back(cookie);
             if s.rendezvous >= self.config.max_rendezvous {
-                return Err(Error::Unavailable("too many rendezvous circuits"));
+                // Full: the circuit that has been quiet longest makes room, if one has been
+                // quiet long enough to be a leftover.
+                let quiet = s
+                    .rend_slots
+                    .iter()
+                    .filter(|r| r.joined.get() && !r.busy.get() && !r.evicted.get())
+                    .filter(|r| r.idle_since.get().elapsed() >= REND_EVICT_AFTER)
+                    .min_by_key(|r| r.idle_since.get())
+                    .cloned();
+                let Some(quiet) = quiet else {
+                    return Err(Error::Unavailable("too many rendezvous circuits"));
+                };
+                quiet.evicted.set(true);
+                s.rendezvous -= 1;
+                s.stats.rendezvous_evicted += 1;
             }
             s.rendezvous += 1;
         }
+        let slot = Rc::new(RendSlot {
+            joined: Cell::new(false),
+            busy: Cell::new(false),
+            idle_since: Cell::new(Instant::now()),
+            evicted: Cell::new(false),
+        });
+        self.state.borrow_mut().rend_slots.push(slot.clone());
         let result = self
-            .serve_rendezvous(&opened, intro, cookie, &rend_point)
+            .serve_rendezvous(&opened, intro, cookie, &rend_point, &slot, received)
             .await;
-        self.state.borrow_mut().rendezvous -= 1;
+        let mut s = self.state.borrow_mut();
+        s.rend_slots.retain(|r| !Rc::ptr_eq(r, &slot));
+        if !slot.evicted.get() {
+            s.rendezvous -= 1;
+        }
         result
+    }
+
+    /// A circuit to the rendezvous point: the spare if there is one, else built from
+    /// scratch, each try bounded and through a different middle relay.
+    async fn rendezvous_circuit(&self, rend_point: &RelayInfo) -> Result<(Circuit, &'static str)> {
+        match self.tor.spare_to(rend_point, REND_EXTEND_TIMEOUT).await {
+            Some(Ok(circ)) => return Ok((circ, "spare")),
+            Some(Err(e)) => log::debug!("spare circuit to the rendezvous point failed ({e})"),
+            None => {}
+        }
+        let mut last = Error::Unavailable("no rendezvous circuit");
+        for _ in 0..REND_BUILD_ATTEMPTS {
+            match self
+                .tor
+                .circuit_to_within(rend_point, REND_BUILD_TIMEOUT)
+                .await
+            {
+                Ok(circ) => return Ok((circ, "fresh")),
+                Err(e) => {
+                    log::debug!("rendezvous circuit failed ({e}); retrying");
+                    last = e;
+                }
+            }
+        }
+        Err(last)
     }
 
     async fn serve_rendezvous(
@@ -487,17 +580,13 @@ impl OnionService {
         intro: &IntroInfo,
         cookie: [u8; 20],
         rend_point: &RelayInfo,
+        slot: &RendSlot,
+        received: Instant,
     ) -> Result<()> {
-        let started = Instant::now();
+        let opened_after = received.elapsed();
         let (reply, keys) = hs_service_rendezvous(opened, &intro.enc_key, &intro.auth_key)?;
-        // One retry through a different middle relay.
-        let circ = match self.tor.circuit_to(rend_point).await {
-            Ok(circ) => circ,
-            Err(e) => {
-                log::debug!("rendezvous circuit failed ({e}); retrying");
-                self.tor.circuit_to(rend_point).await?
-            }
-        };
+        let keyed_after = received.elapsed();
+        let (circ, how) = self.rendezvous_circuit(rend_point).await?;
         let mut body = [0u8; 20 + 64];
         body[..20].copy_from_slice(&cookie);
         body[20..].copy_from_slice(&reply);
@@ -505,17 +594,27 @@ impl OnionService {
         circ.add_onion_hop(&keys, true)?;
         self.state.borrow_mut().stats.rendezvous_ok += 1;
         log::info!(
-            "rendezvous joined at {} in {:?}",
+            "rendezvous joined at {} in {:?} ({how} circuit; introduction opened in {:?}, keys in {:?})",
             rend_point.addr,
-            started.elapsed()
+            received.elapsed(),
+            opened_after,
+            keyed_after - opened_after
         );
+        slot.idle_since.set(Instant::now());
+        slot.joined.set(true);
 
         let mut idle_since = Instant::now();
         loop {
-            let next = timeout(Duration::from_secs(5), "begin", circ.next_begin()).await;
+            if slot.evicted.get() {
+                log::debug!("idle rendezvous circuit closed to make room");
+                return Ok(());
+            }
+            let next = timeout(Duration::from_secs(1), "begin", circ.next_begin()).await;
             match next {
                 Ok(pending) => {
                     idle_since = Instant::now();
+                    slot.busy.set(true);
+                    slot.idle_since.set(idle_since);
                     let mut s = self.state.borrow_mut();
                     s.stats.streams += 1;
                     if s.incoming.len() >= self.config.accept_backlog {
@@ -526,8 +625,11 @@ impl OnionService {
                     }
                 }
                 Err(Error::Timeout(_)) => {
-                    if circ.stream_count() > 0 {
+                    let busy = circ.stream_count() > 0;
+                    slot.busy.set(busy);
+                    if busy {
                         idle_since = Instant::now();
+                        slot.idle_since.set(idle_since);
                     } else if idle_since.elapsed() > REND_IDLE {
                         return Ok(());
                     }

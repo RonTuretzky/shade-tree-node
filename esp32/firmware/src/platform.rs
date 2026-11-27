@@ -310,6 +310,11 @@ impl WifiStation {
             ..Default::default()
         }))?;
         wifi.start().context("wifi start")?;
+        // The default is modem sleep, where the access point holds every packet for the
+        // station until its next DTIM beacon (205 ms on the network this was measured on).
+        // A node answers requests all day and is not on a battery; each circuit round trip
+        // was costing about 330 ms with it on.
+        sys::esp!(unsafe { sys::esp_wifi_set_ps(sys::wifi_ps_type_t_WIFI_PS_NONE) })?;
         Ok(Self { wifi })
     }
 

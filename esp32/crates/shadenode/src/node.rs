@@ -478,11 +478,17 @@ impl Node {
         &self,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, String> {
+        // No room for the stack: connections nobody is using give theirs back.
+        let relieve = || {
+            let closed = self.service.shed_idle();
+            log::info!("short of memory for a job: closing {closed} idle rendezvous circuits");
+        };
         run_on_thread(
             self.config.spawn,
             "heavy",
             self.config.verify_stack,
             self.config.spawn_patience,
+            &relieve,
             work,
         )
         .await

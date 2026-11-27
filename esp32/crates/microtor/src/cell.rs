@@ -135,12 +135,14 @@ pub fn parse_relay(payload: &[u8; PAYLOAD_LEN]) -> Option<(u8, u16, &[u8])> {
     ))
 }
 
-// Inline on purpose: a hop's state is touched for every cell, and boxing the larger variant
-// would add a heap allocation per hop on a device that has none to spare.
+// The larger variant is boxed so a relay hop (three of every circuit's hops) is not sized
+// for the onion hop's AES-256 and SHA3 state: that is 2.5 KB less per circuit, for four
+// small allocations on the one hop of a rendezvous circuit that needs them. The common
+// variant stays inline: it is touched for every cell.
 #[allow(clippy::large_enum_variant)]
 enum Cipher {
     Aes128(Aes128Ctr),
-    Aes256(Aes256Ctr),
+    Aes256(Box<Aes256Ctr>),
 }
 
 impl Cipher {
@@ -152,12 +154,11 @@ impl Cipher {
     }
 }
 
-// Inline for the same reason as `Cipher`.
-#[allow(clippy::large_enum_variant)]
+// Boxed for the same reason as `Cipher`.
 #[derive(Clone)]
 enum Running {
     Sha1(Sha1),
-    Sha3(Sha3_256),
+    Sha3(Box<Sha3_256>),
 }
 
 impl Running {
@@ -174,11 +175,14 @@ impl Running {
         let mut out = [0u8; 20];
         match self {
             Running::Sha1(h) => out.copy_from_slice(&h.clone().finalize()),
-            Running::Sha3(h) => out.copy_from_slice(&h.clone().finalize()[..20]),
+            Running::Sha3(h) => out.copy_from_slice(&(**h).clone().finalize()[..20]),
         }
         out
     }
 }
+
+/// Bytes of state a circuit holds per relay hop.
+pub const HOP_STATE_BYTES: usize = core::mem::size_of::<HopCrypto>();
 
 /// One hop's send and receive state.
 pub struct HopCrypto {
@@ -222,10 +226,10 @@ impl HopCrypto {
             (kf, kb, df, db)
         };
         Self {
-            send_cipher: Cipher::Aes256(send_cipher),
-            recv_cipher: Cipher::Aes256(recv_cipher),
-            send_digest: Running::Sha3(send_digest),
-            recv_digest: Running::Sha3(recv_digest),
+            send_cipher: Cipher::Aes256(Box::new(send_cipher)),
+            recv_cipher: Cipher::Aes256(Box::new(recv_cipher)),
+            send_digest: Running::Sha3(Box::new(send_digest)),
+            recv_digest: Running::Sha3(Box::new(recv_digest)),
             kh: [0u8; 20],
         }
     }

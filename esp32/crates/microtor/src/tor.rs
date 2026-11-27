@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::bootstrap_data::{AUTHORITIES, FALLBACKS};
 use crate::circuit::{connect_link, Circuit, Core, RelayInfo, Shared};
@@ -12,12 +12,24 @@ use crate::dir::{AuthCert, ConsensusMeta};
 use crate::netdir::{
     clock_is_plausible, fetch_certs, fetch_netdir, set_clock, NetDir, RingQuery, Scratch,
 };
-use crate::rt::timeout;
+use crate::rt::{sleep, spawn, timeout};
 use crate::{Error, Result};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const BUILD_TIMEOUT: Duration = Duration::from_secs(60);
 const BOOTSTRAP_ATTEMPTS: usize = 16;
+/// A spare circuit is replaced after this long, used or not.
+const SPARE_MAX_AGE: Duration = Duration::from_secs(10 * 60);
+const SPARE_BUILD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A two-hop circuit built ahead of time: guard and a middle relay, waiting for its last hop.
+struct Spare {
+    circ: Circuit,
+    link: usize,
+    guard: [u8; 20],
+    middle: [u8; 20],
+    built: Instant,
+}
 
 struct Guard {
     link: usize,
@@ -34,6 +46,10 @@ struct Inner {
     ring: Vec<([u8; 32], Vec<RelayInfo>)>,
     /// Our address as relays report it.
     observed_addr: Option<Ipv4Addr>,
+    spare: Option<Spare>,
+    keeping_spare: bool,
+    /// No spare circuit is built before this (set when its memory was asked back).
+    spare_after: Option<Instant>,
 }
 
 /// A handle to the client; cheap to clone, single-threaded.
@@ -57,6 +73,9 @@ impl Tor {
                 guard_seed,
                 ring: Vec::new(),
                 observed_addr: None,
+                spare: None,
+                keeping_spare: false,
+                spare_after: None,
             })),
         }
     }
@@ -249,16 +268,113 @@ impl Tor {
 
     /// A three-hop circuit ending at `target`: guard, a random middle, target.
     pub async fn circuit_to(&self, target: &RelayInfo) -> Result<Circuit> {
+        self.circuit_to_within(target, BUILD_TIMEOUT).await
+    }
+
+    /// [`Tor::circuit_to`] with the caller's bound on the whole build. A relay that does not
+    /// answer an extend otherwise holds the build for the full step timeout.
+    pub async fn circuit_to_within(&self, target: &RelayInfo, limit: Duration) -> Result<Circuit> {
         let (link, guard) = self.ensure_guard()?;
         let netdir = self.netdir()?;
         let middle = netdir.pick(&[&guard, target])?;
         let path = [guard, middle, target.clone()];
         timeout(
-            BUILD_TIMEOUT,
+            limit,
             "circuit build",
             Circuit::build(&self.core, link, &path),
         )
         .await
+    }
+
+    /// Keep one two-hop circuit built ahead of time, for [`Tor::spare_to`]. Each handshake
+    /// is three curve operations, which is most of what a circuit costs on a small
+    /// processor; with two hops already done, reaching a relay named by a peer takes one
+    /// handshake instead of three. Costs one idle circuit of memory. Call once.
+    pub fn keep_spare(&self) {
+        if std::mem::replace(&mut self.inner.borrow_mut().keeping_spare, true) {
+            return;
+        }
+        let tor = self.clone();
+        spawn(async move {
+            loop {
+                sleep(Duration::from_millis(500)).await;
+                let paused = tor
+                    .inner
+                    .borrow()
+                    .spare_after
+                    .is_some_and(|t| Instant::now() < t);
+                if paused {
+                    continue;
+                }
+                let Some((link, guard)) = tor.guard_alive() else {
+                    tor.inner.borrow_mut().spare = None;
+                    continue;
+                };
+                let fresh = tor.inner.borrow().spare.as_ref().is_some_and(|s| {
+                    s.link == link && s.built.elapsed() < SPARE_MAX_AGE && s.circ.check().is_ok()
+                });
+                if fresh {
+                    continue;
+                }
+                tor.inner.borrow_mut().spare = None;
+                let Ok(netdir) = tor.netdir() else { continue };
+                let Ok(middle) = netdir.pick(&[&guard]) else {
+                    continue;
+                };
+                let path = [guard, middle];
+                let built = timeout(
+                    SPARE_BUILD_TIMEOUT,
+                    "spare circuit",
+                    Circuit::build(&tor.core, link, &path),
+                )
+                .await;
+                match built {
+                    Ok(circ) => {
+                        tor.inner.borrow_mut().spare = Some(Spare {
+                            circ,
+                            link,
+                            guard: path[0].rsa_id,
+                            middle: path[1].rsa_id,
+                            built: Instant::now(),
+                        });
+                    }
+                    Err(e) => {
+                        log::debug!("spare circuit: {e}");
+                        sleep(Duration::from_secs(5)).await;
+                    }
+                }
+            }
+        });
+    }
+
+    /// Give the spare circuit's memory back and build no other for `pause`.
+    pub fn release_spare(&self, pause: Duration) {
+        let mut inner = self.inner.borrow_mut();
+        inner.spare = None;
+        inner.spare_after = Some(Instant::now() + pause);
+    }
+
+    /// Finish the spare circuit at `target`. `None` when there is no spare to use (none
+    /// built yet, or `target` is already on it); the caller then builds a circuit as usual.
+    pub async fn spare_to(&self, target: &RelayInfo, limit: Duration) -> Option<Result<Circuit>> {
+        let spare = {
+            let mut inner = self.inner.borrow_mut();
+            let usable = inner.spare.as_ref().is_some_and(|s| {
+                s.guard != target.rsa_id && s.middle != target.rsa_id && s.circ.check().is_ok()
+            });
+            if !usable {
+                return None;
+            }
+            inner.spare.take()?
+        };
+        let circ = spare.circ;
+        Some(
+            timeout(limit, "circuit extend", async {
+                circ.extend(target).await?;
+                Ok(circ)
+            })
+            .await,
+        )
     }
 
     /// A random relay from the pool, for an introduction or rendezvous point.

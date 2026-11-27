@@ -64,12 +64,14 @@ impl<T> Pending<T> {
 ///
 /// The thread's stack is one large allocation, and on a fragmented heap it can fail while
 /// plenty of memory is free in smaller pieces. Other jobs finish and free memory all the
-/// time, so a failed start is retried for up to `patience` before it is reported.
+/// time, so a failed start is retried for up to `patience` before it is reported. `relieve`
+/// is called after each failed start, to let the caller give memory back.
 pub async fn run_on_thread<T: Send + 'static>(
     spawn: Spawn,
     name: &'static str,
     stack: usize,
     patience: Duration,
+    relieve: &dyn Fn(),
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
     // The work survives a failed start: the thread takes it out of the slot only when it
@@ -92,7 +94,12 @@ pub async fn run_on_thread<T: Send + 'static>(
         match started {
             Ok(()) => return Pending { result }.wait().await,
             Err(e) if Instant::now() >= deadline => return Err(e),
-            Err(_) => microtor::rt::sleep(Duration::from_millis(250)).await,
+            Err(_) => {
+                // Most likely the stack could not be allocated: ask for memory back, then
+                // give whatever is being torn down a moment to go.
+                relieve();
+                microtor::rt::sleep(Duration::from_millis(250)).await
+            }
         }
     }
 }
@@ -138,8 +145,12 @@ mod tests {
         }
         let out = std::rc::Rc::new(std::cell::RefCell::new(None));
         let o = out.clone();
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let a = asked.clone();
         microtor::rt::spawn(async move {
-            let r = run_on_thread(flaky, "test", 64 * 1024, Duration::from_secs(5), || 7).await;
+            let relieve = move || a.set(a.get() + 1);
+            let patience = Duration::from_secs(5);
+            let r = run_on_thread(flaky, "test", 64 * 1024, patience, &relieve, || 7).await;
             *o.borrow_mut() = Some(r);
         });
         let mut exec = microtor::rt::Executor::new();
@@ -148,6 +159,8 @@ mod tests {
         }
         assert_eq!(*out.borrow(), Some(Ok(7)));
         assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 3);
+        // Memory was asked back once per failed start.
+        assert_eq!(asked.get(), 2);
 
         // With no patience the first failure is the answer, and the work never runs.
         fn never(_: &'static str, _: usize, _: Job) -> Result<(), String> {
@@ -156,7 +169,8 @@ mod tests {
         let out = std::rc::Rc::new(std::cell::RefCell::new(None));
         let o = out.clone();
         microtor::rt::spawn(async move {
-            *o.borrow_mut() = Some(run_on_thread(never, "test", 1, Duration::ZERO, || 1).await);
+            *o.borrow_mut() =
+                Some(run_on_thread(never, "test", 1, Duration::ZERO, &|| {}, || 1).await);
         });
         while exec.turn() > 0 {}
         assert_eq!(*out.borrow(), Some(Err("no".to_string())));
