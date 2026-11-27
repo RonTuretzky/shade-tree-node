@@ -22,11 +22,9 @@ use shadenode::node::{Node, NodeConfig};
 
 use crate::platform;
 
-/// Stack for a thread that runs one HTTPS request (the mbedTLS handshake is the deep part).
-const HTTP_STACK: usize = 12 * 1024;
 /// How often the staking contract's root is read. The `finalized` tag only moves once per
 /// beacon epoch (6.4 minutes), so this is frequent enough and keeps TLS handshakes rare.
-const ROOT_POLL: Duration = Duration::from_secs(30);
+const ROOT_POLL: Duration = Duration::from_secs(120);
 
 /// Flash sector size: the unit of erase.
 const SECTOR: usize = 4096;
@@ -166,6 +164,7 @@ pub fn run(mut platform: Platform) -> Result<()> {
     set_limits(Limits::SMALL);
 
     let mut config = NodeConfig::for_small_device();
+    config.spawn = platform::rtos_spawn;
     if let Some(epoch) = store.number("epoch") {
         config.epoch_seconds = epoch.max(1);
     }
@@ -266,7 +265,6 @@ pub fn run(mut platform: Platform) -> Result<()> {
                 freshness: Duration::from_secs(node.config().epoch_seconds),
                 slash_key,
                 tiers: vec![8],
-                thread_stack: HTTP_STACK,
                 exclusive: true,
             });
         }
@@ -276,7 +274,6 @@ pub fn run(mut platform: Platform) -> Result<()> {
             http: http.clone(),
             urls: DEFAULT_URLS.iter().map(|u| u.to_string()).collect(),
             interval: Duration::from_secs(600),
-            thread_stack: HTTP_STACK,
             exclusive: true,
         });
     }

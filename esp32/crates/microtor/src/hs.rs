@@ -21,7 +21,10 @@ use crate::crypto::{
     rand_array, rand_u32, x25519_keypair, EdExpanded, HsNtorClient,
 };
 use crate::dir::{dir_get, dir_post, ConsensusMeta};
-use crate::hsdesc::{build_descriptor, onion_address, parse_descriptor, subcredential, IntroInfo};
+use crate::hsdesc::{
+    build_descriptor, descriptor_buffer, onion_address, parse_inner, parse_outer, subcredential,
+    Descriptor, IntroInfo,
+};
 use crate::netdir::{backoff, hs_service_index, now_unix, RingQuery};
 use crate::rt::{sleep, spawn, timeout};
 use crate::tor::Tor;
@@ -222,6 +225,7 @@ impl OnionService {
     }
 
     async fn refresh(&self) -> Result<()> {
+        let _turn = crate::rt::background().await;
         let svc = self.clone();
         self.tor
             .refresh(&mut move |meta| svc.ring_queries(meta))
@@ -537,6 +541,7 @@ impl OnionService {
 
     /// Upload both descriptors to every responsible directory.
     async fn publish(&self) {
+        let _turn = crate::rt::background().await;
         let now = now_unix();
         let (intros, jobs) = {
             let mut s = self.state.borrow_mut();
@@ -645,7 +650,7 @@ impl OnionService {
         );
     }
 
-    async fn upload(&self, dir: &RelayInfo, descriptor: &str) -> Result<()> {
+    async fn upload(&self, dir: &RelayInfo, descriptor: &Descriptor) -> Result<()> {
         let circ = self.tor.circuit_to(dir).await?;
         timeout(
             Duration::from_secs(45),
@@ -698,7 +703,7 @@ pub async fn fetch_descriptor(
             let circ = tor.circuit_to(dir).await?;
             // Fetching and opening a descriptor takes a few tens of kilobytes at once.
             let _heavy = crate::rt::heavy().await;
-            let mut text = Vec::new();
+            let mut text = descriptor_buffer();
             dir_get(&circ, &path, &mut |chunk| {
                 if text.len() + chunk.len() > 50_000 {
                     return Err(Error::Parse("descriptor too large"));
@@ -707,8 +712,13 @@ pub async fn fetch_descriptor(
                 Ok(())
             })
             .await?;
+            drop(circ);
             let text = String::from_utf8(text).map_err(|_| Error::Parse("descriptor utf8"))?;
-            parse_descriptor(&text, identity, &blinded, now_unix())
+            let outer = parse_outer(&text, &blinded, now_unix())?;
+            // The text is not needed past its signature check; free it before the layers
+            // are opened.
+            drop(text);
+            parse_inner(outer, identity, &blinded, now_unix())
         };
         match attempt.await {
             Ok(intros) => return Ok((intros, subcredential(identity, &blinded))),
@@ -793,12 +803,20 @@ async fn connect_via(
 
     let intro_circ = tor.circuit_to(&intro.relay).await?;
     intro_circ.send(relay::INTRODUCE1, &body)?;
+    log::debug!("INTRODUCE1 sent through {}", intro.relay.addr);
     let ack = intro_circ
         .recv_ctrl(relay::INTRODUCE_ACK, "INTRODUCE_ACK")
         .await?;
     if ack.data.len() >= 2 && ack.data[..2] != [0, 0] {
+        log::debug!(
+            "{} answered INTRODUCE1 with status {:02x}{:02x}",
+            intro.relay.addr,
+            ack.data[0],
+            ack.data[1]
+        );
         return Err(Error::Proto("introduction refused"));
     }
+    log::debug!("{} acknowledged the introduction", intro.relay.addr);
     drop(intro_circ);
 
     // The service joins our circuit and proves it holds the introduction keys.

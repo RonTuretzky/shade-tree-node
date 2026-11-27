@@ -9,7 +9,6 @@ use std::future::poll_fn;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::rc::Rc;
-use std::sync::mpsc::{channel, TryRecvError};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -29,6 +28,7 @@ use crate::rln::{members_root, VerifyingKey, BUILTIN_VKEY};
 use crate::session::{self, Books};
 use crate::spent::{slot_key, Admission, Budget, SpentSet};
 use crate::verify::{pairing_refusal, Binding, PairingJob, Refusal, Verified, Verifier};
+use crate::worker::{run_on_thread, Spawn};
 
 /// The onion virtual port clients dial.
 pub const SERVICE_PORT: u16 = 80;
@@ -62,9 +62,16 @@ pub struct NodeConfig {
     pub bandwidth: Option<u64>,
     /// Nullifiers remembered at once (each lives two epochs).
     pub spent_capacity: usize,
-    /// Stack for the proof-verification thread.
+    /// How helper threads are created on this platform.
+    pub spawn: Spawn,
+    /// How long to keep trying when a thread's stack cannot be allocated right now.
+    pub spawn_patience: Duration,
+    /// Stack for a heavy job (a pairing, an HTTPS request).
     pub verify_stack: usize,
+    /// Stack for a dial (DNS and connect).
     pub dial_stack: usize,
+    /// One deadline for connecting to a destination, shared by its addresses.
+    pub connect_timeout: Duration,
     pub ipv4_only: bool,
     /// Serve session tickets (one proof opens a book of six tunnels).
     pub session_tickets: bool,
@@ -99,8 +106,11 @@ impl Default for NodeConfig {
             dns_timeout: Duration::from_secs(5),
             bandwidth: None,
             spent_capacity: 100_000,
+            spawn: crate::worker::std_spawn,
+            spawn_patience: Duration::from_secs(8),
             verify_stack: 512 * 1024,
             dial_stack: 256 * 1024,
+            connect_timeout: Duration::from_secs(30),
             ipv4_only: false,
             session_tickets: true,
             session_max: 256,
@@ -115,12 +125,14 @@ impl NodeConfig {
     /// Limits sized for an ESP32 with no external RAM.
     pub fn for_small_device() -> Self {
         Self {
-            max_conns: 4,
+            max_conns: 3,
             max_conns_per_nullifier: 2,
             max_envelope_bytes: 8 * 1024,
             spent_capacity: 256,
             verify_stack: 32 * 1024,
             dial_stack: 8 * 1024,
+            // A dead destination should not hold a tunnel slot and a stack for long.
+            connect_timeout: Duration::from_secs(12),
             ipv4_only: true,
             session_max: 4,
             ..Self::default()
@@ -226,14 +238,18 @@ impl Node {
     /// members root, so it can take a moment on a slow CPU.
     pub fn new(service: OnionService, config: NodeConfig) -> Result<Self, String> {
         // The key's one pairing needs more stack than a device's main task has.
-        let key = std::thread::Builder::new()
-            .name("vkey".into())
-            .stack_size(config.verify_stack)
-            .spawn(VerifyingKey::builtin)
-            .map_err(|e| format!("could not start the key thread: {e}"))?
-            .join()
-            .map_err(|_| "verification key thread panicked".to_string())??;
-        let key = Arc::new(key);
+        let (tx, key) = std::sync::mpsc::channel();
+        (config.spawn)(
+            "vkey",
+            config.verify_stack,
+            Box::new(move || {
+                let _ = tx.send(VerifyingKey::builtin());
+            }),
+        )?;
+        let key = Arc::new(
+            key.recv()
+                .map_err(|_| "verification key thread died".to_string())??,
+        );
         let artifact_id = artifact_id_of("rln", BUILTIN_VKEY);
         let mut roots = config.extra_roots.clone();
         if !config.members.is_empty() {
@@ -456,30 +472,29 @@ impl Node {
         Ok((envelope, early))
     }
 
-    /// Run the pairing on its own thread and wait for it without blocking the event loop.
-    /// One heavy job at a time: a verification needs on the order of 100 KB of heap.
+    /// Run blocking work that needs a deep stack (a pairing, an HTTPS request) on a thread
+    /// of its own. Callers hold the heavy-job slot, so only one such thread exists at a time.
+    pub async fn heavy_job<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
+        run_on_thread(
+            self.config.spawn,
+            "heavy",
+            self.config.verify_stack,
+            self.config.spawn_patience,
+            work,
+        )
+        .await
+    }
+
+    /// Run the pairing off the event loop and wait for it.
     async fn pairing(&self, job: PairingJob) -> Result<bool, String> {
         let _heavy = microtor::rt::heavy().await;
         let started = Instant::now();
-        let (tx, rx) = channel();
-        let spawned = std::thread::Builder::new()
-            .name("verify".into())
-            .stack_size(self.config.verify_stack)
-            .spawn(move || {
-                let _ = tx.send(job.run());
-            });
-        let result = match spawned {
-            Err(_) => Err("verifier thread could not start".to_string()),
-            Ok(_) => {
-                poll_fn(|_| match rx.try_recv() {
-                    Ok(result) => Poll::Ready(result),
-                    Err(TryRecvError::Empty) => Poll::Pending,
-                    Err(TryRecvError::Disconnected) => {
-                        Poll::Ready(Err("verifier thread died".to_string()))
-                    }
-                })
-                .await
-            }
+        let result = match self.heavy_job(move || job.run()).await {
+            Ok(result) => result,
+            Err(e) => Err(format!("verifier unavailable: {e}")),
         };
         let mut s = self.state.borrow_mut();
         s.stats.verify_ms_last = started.elapsed().as_millis() as u64;
@@ -631,8 +646,7 @@ impl Node {
         DialConfig {
             allow_private: self.config.allow_private_targets,
             dns_timeout: self.config.dns_timeout,
-            connect_timeout: self.config.idle_timeout.min(Duration::from_secs(30)),
-            thread_stack: self.config.dial_stack,
+            connect_timeout: self.config.connect_timeout,
             ipv4_only: self.config.ipv4_only,
         }
     }
@@ -648,8 +662,12 @@ impl Node {
             return Err(refusal_line("payload-limit", ""));
         }
         let result = async {
-            let dial = Dial::start(target.clone(), self.dial_config())
-                .map_err(|r| refusal_line(&r, ""))?;
+            let dial = Dial::start(
+                target.clone(),
+                self.dial_config(),
+                self.config.spawn,
+                self.config.dial_stack,
+            );
             let upstream = poll_fn(|_| match dial.poll() {
                 Some(result) => Poll::Ready(result),
                 None => Poll::Pending,
@@ -735,16 +753,12 @@ impl Node {
             return Err(refusal_line("payload-limit", ""));
         }
         let result = async {
-            let dial = match Dial::start(target.clone(), self.dial_config()) {
-                Ok(dial) => dial,
-                Err(reason) => {
-                    self.state
-                        .borrow_mut()
-                        .books
-                        .settle(&reservation, false, true);
-                    return Err(refusal_line(&reason, ""));
-                }
-            };
+            let dial = Dial::start(
+                target.clone(),
+                self.dial_config(),
+                self.config.spawn,
+                self.config.dial_stack,
+            );
             // The connect races the book: if it expires or closes meanwhile, the ticket is
             // burned and the client gets no reply.
             let dialed = poll_fn(|_| {

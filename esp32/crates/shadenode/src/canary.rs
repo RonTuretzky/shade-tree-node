@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use microtor::rt::{sleep, spawn};
 
-use crate::chain::{in_thread, Http};
+use crate::chain::Http;
 use crate::node::Node;
 
 pub const DEFAULT_URLS: [&str; 2] = ["https://www.cloudflare.com/", "https://duckduckgo.com/"];
@@ -76,7 +76,6 @@ pub struct CanaryConfig {
     pub http: Arc<dyn Http>,
     pub urls: Vec<String>,
     pub interval: Duration,
-    pub thread_stack: usize,
     pub exclusive: bool,
 }
 
@@ -91,12 +90,14 @@ impl Node {
                 for url in &config.urls {
                     let (http, target) = (config.http.clone(), url.clone());
                     let _heavy = if config.exclusive {
-                        Some(microtor::rt::heavy().await)
+                        Some((
+                            microtor::rt::background().await,
+                            microtor::rt::heavy().await,
+                        ))
                     } else {
                         None
                     };
-                    let probe =
-                        in_thread(config.thread_stack, move || http.get_status(&target)).await;
+                    let probe = node.heavy_job(move || http.get_status(&target)).await;
                     outcomes.push(match probe.and_then(|r| r) {
                         Ok((status, mitigated)) => classify(status, mitigated),
                         Err(_) => Outcome::Unknown,

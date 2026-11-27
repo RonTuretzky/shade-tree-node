@@ -94,7 +94,7 @@ CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=2048
 
 # lwIP's default TCP send buffer is 5760 bytes (4 segments, about 11 cells). Every tunnel's
 # bytes leave through the one link to the guard, whose round trip is ~100 ms, so the node
-# could send about 11 cells per round trip. Three times the buffer triples that ceiling and
+# could send about 11 cells per round trip. Twice the buffer doubles that ceiling and
 # costs heap only while the guard link actually has that much queued. The receive window
 # stays at the default: it applies to every socket, and received data is what fills RAM.
-CONFIG_LWIP_TCP_SND_BUF_DEFAULT=17280
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=11520

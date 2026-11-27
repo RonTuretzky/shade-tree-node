@@ -239,6 +239,9 @@ pub struct CircCrypto {
 
 impl CircCrypto {
     pub fn push(&mut self, hop: HopCrypto) {
+        // A hop is nearly 2 KB of cipher and digest state; doubling the vector would hold
+        // and copy several of them at once.
+        self.hops.reserve_exact(1);
         self.hops.push(hop);
     }
 

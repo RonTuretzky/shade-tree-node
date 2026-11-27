@@ -2,8 +2,9 @@
 //! address filter that keeps the node from being a way into its own network.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
+
+use crate::worker::{spawn_once, Pending, Spawn};
 
 /// At most this many resolved addresses are tried.
 const MAX_ADDRESSES: usize = 8;
@@ -214,8 +215,6 @@ pub struct DialConfig {
     pub dns_timeout: Duration,
     /// One deadline shared by every address tried.
     pub connect_timeout: Duration,
-    /// Stack for the resolver thread (the device has little to spare).
-    pub thread_stack: usize,
     /// Skip IPv6 answers (a network with no IPv6 route would only time out on them).
     pub ipv4_only: bool,
 }
@@ -270,39 +269,36 @@ fn resolve_and_connect(target: &Target, config: &DialConfig) -> Result<TcpStream
 
 /// A dial in progress on a helper thread, so the event loop never waits on DNS or a connect.
 pub struct Dial {
-    result: Receiver<Result<TcpStream, String>>,
+    /// `None` when the thread could not be started.
+    result: Option<Pending<Result<TcpStream, String>>>,
     started: Instant,
     limit: Duration,
 }
 
 impl Dial {
-    pub fn start(target: Target, config: DialConfig) -> Result<Self, String> {
-        let (tx, rx) = channel();
+    pub fn start(target: Target, config: DialConfig, spawn: Spawn, stack: usize) -> Self {
         let limit = config.dns_timeout + config.connect_timeout;
-        std::thread::Builder::new()
-            .name("dial".into())
-            .stack_size(config.thread_stack)
-            .spawn(move || {
-                let _ = tx.send(resolve_and_connect(&target, &config));
+        Self {
+            result: spawn_once(spawn, "dial", stack, move || {
+                resolve_and_connect(&target, &config)
             })
-            .map_err(|_| "upstream:EIO".to_string())?;
-        Ok(Self {
-            result: rx,
+            .ok(),
             started: Instant::now(),
             limit,
-        })
+        }
     }
 
-    /// `None` while the dial is still running.
+    /// `None` while the dial is running.
     pub fn poll(&self) -> Option<Result<TcpStream, String>> {
-        match self.result.try_recv() {
-            Ok(result) => Some(result),
-            Err(TryRecvError::Disconnected) => Some(Err("upstream:EIO".into())),
+        let Some(result) = &self.result else {
+            return Some(Err("upstream:EIO".into()));
+        };
+        match result.poll() {
+            Some(Ok(result)) => Some(result),
+            Some(Err(_)) => Some(Err("upstream:EIO".into())),
             // The resolver has no deadline of its own; stop waiting for it.
-            Err(TryRecvError::Empty) if self.started.elapsed() > self.limit => {
-                Some(Err("bad-target-dns".into()))
-            }
-            Err(TryRecvError::Empty) => None,
+            None if self.started.elapsed() > self.limit => Some(Err("bad-target-dns".into())),
+            None => None,
         }
     }
 }

@@ -22,11 +22,11 @@ client (`shadenet` 0.7.5, embedded Arti):
 | Listed in the public canopy | both Sepolia Elders answered `staked=true`; the signed directory carries the board's entry; the client verifies that directory |
 | Double-spend of one proof slot | refused `over-spend-slashed`; the board recovered the secret, signed and sent the slash; confirmed on Sepolia (`0xcc3ee338…da55f4`) |
 | RLN Groth16 proof check on the board (parse + pairing) | 1.1 s |
-| Boot to published onion service | 83 to 156 s |
+| Boot to published onion service | 66 to 239 s (the consensus download is most of it) |
 | Tor consensus verified on the board | 9 of 9 directory-authority signatures, 9,600 relays |
 | 1 MB download through the board | about 60 KB/s |
-| Free heap while serving / lowest seen | about 100 KB / 10 to 22 KB |
-| Firmware image | 1.87 MB, 71 % of the 2.5 MB app partition |
+| Free heap while serving / lowest seen | 91 to 104 KB, flat over an 18 minute run with seven session books / 26 KB during boot, 10 KB during a slash |
+| Firmware image | 1.88 MB, 72 % of the 2.5 MB app partition |
 
 The same crates run on a desktop (`crates/host`), where the onion service was also reached by a
 stock C Tor client.
@@ -62,6 +62,16 @@ benchmarks of the verifier.
   two.
 - **Heavy jobs take turns.** A directory refresh, a descriptor build or fetch, an HTTPS
   request and a proof check never overlap.
+- **Background jobs take turns too.** A directory refresh, a descriptor publish (its uploads
+  included), an announce to an Elder and an HTTPS request each hold tens of kilobytes for
+  seconds. One runs at a time; a proof check does not queue behind them. Before this, a
+  chain poll that landed in the middle of the uploads ran the heap out during boot.
+- **Deep-stack jobs get a FreeRTOS task each, not a `std::thread`.** A proof check needs
+  18.6 KB of stack and an HTTPS request blocks, so both leave the event loop. On this ESP-IDF
+  and Rust combination every finished `std::thread` leaves about 177 bytes behind (measured
+  on the board), which drained the heap by roughly 4 KB every ten minutes of polling; a raw
+  task leaves nothing. If the 32 KB stack cannot be had at that moment the job waits and
+  tries again for up to 8 s instead of refusing the proof.
 
 ## Run it on a desktop
 
@@ -147,7 +157,7 @@ Implemented:
 ## Where it still differs
 
 - **On-chain roots are read, not replayed or proven.** The node reads the contract's
-  `currentRoot` slot at the `finalized` tag every 30 s and keeps a superseded root for one
+  `currentRoot` slot at the `finalized` tag every 120 s (12 s on a desktop) and keeps a superseded root for one
   freshness window. That is the reference node's `storageat` light mode: it trusts the RPC
   endpoint (over authenticated TLS). The default reference mode replays the event log and
   so also accepts every intermediate root between two polls; the `eth_getProof` mode
@@ -168,7 +178,7 @@ Implemented:
   bandwidth-weighted sample of 24 relays; there are no vanguards, family checks or guard
   rotation. That is weaker service-side anonymity than C Tor, on a node whose address every
   destination sees anyway.
-- **Smaller limits on the device**: 4 tunnels, 4 ticket books, 8 KiB envelopes (64 KiB in
+- **Smaller limits on the device**: 3 tunnels, 4 ticket books, 8 KiB envelopes (64 KiB in
   the reference node), 256 remembered nullifiers. A full spent set refuses new proofs (`busy`) instead
   of forgetting old ones.
 - **Proofs wait during a directory refresh.** About once an hour the consensus download holds
@@ -177,11 +187,19 @@ Implemented:
 
 ## Known weak spots
 
-- **Memory is the tight resource.** Free heap has been seen as low as 10 KB (during a slash)
-  and 22 KB (during boot). An allocation failure restarts the node, which costs a few
-  minutes of reachability. Four busy tunnels at once have not been tried.
-- **No long soak.** The longest continuous run so far is minutes, not days; the hourly
-  consensus refresh while serving has not been observed on the board.
+- **Memory is the tight resource.** Free heap has been seen as low as 10 KB (during a
+  slash, before background jobs took turns; not measured since) and 26 KB (during boot). An
+  allocation failure restarts the node, which costs a few minutes of reachability. Three
+  busy tunnels at once have not been tried.
+- **No long soak.** The longest continuous run so far is tens of minutes, not days; the
+  hourly consensus refresh while serving has not been observed on the board.
+- **A fast client can time out before it reaches any node.** The reference client's embedded
+  Arti saves a learned circuit-build timeout (`arti/state/circuit_timeouts.json` in its
+  state directory). After a few hundred circuits on a fast connection that settled at
+  425 ms here, and every descriptor fetch then failed with `tor operation timed out` before
+  an introduction was sent. Deleting that file restored it. `examples/intro_probe` in
+  `microtor` dials a service through each introduction point in turn, which tells this
+  apart from a node that is not answering.
 - **The canary's drain transition** is unit-tested; a real challenge has not been seen.
 - **`research-v1` books idle out after 15 s**, and Tor sometimes takes longer than that to
   carry the first ticket; the client then proves again. That is the protocol's timing, but a

@@ -10,7 +10,9 @@ use crate::{Error, Result};
 
 const CERT_LIFETIME_HOURS: u64 = 54;
 const SUPERENCRYPTED_PAD: usize = 10_000;
-const SIG_PREFIX: &[u8] = b"Tor onion service descriptor sig v3";
+/// What a descriptor's signature covers before the descriptor text itself. Buffers that hold
+/// a descriptor start with it, so signing and verifying never need a second copy.
+const SIG_PREFIX: &str = "Tor onion service descriptor sig v3";
 
 pub mod cert_type {
     /// Blinded key certifies the descriptor signing key.
@@ -152,8 +154,8 @@ fn layer_mac(mac_key: &[u8; 32], salt: &[u8], ciphertext: &[u8]) -> [u8; 32] {
     ])
 }
 
-/// `salt | AES-256-CTR(plaintext) | MAC` for one descriptor layer; consumes the plaintext
-/// buffer to avoid a second copy.
+/// `salt | AES-256-CTR(plaintext) | MAC` for one descriptor layer, built in the plaintext's
+/// own buffer (callers leave 48 bytes of spare capacity).
 fn seal_layer(
     mut plaintext: Vec<u8>,
     blinded: &[u8; 32],
@@ -165,15 +167,14 @@ fn seal_layer(
     let (key, iv, mac_key) = layer_keys(blinded, subcred, revision, &salt, constant);
     aes256_ctr_apply(&key, &iv, &mut plaintext);
     let mac = layer_mac(&mac_key, &salt, &plaintext);
-    let mut out = Vec::with_capacity(16 + plaintext.len() + 32);
-    out.extend_from_slice(&salt);
-    out.extend_from_slice(&plaintext);
-    out.extend_from_slice(&mac);
-    out
+    plaintext.splice(0..0, salt);
+    plaintext.extend_from_slice(&mac);
+    plaintext
 }
 
+/// Check and remove one layer, in the blob's own buffer.
 fn open_layer(
-    blob: &[u8],
+    mut blob: Vec<u8>,
     blinded: &[u8; 32],
     subcred: &[u8; 32],
     revision: u64,
@@ -182,15 +183,18 @@ fn open_layer(
     if blob.len() < 16 + 32 {
         return Err(Error::Proto("descriptor layer too short"));
     }
-    let (salt, rest) = blob.split_at(16);
-    let (ciphertext, mac) = rest.split_at(rest.len() - 32);
-    let (key, iv, mac_key) = layer_keys(blinded, subcred, revision, salt, constant);
-    if !ct_eq(&layer_mac(&mac_key, salt, ciphertext), mac) {
+    let end = blob.len() - 32;
+    let (key, iv, mac_key) = layer_keys(blinded, subcred, revision, &blob[..16], constant);
+    if !ct_eq(
+        &layer_mac(&mac_key, &blob[..16], &blob[16..end]),
+        &blob[end..],
+    ) {
         return Err(Error::Proto("descriptor layer mac"));
     }
-    let mut plaintext = ciphertext.to_vec();
-    aes256_ctr_apply(&key, &iv, &mut plaintext);
-    Ok(plaintext)
+    aes256_ctr_apply(&key, &iv, &mut blob[16..end]);
+    blob.truncate(end);
+    blob.drain(..16);
+    Ok(blob)
 }
 
 /// The public half of an introduction point, as it appears in a descriptor.
@@ -213,12 +217,12 @@ pub fn build_descriptor(
     intros: &[IntroInfo],
     revision: u64,
     now: u64,
-) -> Result<String> {
+) -> Result<Descriptor> {
     let subcred = subcredential(identity, &blinded.public);
     let signing = EdExpanded::generate();
 
     // Inner layer: what a client needs to introduce itself.
-    let mut inner = String::with_capacity(64 + intros.len() * 720);
+    let mut inner = String::with_capacity(64 + intros.len() * 720 + 48);
     inner.push_str("create2-formats 2\n");
     for intro in intros {
         inner.push_str("introduction-point ");
@@ -249,7 +253,7 @@ pub fn build_descriptor(
 
     // Middle layer: client authorization (unused, so sixteen decoy entries) around the inner
     // blob, padded so its size says nothing about the number of introduction points.
-    let mut middle = String::with_capacity(SUPERENCRYPTED_PAD);
+    let mut middle = String::with_capacity(SUPERENCRYPTED_PAD + 48);
     middle.push_str("desc-auth-type x25519\ndesc-auth-ephemeral-key ");
     middle.push_str(&b64_encode(&rand_array::<32>(), true));
     middle.push('\n');
@@ -277,27 +281,50 @@ pub fn build_descriptor(
         b"hsdir-superencrypted-data",
     );
 
-    let mut desc = String::with_capacity(outer_blob.len() * 4 / 3 + 1024);
-    desc.push_str("hs-descriptor 3\ndescriptor-lifetime 180\ndescriptor-signing-key-cert\n");
+    // The signed bytes are the prefix followed by the text, so the text is built right after
+    // the prefix in one buffer.
+    let mut text = String::with_capacity(SIG_PREFIX.len() + outer_blob.len() * 4 / 3 + 1024);
+    text.push_str(SIG_PREFIX);
+    text.push_str("hs-descriptor 3\ndescriptor-lifetime 180\ndescriptor-signing-key-cert\n");
     push_cert(
-        &mut desc,
+        &mut text,
         &make_cert(cert_type::HS_DESC_SIGNING, &signing.public, blinded, now),
     );
-    desc.push_str(&format!(
+    text.push_str(&format!(
         "revision-counter {revision}\nsuperencrypted\n-----BEGIN MESSAGE-----\n"
     ));
-    b64_lines(&outer_blob, &mut desc);
+    b64_lines(&outer_blob, &mut text);
     drop(outer_blob);
-    desc.push_str("-----END MESSAGE-----\n");
-    let mut signed = Vec::with_capacity(SIG_PREFIX.len() + desc.len());
-    signed.extend_from_slice(SIG_PREFIX);
-    signed.extend_from_slice(desc.as_bytes());
-    let signature = signing.sign(&signed);
-    drop(signed);
-    desc.push_str("signature ");
-    desc.push_str(&b64_encode(&signature, false));
-    desc.push('\n');
-    Ok(desc)
+    text.push_str("-----END MESSAGE-----\n");
+    let signature = signing.sign(text.as_bytes());
+    text.push_str("signature ");
+    text.push_str(&b64_encode(&signature, false));
+    text.push('\n');
+    Ok(Descriptor { text })
+}
+
+/// A signed descriptor, ready to upload.
+pub struct Descriptor {
+    /// `SIG_PREFIX` followed by the descriptor.
+    text: String,
+}
+
+impl Descriptor {
+    pub fn as_str(&self) -> &str {
+        &self.text[SIG_PREFIX.len()..]
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        self.as_str().as_bytes()
+    }
+}
+
+/// An empty buffer to download a descriptor into: it starts with the signature prefix, which
+/// [`parse_outer`] expects in front of the text.
+pub fn descriptor_buffer() -> Vec<u8> {
+    let mut buf = Vec::with_capacity(SIG_PREFIX.len() + 14 * 1024);
+    buf.extend_from_slice(SIG_PREFIX.as_bytes());
+    buf
 }
 
 /// The base64 body of the object that follows the line `keyword`, joined into one string.
@@ -316,15 +343,20 @@ fn object_after<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Result<String>
     Err(Error::Parse("descriptor object unterminated"))
 }
 
-/// Verify and decrypt a descriptor fetched for `blinded` (no client authorization), returning
-/// its introduction points.
-pub fn parse_descriptor(
-    text: &str,
-    identity: &[u8; 32],
-    blinded: &[u8; 32],
-    now: u64,
-) -> Result<Vec<IntroInfo>> {
-    let subcred = subcredential(identity, blinded);
+/// The verified outside of a descriptor: what is left once its signature has been checked.
+pub struct OuterLayer {
+    blob: Vec<u8>,
+    revision: u64,
+    signing_key: [u8; 32],
+}
+
+/// Verify the signature and certificate of a descriptor fetched for `blinded`. `prefixed` is
+/// the buffer from [`descriptor_buffer`] with the descriptor text appended. The caller can
+/// drop that buffer before [`parse_inner`] opens the layers.
+pub fn parse_outer(prefixed: &str, blinded: &[u8; 32], now: u64) -> Result<OuterLayer> {
+    let text = prefixed
+        .strip_prefix(SIG_PREFIX)
+        .ok_or(Error::Parse("descriptor buffer has no prefix"))?;
     let sig_at = text
         .rfind("\nsignature ")
         .ok_or(Error::Parse("descriptor signature"))?
@@ -354,23 +386,52 @@ pub fn parse_descriptor(
     }
     let signing_key = signing_key.ok_or(Error::Parse("descriptor has no signing key"))?;
     let revision = revision.ok_or(Error::Parse("descriptor has no revision"))?;
-    let outer_blob = outer_blob.ok_or(Error::Parse("descriptor has no body"))?;
-    let mut signed = Vec::with_capacity(SIG_PREFIX.len() + sig_at);
-    signed.extend_from_slice(SIG_PREFIX);
-    signed.extend_from_slice(&text.as_bytes()[..sig_at]);
-    if !ed_verify(&signing_key, &signed, &signature) {
+    let blob = outer_blob.ok_or(Error::Parse("descriptor has no body"))?;
+    let signed = &prefixed.as_bytes()[..SIG_PREFIX.len() + sig_at];
+    if !ed_verify(&signing_key, signed, &signature) {
         return Err(Error::Proto("descriptor signature"));
     }
-    drop(signed);
+    Ok(OuterLayer {
+        blob,
+        revision,
+        signing_key,
+    })
+}
 
+/// Verify and decrypt a whole descriptor (no client authorization), returning its
+/// introduction points.
+pub fn parse_descriptor(
+    text: &str,
+    identity: &[u8; 32],
+    blinded: &[u8; 32],
+    now: u64,
+) -> Result<Vec<IntroInfo>> {
+    let prefixed = format!("{SIG_PREFIX}{text}");
+    let outer = parse_outer(&prefixed, blinded, now)?;
+    drop(prefixed);
+    parse_inner(outer, identity, blinded, now)
+}
+
+/// Open both encrypted layers and read the introduction points.
+pub fn parse_inner(
+    outer: OuterLayer,
+    identity: &[u8; 32],
+    blinded: &[u8; 32],
+    now: u64,
+) -> Result<Vec<IntroInfo>> {
+    let subcred = subcredential(identity, blinded);
+    let OuterLayer {
+        blob,
+        revision,
+        signing_key,
+    } = outer;
     let middle = open_layer(
-        &outer_blob,
+        blob,
         blinded,
         &subcred,
         revision,
         b"hsdir-superencrypted-data",
     )?;
-    drop(outer_blob);
     let end = middle.iter().position(|&b| b == 0).unwrap_or(middle.len());
     let middle =
         core::str::from_utf8(&middle[..end]).map_err(|_| Error::Parse("descriptor utf8"))?;
@@ -383,7 +444,7 @@ pub fn parse_descriptor(
     }
     let inner_blob = inner_blob.ok_or(Error::Parse("descriptor has no inner layer"))?;
     let inner = open_layer(
-        &inner_blob,
+        inner_blob,
         blinded,
         &subcred,
         revision,
@@ -494,17 +555,18 @@ mod tests {
                 enc_key: x25519_keypair().1,
             })
             .collect();
-        let text = build_descriptor(&identity.public, &blinded, &intros, 77, now).unwrap();
+        let descriptor = build_descriptor(&identity.public, &blinded, &intros, 77, now).unwrap();
+        let text = descriptor.as_str();
         assert!(text.starts_with("hs-descriptor 3\n"));
         assert!(text.len() > 13_000 && text.len() < 20_000, "{}", text.len());
-        let parsed = parse_descriptor(&text, &identity.public, &blinded.public, now).unwrap();
+        let parsed = parse_descriptor(text, &identity.public, &blinded.public, now).unwrap();
         assert_eq!(parsed, intros);
 
         // Wrong period key, expired certificates and tampering are all refused.
         let other = identity.blind(20_785, 1440).unwrap();
-        assert!(parse_descriptor(&text, &identity.public, &other.public, now).is_err());
+        assert!(parse_descriptor(text, &identity.public, &other.public, now).is_err());
         assert!(
-            parse_descriptor(&text, &identity.public, &blinded.public, now + 60 * 3600).is_err()
+            parse_descriptor(text, &identity.public, &blinded.public, now + 60 * 3600).is_err()
         );
         let tampered = text.replacen("revision-counter 77", "revision-counter 78", 1);
         assert!(parse_descriptor(&tampered, &identity.public, &blinded.public, now).is_err());

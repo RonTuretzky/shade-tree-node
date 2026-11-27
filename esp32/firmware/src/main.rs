@@ -142,6 +142,8 @@ fn run() -> Result<()> {
     platform::log_heap("done");
     println!("DONE connected={}", wifi.is_connected() as u8);
 
+    #[cfg(feature = "bench")]
+    platform::thread_leak_report();
     if !wifi.is_connected() {
         println!("NODE state=waiting reason=no_network hint=\"send: wifi <ssid> <password>\"");
         idle_forever(wifi);

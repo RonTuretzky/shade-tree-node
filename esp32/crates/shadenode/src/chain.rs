@@ -1,13 +1,10 @@
 //! The node's view of the chain: the staking contract's current root, and the one
 //! transaction a node ever sends, a slash.
 //!
-//! The platform supplies HTTPS (`Http`); everything here is blocking code meant for a helper
-//! thread, plus the tasks that run it without stalling the event loop.
+//! The platform supplies HTTPS (`Http`); everything here is blocking code that runs on a
+//! helper thread, plus the tasks that start it without stalling the event loop.
 
-use std::future::poll_fn;
-use std::sync::mpsc::{channel, TryRecvError};
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use ark_bn254::Fr;
@@ -20,9 +17,6 @@ use sha3::{Digest, Keccak256};
 use crate::node::{Node, OverSpend};
 use crate::rln::{fr_to_dec, rate_commitment, recover_secret};
 
-/// Stack for the thread that builds and signs a slash (field arithmetic plus ECDSA, on top of
-/// the HTTPS client's own needs).
-const SLASH_STACK: usize = 32 * 1024;
 /// Tries per over-spend before giving up on the transaction.
 const SLASH_ATTEMPTS: u32 = 4;
 
@@ -35,27 +29,6 @@ pub trait Http: Send + Sync + 'static {
     fn post_json(&self, url: &str, body: &str) -> Result<String, String>;
     /// GET a page; return the status and whether a `cf-mitigated` header was present.
     fn get_status(&self, url: &str) -> Result<(u16, bool), String>;
-}
-
-/// Run blocking work on its own thread and wait for it from a task.
-pub async fn in_thread<T: Send + 'static>(
-    stack: usize,
-    work: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, String> {
-    let (tx, rx) = channel();
-    std::thread::Builder::new()
-        .name("chain".into())
-        .stack_size(stack)
-        .spawn(move || {
-            let _ = tx.send(work());
-        })
-        .map_err(|e| format!("could not start a thread: {e}"))?;
-    poll_fn(|_| match rx.try_recv() {
-        Ok(value) => Poll::Ready(Ok(value)),
-        Err(TryRecvError::Empty) => Poll::Pending,
-        Err(TryRecvError::Disconnected) => Poll::Ready(Err("worker thread died".to_string())),
-    })
-    .await
 }
 
 /// JSON-RPC over a list of endpoints, tried in order from the last one that worked.
@@ -160,15 +133,21 @@ pub struct RootRing {
     retired: Vec<(String, Instant)>,
     last_ok: Option<Instant>,
     window: Duration,
+    /// How long the source may stay silent before its roots stop counting.
+    stale_after: Duration,
 }
 
 impl RootRing {
-    pub fn new(window: Duration) -> Self {
+    /// `window` is how long a superseded root stays accepted; `poll` is how often the source
+    /// is read. The source counts as silent after three windows or two missed polls,
+    /// whichever is longer.
+    pub fn new(window: Duration, poll: Duration) -> Self {
         Self {
             current: None,
             retired: Vec::new(),
             last_ok: None,
             window,
+            stale_after: (window * 3).max(poll * 5 / 2),
         }
     }
 
@@ -176,7 +155,7 @@ impl RootRing {
         // A gap longer than the window means roots may have come and gone unseen.
         if self
             .last_ok
-            .is_some_and(|t| now.duration_since(t) > self.window * 3)
+            .is_some_and(|t| now.duration_since(t) > self.stale_after)
         {
             self.retired.clear();
         }
@@ -189,14 +168,13 @@ impl RootRing {
         self.last_ok = Some(now);
     }
 
-    /// Accepted roots right now. A source that has not answered for three windows contributes
-    /// nothing: better to refuse than to admit against a set that may have changed.
+    /// Accepted roots right now. A source that has gone silent contributes nothing: better to refuse than to admit against a set that may have changed.
     pub fn roots(&mut self, now: Instant) -> Vec<String> {
         let window = self.window;
         self.retired
             .retain(|(_, at)| now.duration_since(*at) <= window);
         match self.last_ok {
-            Some(t) if now.duration_since(t) <= window * 3 => self
+            Some(t) if now.duration_since(t) <= self.stale_after => self
                 .current
                 .iter()
                 .cloned()
@@ -418,8 +396,6 @@ pub struct ChainConfig {
     pub slash_key: Option<[u8; 32]>,
     /// Tier limits a member's leaf may have been staked at.
     pub tiers: Vec<u64>,
-    /// Stack for the HTTPS worker thread.
-    pub thread_stack: usize,
     /// Take the heavy-job slot around each request (a TLS handshake is one on a small device).
     pub exclusive: bool,
 }
@@ -434,7 +410,7 @@ impl Node {
         let roots_config = config.clone();
         let roots_rpc = rpc.clone();
         spawn(async move {
-            let mut ring = RootRing::new(roots_config.freshness);
+            let mut ring = RootRing::new(roots_config.freshness, roots_config.poll);
             let mut failures = 0u32;
             loop {
                 let (rpc, contract, tag) = (
@@ -444,14 +420,15 @@ impl Node {
                 );
                 let read = {
                     let _heavy = if roots_config.exclusive {
-                        Some(microtor::rt::heavy().await)
+                        Some((
+                            microtor::rt::background().await,
+                            microtor::rt::heavy().await,
+                        ))
                     } else {
                         None
                     };
-                    in_thread(roots_config.thread_stack, move || {
-                        read_root(&rpc, &contract, &tag)
-                    })
-                    .await
+                    node.heavy_job(move || read_root(&rpc, &contract, &tag))
+                        .await
                 };
                 match read.and_then(|r| r) {
                     Ok(root) => {
@@ -501,14 +478,18 @@ impl Node {
                         over_spend.clone(),
                     );
                     let _heavy = if config.exclusive {
-                        Some(microtor::rt::heavy().await)
+                        Some((
+                            microtor::rt::background().await,
+                            microtor::rt::heavy().await,
+                        ))
                     } else {
                         None
                     };
-                    let outcome = in_thread(config.thread_stack.max(SLASH_STACK), move || {
-                        slash(&rpc, &contract, wallet.as_deref(), &tiers, &shares)
-                    })
-                    .await;
+                    let outcome = node
+                        .heavy_job(move || {
+                            slash(&rpc, &contract, wallet.as_deref(), &tiers, &shares)
+                        })
+                        .await;
                     match outcome.and_then(|r| r) {
                         Ok(line) => log::warn!("{line}"),
                         Err(e) if attempts < SLASH_ATTEMPTS => {
@@ -605,7 +586,7 @@ mod tests {
     fn root_ring_keeps_superseded_roots_for_one_window() {
         let t0 = Instant::now();
         let s = Duration::from_secs;
-        let mut ring = RootRing::new(s(60));
+        let mut ring = RootRing::new(s(60), s(12));
         assert!(ring.roots(t0).is_empty());
         ring.observe(Some("a".into()), t0);
         assert_eq!(ring.roots(t0), vec!["a"]);

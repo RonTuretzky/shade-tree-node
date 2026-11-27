@@ -825,3 +825,142 @@ pub mod alloc_track {
         PEAK.store(LIVE.load(Relaxed), Relaxed);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Helper threads
+// ---------------------------------------------------------------------------------------------
+
+/// FreeRTOS's `tskNO_AFFINITY`: the task may run on either core.
+const NO_AFFINITY: i32 = 0x7FFF_FFFF;
+
+struct TaskStart {
+    name: &'static str,
+    stack: usize,
+    job: Box<dyn FnOnce() + Send + 'static>,
+}
+
+/// The deepest any helper task has gone into its stack, so the sizes can be checked against
+/// what the jobs really need.
+static DEEPEST_STACK_USE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Start a FreeRTOS task that runs `job` and deletes itself: the node's `Spawn` on this
+/// platform. It bypasses `std::thread`, because every finished `std::thread` leaves about
+/// 177 bytes of heap behind here (measured by `thread_leak_report`), and the node starts one
+/// helper per proof, per dial and per chain read.
+pub fn rtos_spawn(
+    name: &'static str,
+    stack: usize,
+    job: Box<dyn FnOnce() + Send + 'static>,
+) -> core::result::Result<(), String> {
+    unsafe extern "C" fn trampoline(arg: *mut core::ffi::c_void) {
+        // SAFETY: `arg` is the pointer made by `Box::into_raw` below, handed to exactly one
+        // task. Moving the contents out frees the box now: nothing after `vTaskDelete` runs,
+        // so nothing may be left for the end of this scope to drop.
+        let TaskStart { name, stack, job } = *unsafe { Box::from_raw(arg as *mut TaskStart) };
+        job();
+        // SAFETY: a null handle means the calling task.
+        let unused = unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) } as usize;
+        let used = stack.saturating_sub(unused);
+        let deepest = DEEPEST_STACK_USE.fetch_max(used, core::sync::atomic::Ordering::Relaxed);
+        if used > deepest + 512 {
+            println!("TASK name={name} stack={stack} used={used}");
+        }
+        // SAFETY: a null handle deletes the calling task; this call does not return.
+        unsafe { sys::vTaskDelete(core::ptr::null_mut()) };
+    }
+    let mut label = [0u8; 16];
+    let bytes = name.as_bytes();
+    let n = bytes.len().min(15);
+    label[..n].copy_from_slice(&bytes[..n]);
+    let arg = Box::into_raw(Box::new(TaskStart { name, stack, job })) as *mut core::ffi::c_void;
+    // SAFETY: the trampoline matches the task signature, the name is NUL-terminated and copied
+    // by FreeRTOS, and `arg` stays valid until the task takes ownership of it.
+    let created = unsafe {
+        sys::xTaskCreatePinnedToCore(
+            Some(trampoline),
+            label.as_ptr().cast(),
+            stack as u32,
+            arg,
+            5,
+            core::ptr::null_mut(),
+            NO_AFFINITY,
+        )
+    };
+    if created == 1 {
+        Ok(())
+    } else {
+        // The task was not created, so the job is still ours to free.
+        // SAFETY: same pointer as above, never handed to a task.
+        drop(unsafe { Box::from_raw(arg as *mut TaskStart) });
+        Err(format!(
+            "no memory for the {name} task ({stack} byte stack)"
+        ))
+    }
+}
+
+/// Measure what a finished helper thread leaves behind on the heap, for both ways of making
+/// one, with and without the thread writing to the log. Prints one `THREADLEAK` line each.
+/// The `std::thread` rounds really do leak, so this runs only in the benchmark build.
+#[cfg(feature = "bench")]
+pub fn thread_leak_report() {
+    const ROUNDS: usize = 40;
+    fn batch(
+        label: &str,
+        logs: bool,
+        spawn: fn(
+            &'static str,
+            usize,
+            Box<dyn FnOnce() + Send>,
+        ) -> core::result::Result<(), String>,
+    ) {
+        // One warm-up thread first, so one-time allocations are not counted.
+        for round in 0..=ROUNDS {
+            if round == 1 {
+                std::thread::sleep(Duration::from_millis(300));
+                LEAK_BASE.store(heap_free(), core::sync::atomic::Ordering::Relaxed);
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let started = spawn(
+                "leaktest",
+                4096,
+                Box::new(move || {
+                    if logs {
+                        log::info!("leak test thread");
+                    }
+                    let _ = tx.send(());
+                }),
+            );
+            if started.is_ok() {
+                let _ = rx.recv();
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let before = LEAK_BASE.load(core::sync::atomic::Ordering::Relaxed);
+        let lost = before.saturating_sub(heap_free());
+        println!(
+            "THREADLEAK kind={label} logs={} threads={ROUNDS} bytes_lost={lost} per_thread={}",
+            logs as u8,
+            lost / ROUNDS
+        );
+    }
+    fn std_spawn(
+        name: &'static str,
+        stack: usize,
+        job: Box<dyn FnOnce() + Send>,
+    ) -> core::result::Result<(), String> {
+        std::thread::Builder::new()
+            .name(name.into())
+            .stack_size(stack)
+            .spawn(job)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+    batch("std", false, std_spawn);
+    batch("std", true, std_spawn);
+    batch("rtos", false, rtos_spawn);
+    batch("rtos", true, rtos_spawn);
+}
+
+#[cfg(feature = "bench")]
+static LEAK_BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);

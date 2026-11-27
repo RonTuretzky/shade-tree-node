@@ -1054,6 +1054,20 @@ pub fn turn(core: &Shared, exec: &mut crate::rt::Executor) -> usize {
     }
     if crate::rt::progress() == before {
         std::thread::sleep(Duration::from_millis(2));
+        LAST_PAUSE.with(|p| p.set(Instant::now()));
+    } else if LAST_PAUSE.with(|p| p.get().elapsed()) > BUSY_STRETCH {
+        // Under sustained load the loop never idles. On an RTOS that starves the idle task,
+        // which is what frees the stacks of finished threads and feeds the watchdog, so give
+        // it one tick at a fixed cadence.
+        std::thread::sleep(Duration::from_millis(1));
+        LAST_PAUSE.with(|p| p.set(Instant::now()));
     }
     alive
+}
+
+/// The longest the loop runs without sleeping at all.
+const BUSY_STRETCH: Duration = Duration::from_millis(100);
+
+thread_local! {
+    static LAST_PAUSE: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
 }

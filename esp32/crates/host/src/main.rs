@@ -241,7 +241,6 @@ fn main() {
             freshness: Duration::from_secs(node.config().epoch_seconds),
             slash_key,
             tiers: vec![8],
-            thread_stack: 1024 * 1024,
             exclusive: false,
         });
     }
@@ -250,7 +249,6 @@ fn main() {
             http: http.clone(),
             urls: DEFAULT_URLS.iter().map(|u| u.to_string()).collect(),
             interval: Duration::from_secs(600),
-            thread_stack: 1024 * 1024,
             exclusive: false,
         });
     }

@@ -200,7 +200,11 @@ impl Node {
                 let mut any_ok = false;
                 for (elder, route) in config.elders.iter().zip(routes.iter_mut()) {
                     let name = onion_address(elder);
-                    match node.announce(elder, &config, route).await {
+                    let outcome = {
+                        let _turn = microtor::rt::background().await;
+                        node.announce(elder, &config, route).await
+                    };
+                    match outcome {
                         Ok(AnnounceOutcome::Accepted { staked, ttl }) => {
                             any_ok = true;
                             log::info!("announced to {name}: staked={staked} ttl={ttl}s");

@@ -148,6 +148,7 @@ impl Limits {
 thread_local! {
     static LIMITS: Cell<Limits> = const { Cell::new(Limits::DESKTOP) };
     static HEAVY: Cell<bool> = const { Cell::new(false) };
+    static BACKGROUND: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn limits() -> Limits {
@@ -184,6 +185,37 @@ pub async fn heavy() -> Heavy {
     .await
 }
 
+/// Held by the one background job that is running: a directory refresh, a descriptor publish,
+/// an announce to an Elder, an HTTPS request. Each of them holds tens of kilobytes for seconds
+/// at a time, and on a small device two of them overlapping (a chain poll landing in the
+/// middle of the descriptor uploads) can exhaust the heap. Work a client is waiting on (a
+/// proof check) does not take this, so it never queues behind a publish.
+///
+/// Take it before [`heavy`], never after, so the two cannot deadlock.
+pub struct Background(());
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        BACKGROUND.with(|b| b.set(false));
+        note_progress();
+    }
+}
+
+/// Wait for the background-job slot.
+pub async fn background() -> Background {
+    std::future::poll_fn(|_| {
+        BACKGROUND.with(|b| {
+            if b.get() {
+                Poll::Pending
+            } else {
+                b.set(true);
+                Poll::Ready(Background(()))
+            }
+        })
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +237,37 @@ mod tests {
         while exec.turn() > 0 {}
         assert_eq!(log.borrow().len(), 6);
         assert_eq!(&log.borrow()[..3], &[(0, 0), (1, 0), (2, 0)]);
+    }
+
+    #[test]
+    fn background_jobs_take_turns_and_leave_the_heavy_slot_alone() {
+        let running = Rc::new(Cell::new(0u32));
+        let most = Rc::new(Cell::new(0u32));
+        let checks = Rc::new(Cell::new(0u32));
+        let mut exec = Executor::new();
+        for _ in 0..3 {
+            let (running, most) = (running.clone(), most.clone());
+            spawn(async move {
+                let _turn = background().await;
+                running.set(running.get() + 1);
+                most.set(most.get().max(running.get()));
+                for _ in 0..3 {
+                    yield_now().await;
+                }
+                running.set(running.get() - 1);
+            });
+        }
+        // A proof check only needs the heavy slot, so it runs while a background job holds
+        // its turn.
+        let (running2, checks2) = (running.clone(), checks.clone());
+        spawn(async move {
+            let _heavy = heavy().await;
+            checks2.set(running2.get());
+        });
+        while exec.turn() > 0 {}
+        assert_eq!(most.get(), 1);
+        assert_eq!(checks.get(), 1);
+        assert_eq!(running.get(), 0);
     }
 
     #[test]
