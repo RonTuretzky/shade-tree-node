@@ -26,6 +26,53 @@ pub fn calculate_signal_hash(message: &str) -> String {
     (BigUint::from_bytes_be(&digest) >> 8u32).to_str_radix(10)
 }
 
+/// A public signal (nullifier, share, external nullifier) as the canonical decimal of the
+/// field element it denotes. The proof check parses signals with `rln::parse_fr`, which also
+/// takes leading zeros, surrounding whitespace and `0x` hex, so one element has many
+/// spellings; anything keyed on a signal (the spent set, the per-nullifier cap, the byte
+/// budget, a session book's slot) must use this form, or one proof respelled would be
+/// admitted again as a fresh slot. Canonical clients already send this form, so nothing
+/// changes for them. A string the parser refuses never passes the proof check; it is
+/// returned as it is.
+pub fn canonical_signal(s: &str) -> String {
+    match crate::rln::parse_fr(s) {
+        Ok(f) => crate::rln::fr_to_dec(&f),
+        Err(_) => s.to_string(),
+    }
+}
+
+/// Where `json` first nests arrays and objects more than `max` deep (brackets inside strings
+/// do not count), or `None` if it never does. A cheap scan to run before `serde_json`, whose
+/// parser recurses once per level: on aarch64 that took 352 bytes of stack a level, and its
+/// own limit of 127 levels far more than the device's tasks have. Every parse of bytes that
+/// came from the network goes through this first.
+pub fn too_deep(json: &[u8], max: usize) -> Option<usize> {
+    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    for (at, &b) in json.iter().enumerate() {
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > max {
+                    return Some(at);
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// A signal field must be non-empty, bounded, and free of the delimiter.
 pub fn signal_field_safe(s: &str, max_len: usize) -> bool {
     !s.is_empty() && s.chars().count() <= max_len && !s.contains(['\n', '\r'])
@@ -292,6 +339,18 @@ pub fn build_announce(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nesting_is_counted_outside_strings_only() {
+        assert_eq!(too_deep(b"[[]]", 2), None);
+        assert_eq!(too_deep(b"[[[]]]", 2), Some(2));
+        assert_eq!(too_deep(br#"{"a":{"b":[1]}}"#, 3), None);
+        assert_eq!(too_deep(br#"{"a":{"b":[1]}}"#, 2), Some(10));
+        // Brackets in strings, escaped quotes and backslashes included, are not nesting.
+        assert_eq!(too_deep(br#"{"m":"[[[[\"{{{{\\"}"#, 1), None);
+        assert_eq!(too_deep(br#"["\\",[[]]]"#, 2), Some(7));
+        assert_eq!(too_deep("[".repeat(100_000).as_bytes(), 8), Some(8));
+    }
     use microtor::crypto::{ed_verify, EdExpanded};
     use microtor::util::hex_decode;
 

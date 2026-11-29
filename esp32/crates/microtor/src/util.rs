@@ -11,19 +11,24 @@ pub fn b64_decode(input: &str) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+/// A base64 character's value; `Ok(None)` for padding and whitespace, which are skipped.
+fn b64_value(c: u8) -> Result<Option<u8>, Error> {
+    Ok(Some(match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        b'=' | b'\n' | b'\r' | b' ' => return Ok(None),
+        _ => return Err(Error::Parse("base64")),
+    }))
+}
+
 pub fn b64_decode_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
     let mut acc: u32 = 0;
     let mut bits = 0u32;
     for &c in input {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' | b'\n' | b'\r' | b' ' => continue,
-            _ => return Err(Error::Parse("base64")),
-        };
+        let Some(v) = b64_value(c)? else { continue };
         acc = (acc << 6) | u32::from(v);
         bits += 6;
         if bits >= 8 {
@@ -32,6 +37,30 @@ pub fn b64_decode_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
             acc &= (1 << bits) - 1;
         }
     }
+    Ok(())
+}
+
+/// Decode the base64 in `buf[start..end]` into the front of `buf`, and cut `buf` to the
+/// decoded bytes. Four characters make at most three bytes, so every byte is written behind
+/// the characters still to be read: a large object needs no second buffer.
+pub fn b64_decode_in_place(buf: &mut Vec<u8>, start: usize, end: usize) -> Result<(), Error> {
+    let end = end.min(buf.len());
+    let (mut acc, mut bits, mut written) = (0u32, 0u32, 0usize);
+    for i in start..end {
+        let Some(v) = b64_value(buf[i])? else {
+            continue;
+        };
+        acc = (acc << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            // `written` <= the characters read so far * 3 / 4 < `i` + 1.
+            buf[written] = (acc >> bits) as u8;
+            written += 1;
+            acc &= (1 << bits) - 1;
+        }
+    }
+    buf.truncate(written);
     Ok(())
 }
 
@@ -245,6 +274,31 @@ impl LineSplitter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_decodes_in_place_like_into_a_new_buffer() {
+        for len in [0usize, 1, 2, 3, 47, 48, 49, 1000] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 31 + 7) as u8).collect();
+            for pad in [false, true] {
+                let mut text = String::from("head\n");
+                let encoded = b64_encode(&data, pad);
+                let start = text.len();
+                for (i, c) in encoded.chars().enumerate() {
+                    if i > 0 && i % 64 == 0 {
+                        text.push('\n');
+                    }
+                    text.push(c);
+                }
+                let end = text.len();
+                text.push_str("\ntail");
+                let mut buf = text.into_bytes();
+                b64_decode_in_place(&mut buf, start, end).unwrap();
+                assert_eq!(buf, data, "len {len} pad {pad}");
+            }
+        }
+        let mut bad = b"ab!c".to_vec();
+        assert!(b64_decode_in_place(&mut bad, 0, 4).is_err());
+    }
 
     #[test]
     fn base64_round_trips() {

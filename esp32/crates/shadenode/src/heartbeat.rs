@@ -30,6 +30,9 @@ pub struct ElderRoute {
     known: Option<(Vec<IntroInfo>, [u8; 32], std::time::Instant)>,
 }
 const REPLY_LIMIT: usize = 16 * 1024;
+/// Deepest nesting accepted in an Elder's reply (a flat object: `ok`, `staked`, `ttl`, an
+/// error message).
+const MAX_REPLY_DEPTH: usize = 8;
 
 #[derive(Clone, Debug)]
 pub struct HeartbeatConfig {
@@ -168,7 +171,13 @@ impl Node {
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
             .ok_or(microtor::Error::Parse("announce reply"))?;
-        let json: Value = serde_json::from_slice(&reply[split + 4..])
+        let body = &reply[split + 4..];
+        // An Elder's reply is one flat object; anything nested deeper is not worth the
+        // event loop's stack (see `proto::too_deep`).
+        if crate::proto::too_deep(body, MAX_REPLY_DEPTH).is_some() {
+            return Err(microtor::Error::Parse("announce reply body"));
+        }
+        let json: Value = serde_json::from_slice(body)
             .map_err(|_| microtor::Error::Parse("announce reply body"))?;
         if json["ok"] == Value::Bool(true) {
             Ok(AnnounceOutcome::Accepted {

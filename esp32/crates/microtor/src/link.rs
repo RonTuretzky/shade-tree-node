@@ -6,6 +6,8 @@
 //! The one unauthenticated use, CREATE_FAST directory circuits, only ever carries documents
 //! that are checked against directory-authority signatures or consensus digests.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io::{Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::rc::Rc;
@@ -22,17 +24,86 @@ use crate::{Error, Result};
 
 /// The largest TLS record a relay may send, plus header and tag.
 const TLS_READ_BUF: usize = 16_640;
-/// Room for eight cells per outgoing record.
+/// One outgoing record. The buffer also holds the record's header and tag, so a record
+/// carries a little under eight cells (7.87).
 const TLS_WRITE_BUF: usize = 8 * CELL_LEN + 64;
 /// Variable-length cells after the handshake are padding; nothing legitimate is larger.
 const MAX_VAR_CELL: usize = 8 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// A non-blocking socket presented as a blocking one with a deadline. The loop polls the
-/// socket for readability first, so a read here only waits for the rest of a TLS record that
-/// is already on its way.
+/// Past this much waiting in the outbox the loop stops reading the link (see
+/// [`Link::backlogged`]): more than one whole record means the socket's send buffer is full
+/// and a record more is queued. Replies to what is read (an END for a refused BEGIN, a
+/// SENDME) are not gated like stream data, so without this a peer that sends them faster
+/// than the uplink drains filled the outbox in about a second and the link was dropped.
+/// Normal traffic never gets here: stream data waits while anything at all is queued.
+const READ_PAUSE: usize = TLS_WRITE_BUF;
+
+/// Bytes of finished TLS records the socket has not taken yet. What can be queued while the
+/// link is backed up is bounded by construction, whatever the peers send:
+/// - stream data waits while anything at all is queued (see [`Link::congested`]);
+/// - replies to the cells being read stop with the reading, above [`READ_PAUSE`], at most
+///   one record later (a record joins the outbox when it fills);
+/// - replies tasks make that can wait (CONNECTED, END) wait in the core, not here;
+/// - what is left goes out at once: SENDMEs, DESTROYs and the cells of circuit handshakes in
+///   progress, a few per circuit.
+///
+/// That is two records plus those few cells; reaching six means the relay has stopped taking
+/// our bytes for good.
+const OUTBOX_MAX: usize = 6 * TLS_WRITE_BUF;
+
+/// TLS records waiting for room in the socket's send buffer.
+///
+/// Writing must never block the loop (reading still can, for the rest of a record already on
+/// its way; see `Sock`). While it waited for the guard to acknowledge data,
+/// nothing read the sockets, their unread segments held every Wi-Fi receive buffer, and the
+/// driver then dropped the very acknowledgements the write was waiting for: the link stalled
+/// until `IO_TIMEOUT` killed it and every circuit on it.
+struct Outbox {
+    bytes: VecDeque<u8>,
+    /// When the socket last took bytes while some were waiting.
+    progress: Instant,
+}
+
+impl Outbox {
+    /// Move as much as the socket takes right now.
+    fn drain(&mut self, stream: &TcpStream) -> std::io::Result<()> {
+        while !self.bytes.is_empty() {
+            let (front, _) = self.bytes.as_slices();
+            match (&*stream).write(front) {
+                Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    self.bytes.drain(..n);
+                    self.progress = Instant::now();
+                    note_progress();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if self.bytes.is_empty() {
+            if self.bytes.capacity() > TLS_WRITE_BUF {
+                // A burst of control cells grew it; do not keep that memory.
+                self.bytes.shrink_to(TLS_WRITE_BUF);
+            }
+        } else if self.progress.elapsed() > IO_TIMEOUT {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
+}
+
+/// A non-blocking socket presented to the TLS layer as a blocking one. Writes always succeed
+/// at once and queue what the socket cannot take in the outbox. Reads wait with a deadline;
+/// the loop polls the socket for readability first, so a read here only waits for the rest of
+/// a TLS record that is already on its way. That wait does block the loop (up to
+/// `IO_TIMEOUT`; 367 ms was seen on a desktop). It drains the outbox meanwhile, and on the
+/// device received frames are copied out of the radio's buffers, so sockets left unread
+/// meanwhile cannot starve the link of its ACKs.
 struct Sock {
     stream: Rc<TcpStream>,
+    outbox: Rc<RefCell<Outbox>>,
 }
 
 impl embedded_io::ErrorType for Sock {
@@ -48,6 +119,8 @@ impl embedded_io::Read for Sock {
                     if start.elapsed() > IO_TIMEOUT {
                         return Err(std::io::ErrorKind::TimedOut.into());
                     }
+                    // The relay may be waiting for our bytes before it sends the rest.
+                    self.outbox.borrow_mut().drain(&self.stream)?;
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -59,19 +132,29 @@ impl embedded_io::Read for Sock {
 
 impl embedded_io::Write for Sock {
     fn write(&mut self, buf: &[u8]) -> core::result::Result<usize, Self::Error> {
-        let start = Instant::now();
-        loop {
-            match (&*self.stream).write(buf) {
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if start.elapsed() > IO_TIMEOUT {
-                        return Err(std::io::ErrorKind::TimedOut.into());
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
+        let mut outbox = self.outbox.borrow_mut();
+        outbox.drain(&self.stream)?;
+        let mut rest = buf;
+        if outbox.bytes.is_empty() {
+            outbox.progress = Instant::now();
+            while !rest.is_empty() {
+                match (&*self.stream).write(rest) {
+                    Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                    Ok(n) => rest = &rest[n..],
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                other => return other,
             }
         }
+        if outbox.bytes.len() + rest.len() > OUTBOX_MAX {
+            // Only control cells bypass `Link::congested`; this many means the relay has
+            // stopped reading for good.
+            log::warn!("link outbox full ({} bytes queued)", outbox.bytes.len());
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        }
+        outbox.bytes.extend(rest);
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> core::result::Result<(), Self::Error> {
@@ -157,6 +240,7 @@ pub struct Link {
     _read_buf: Box<[u8]>,
     _write_buf: Box<[u8]>,
     stream: Rc<TcpStream>,
+    outbox: Rc<RefCell<Outbox>>,
     parser: CellParser,
     /// The TLS layer still holds decrypted bytes we have not taken.
     buffered: bool,
@@ -189,8 +273,15 @@ impl Link {
                 core::slice::from_raw_parts_mut(write_buf.as_mut_ptr(), write_buf.len()),
             )
         };
+        // Room for the rest of one record, reserved now while the heap is in one piece rather
+        // than on the first backlog in the middle of a transfer.
+        let outbox = Rc::new(RefCell::new(Outbox {
+            bytes: VecDeque::with_capacity(TLS_WRITE_BUF),
+            progress: Instant::now(),
+        }));
         let sock = Sock {
             stream: stream.clone(),
+            outbox: outbox.clone(),
         };
         let mut tls: TlsConnection<'static, Sock, Aes128GcmSha256> =
             TlsConnection::new(sock, read_ref, write_ref);
@@ -209,6 +300,7 @@ impl Link {
             _read_buf: read_buf,
             _write_buf: write_buf,
             stream,
+            outbox,
             parser: CellParser::new(),
             buffered: false,
             dirty: false,
@@ -225,7 +317,7 @@ impl Link {
     fn handshake(&mut self) -> Result<()> {
         // VERSIONS: 2-byte circuit id, command, length, then the versions we speak (4 and 5).
         self.write_all(&[0, 0, cmd::VERSIONS, 0, 4, 0, 4, 0, 5])?;
-        self.flush()?;
+        self.flush_record()?;
 
         let deadline = Instant::now() + IO_TIMEOUT;
         let mut version = 0u16;
@@ -291,12 +383,41 @@ impl Link {
         self.write_all(&buf)
     }
 
+    /// Hand the socket what it will take and close the record under construction. Never
+    /// waits; the rest goes out on later calls. While earlier records are still waiting the
+    /// open record stays open, so the control cells sent meanwhile share one record instead
+    /// of each becoming its own.
     pub fn flush(&mut self) -> Result<()> {
-        if self.dirty {
-            self.tls.flush().map_err(|_| Error::Tls)?;
-            self.dirty = false;
+        self.outbox.borrow_mut().drain(&self.stream)?;
+        if self.dirty && !self.congested() {
+            self.flush_record()?;
+            self.outbox.borrow_mut().drain(&self.stream)?;
         }
         Ok(())
+    }
+
+    fn flush_record(&mut self) -> Result<()> {
+        self.tls.flush().map_err(|_| Error::Tls)?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// The socket's send buffer is full and records are waiting. Stream data should wait too:
+    /// queueing it here would only move the backlog from the kernel into our heap.
+    pub fn congested(&self) -> bool {
+        !self.outbox.borrow().bytes.is_empty()
+    }
+
+    /// So much is waiting that reading more (and so producing more replies) should wait too.
+    /// What we do not read stays in the kernel's receive window; the outbox keeps draining as
+    /// the relay takes our bytes, whether or not we read.
+    pub fn backlogged(&self) -> bool {
+        self.outbox.borrow().bytes.len() > READ_PAUSE
+    }
+
+    /// Bytes waiting in the outbox.
+    pub fn queued(&self) -> usize {
+        self.outbox.borrow().bytes.len()
     }
 
     fn readable(&self) -> Result<bool> {
@@ -351,6 +472,107 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A socket pair over loopback; the far end reads only when told to.
+    fn socket_pair() -> (Sock, TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (far, _) = listener.accept().unwrap();
+        near.set_nonblocking(true).unwrap();
+        let sock = Sock {
+            stream: Rc::new(near),
+            outbox: Rc::new(RefCell::new(Outbox {
+                bytes: VecDeque::with_capacity(TLS_WRITE_BUF),
+                progress: Instant::now(),
+            })),
+        };
+        (sock, far)
+    }
+
+    /// Records of distinct content, so a lost, repeated or reordered byte shows.
+    fn record(n: u32) -> Vec<u8> {
+        (0..TLS_WRITE_BUF as u32)
+            .map(|i| (n.wrapping_mul(131).wrapping_add(i * 7) % 251) as u8)
+            .collect()
+    }
+
+    #[test]
+    fn outbox_keeps_order_across_partial_writes_and_has_a_cap() {
+        use embedded_io::Write as _;
+        let (mut sock, mut far) = socket_pair();
+        // Write whole records until the kernel's buffers are full and the outbox holds the
+        // rest; every write is taken whole until the cap.
+        let mut sent = Vec::new();
+        let mut n = 0u32;
+        let refused = loop {
+            let r = record(n);
+            match sock.write(&r) {
+                Ok(len) => {
+                    assert_eq!(len, r.len(), "writes are taken whole");
+                    sent.extend_from_slice(&r);
+                }
+                Err(e) => break e,
+            }
+            n += 1;
+            assert!(n < 100_000, "the kernel never pushed back");
+        };
+        assert_eq!(refused.kind(), std::io::ErrorKind::OutOfMemory);
+        let queued = sock.outbox.borrow().bytes.len();
+        assert!(
+            queued > OUTBOX_MAX - TLS_WRITE_BUF && queued <= OUTBOX_MAX,
+            "{queued}"
+        );
+
+        // The far end reads; the outbox drains without any further writes, in order.
+        let reader = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 65536];
+            far.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            while let Ok(k) = far.read(&mut buf) {
+                if k == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..k]);
+            }
+            got
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !sock.outbox.borrow().bytes.is_empty() {
+            assert!(Instant::now() < deadline);
+            sock.outbox.borrow_mut().drain(&sock.stream).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(sock.outbox.borrow().bytes.capacity() <= 2 * TLS_WRITE_BUF);
+        drop(sock);
+        let got = reader.join().unwrap();
+        assert_eq!(got.len(), sent.len());
+        assert!(got == sent, "bytes reordered or corrupted");
+    }
+
+    #[test]
+    fn outbox_gives_up_after_the_timeout_without_progress() {
+        let (sock, _far) = socket_pair();
+        let mut outbox = sock.outbox.borrow_mut();
+        outbox.bytes.extend([1u8, 2, 3]);
+        // Pretend the socket last took bytes long ago, and make it unable to take any now by
+        // filling it first.
+        // Fill it until the kernel takes nothing at all, also after what was queued has had
+        // time to move to the far end's receive buffer.
+        let filler = vec![0u8; 1 << 20];
+        loop {
+            let mut took = false;
+            while (&*sock.stream).write(&filler).is_ok() {
+                took = true;
+            }
+            if !took {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        outbox.progress = Instant::now() - IO_TIMEOUT - Duration::from_secs(1);
+        let e = outbox.drain(&sock.stream).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn parser_reassembles_split_cells() {

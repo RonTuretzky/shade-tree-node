@@ -6,6 +6,8 @@
 
 use std::collections::HashMap;
 
+use crate::proto::canonical_signal;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Admission {
     /// First sighting of this nullifier.
@@ -75,6 +77,15 @@ impl SpentSet {
         nonce: &str,
         now_ms: u64,
     ) -> Admission {
+        // One field element, one key, however it was spelled (see `canonical_signal`): the
+        // same proof respelled is a replay of the same share, never an over-spend, and two
+        // different shares are an over-spend however either is spelled.
+        let (nullifier, x, y) = (
+            canonical_signal(nullifier),
+            canonical_signal(x),
+            canonical_signal(y),
+        );
+        let (nullifier, x, y) = (nullifier.as_str(), x.as_str(), y.as_str());
         let envelope_key = format!("{nullifier}|{x}|{nonce}");
         match self.seen.get_mut(nullifier) {
             None => {
@@ -127,8 +138,13 @@ pub struct Budget {
     idle_ms: u64,
 }
 
+/// The key of one proof slot, from canonical signals (see `canonical_signal`).
 pub fn slot_key(external_nullifier: &str, nullifier: &str) -> String {
-    format!("{external_nullifier}\0{nullifier}")
+    format!(
+        "{}\0{}",
+        canonical_signal(external_nullifier),
+        canonical_signal(nullifier)
+    )
 }
 
 impl Budget {
@@ -184,6 +200,92 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every way `rln::parse_fr` lets a client spell one field element.
+    fn spellings(canonical: &str) -> Vec<String> {
+        let hex = num_bigint::BigUint::parse_bytes(canonical.as_bytes(), 10)
+            .unwrap()
+            .to_str_radix(16);
+        vec![
+            canonical.to_string(),
+            format!("0{canonical}"),
+            format!("000{canonical}"),
+            format!(" {canonical}"),
+            format!("{canonical}\n"),
+            format!("\t {canonical} \r\n"),
+            format!("0x{hex}"),
+            format!("0x000{hex}"),
+            format!(" 0x{hex} "),
+        ]
+    }
+
+    const N: &str = "8749305838470394839283748392837483928374839283748392837483928374";
+    const X: &str = "11111111111111111111111111111111111111111111111111";
+    const Y: &str = "22222222222222222222222222222222222222222222222222";
+    const X2: &str = "33333333333333333333333333333333333333333333333333";
+    const Y2: &str = "44444444444444444444444444444444444444444444444444";
+
+    #[test]
+    fn a_respelled_proof_is_the_same_proof() {
+        for n in spellings(N) {
+            for (x, y) in spellings(X).into_iter().zip(spellings(Y)) {
+                // Retry rule: the same envelope again within the window is a harmless replay.
+                let mut set = SpentSet::new(60, 5000, 8);
+                assert_eq!(set.admit(N, X, Y, "nonce", 1000), Admission::First);
+                assert_eq!(
+                    set.admit(&n, &x, &y, "nonce", 2000),
+                    Admission::Replay,
+                    "{n:?} {x:?}"
+                );
+                // Replay refusal: after the window, the same proof is refused, not admitted.
+                assert_eq!(
+                    set.admit(&n, &x, &y, "nonce", 9000),
+                    Admission::Refused("replayed-envelope"),
+                    "{n:?} {x:?}"
+                );
+                // Respelled first, canonical after: the same.
+                let mut set = SpentSet::new(60, 5000, 8);
+                assert_eq!(set.admit(&n, &x, &y, "nonce", 1000), Admission::First);
+                assert_eq!(
+                    set.admit(N, X, Y, "nonce", 9000),
+                    Admission::Refused("replayed-envelope")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_shares_are_an_over_spend_however_spelled() {
+        for n in spellings(N) {
+            for (x2, y2) in spellings(X2).into_iter().zip(spellings(Y2)) {
+                let mut set = SpentSet::new(60, 5000, 8);
+                assert_eq!(set.admit(N, X, Y, "a", 1000), Admission::First);
+                assert_eq!(
+                    set.admit(&n, &x2, &y2, "b", 2000),
+                    Admission::OverSpend {
+                        first: (X.into(), Y.into()),
+                        second: (X2.into(), Y2.into()),
+                    },
+                    "{n:?} {x2:?}"
+                );
+                // And the slot stays closed under any spelling.
+                assert_eq!(
+                    set.admit(&n, X, Y, "a", 3000),
+                    Admission::Refused("rate-slashed")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn slot_keys_ignore_spelling() {
+        for e in spellings(X) {
+            for n in spellings(N) {
+                assert_eq!(slot_key(&e, &n), slot_key(X, N), "{e:?} {n:?}");
+            }
+        }
+        assert_ne!(slot_key(X, N), slot_key(X, X2));
+    }
 
     #[test]
     fn retries_replays_and_over_spends() {

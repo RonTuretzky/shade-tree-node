@@ -51,7 +51,8 @@ src/main.rs           boot sequence, then node::run()
 src/node.rs           the node on the device: NVS keys and settings, flash scratch, status line
 src/http.rs           HTTPS for chain reads and the canary (ESP-IDF client, certificate bundle)
 src/platform.rs       heap/stack helpers, chip info, Wi-Fi STA, NVS credentials, SNTP,
-                      UART0 console, Scratch partition, counting allocator
+                      UART0 console, Scratch partition, counting allocator, AES-CTR on
+                      the AES accelerator (relay-cell crypto)
 src/bench.rs          verifier benchmark                         (feature "bench")
 src/rln_verify.rs     vendored upstream verify.rs, MIT           (feature "bench")
 fixtures/             proof.json, envelope.json, gen/ (host generator)

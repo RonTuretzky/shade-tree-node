@@ -15,6 +15,21 @@ const BODY_LIMIT: usize = 8 * 1024;
 
 pub struct EspHttp;
 
+/// Free heap a request needs before it starts. A chain read's handshake and request took
+/// 11 to 28 KB (measured on the board, during downloads); this leaves 20 KB or more. Paused
+/// tunnels got the board there within 0.15 s every time it was measured (26 to 37 KB free
+/// before, 52 to 78 KB after).
+const HANDSHAKE_FREE: usize = 48 * 1024;
+
+/// Make sure a request has the memory its TLS handshake needs, pausing busy tunnels for it
+/// (`microtor::rt::make_room_blocking`). A chain read landing in the middle of a download
+/// ran the heap down to 6 KB (largest block 1.3 KB) before this, and both the handshake and
+/// the tunnel's radio transmissions failed. The pause ends with the job, however many
+/// requests the job makes (`shadenode::node::Node::http_job`).
+fn make_room() -> Result<(), String> {
+    microtor::rt::make_room_blocking(HANDSHAKE_FREE)
+}
+
 fn connection() -> Result<EspHttpConnection, String> {
     EspHttpConnection::new(&Configuration {
         buffer_size: Some(1024),
@@ -28,6 +43,7 @@ fn connection() -> Result<EspHttpConnection, String> {
 
 impl Http for EspHttp {
     fn post_json(&self, url: &str, body: &str) -> Result<String, String> {
+        make_room()?;
         let mut conn = connection()?;
         let length = body.len().to_string();
         let headers = [
@@ -59,6 +75,7 @@ impl Http for EspHttp {
     }
 
     fn get_status(&self, url: &str) -> Result<(u16, bool), String> {
+        make_room()?;
         let mut conn = connection()?;
         let headers = [
             ("Connection", "close"),

@@ -1,7 +1,6 @@
 //! Tor's cryptographic building blocks: hashes and MACs, the two circuit KDFs, the ntor and
 //! hs-ntor handshakes, ed25519 key blinding, and RSA signature opening for directory documents.
 
-use aes::cipher::{KeyIvInit, StreamCipher};
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use curve25519_dalek::scalar::Scalar;
@@ -16,9 +15,6 @@ use sha3::{Sha3_256, Shake256};
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::Error;
-
-pub type Aes128Ctr = ctr::Ctr128BE<aes::Aes128>;
-pub type Aes256Ctr = ctr::Ctr128BE<aes::Aes256>;
 
 /// Operating-system randomness.
 pub fn rand_bytes(buf: &mut [u8]) {
@@ -146,16 +142,169 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-pub fn aes128_ctr(key: &[u8; 16]) -> Aes128Ctr {
-    Aes128Ctr::new(key.into(), &[0u8; 16].into())
+/// AES in counter mode with a 128-bit big-endian counter, as Tor uses it for relay cells and
+/// onion-service documents.
+///
+/// The state is the raw key and the position in the keystream, not an expanded key schedule,
+/// so it is 72 bytes instead of the ~400 (AES-128) or ~500 (AES-256) of a software cipher,
+/// and every circuit holds two per hop. The work is done by [`set_aes_ctr_backend`]'s
+/// function when the platform has installed one (the ESP32's AES accelerator is five to
+/// seven times faster than software AES there), otherwise in software.
+pub struct AesCtr {
+    key: [u8; 32],
+    key_len: u8,
+    counter: [u8; 16],
+    keystream: [u8; 16],
+    /// Bytes of `keystream` already used (0 means a fresh block is needed).
+    offset: usize,
 }
 
-pub fn aes256_ctr(key: &[u8; 32], iv: &[u8; 16]) -> Aes256Ctr {
-    Aes256Ctr::new(key.into(), iv.into())
+/// Encrypts `data` in place, mbedTLS style: `keystream` holds the current block of keystream,
+/// `offset` how much of it is used, and `counter` the next counter block, incremented as a
+/// 128-bit big-endian number. `key` is 16 or 32 bytes. Returns false if it could not run, in
+/// which case it must not have touched anything.
+pub type AesCtrBackend = fn(
+    key: &[u8],
+    offset: &mut usize,
+    counter: &mut [u8; 16],
+    keystream: &mut [u8; 16],
+    data: &mut [u8],
+) -> bool;
+
+static AES_CTR_BACKEND: std::sync::OnceLock<AesCtrBackend> = std::sync::OnceLock::new();
+
+/// Install the platform's AES-CTR. Only the first call has an effect.
+pub fn set_aes_ctr_backend(backend: AesCtrBackend) {
+    let _ = AES_CTR_BACKEND.set(backend);
+}
+
+impl AesCtr {
+    pub fn new(key: &[u8], iv: &[u8; 16]) -> Self {
+        assert!(key.len() == 16 || key.len() == 32, "AES key length");
+        let mut padded = [0u8; 32];
+        padded[..key.len()].copy_from_slice(key);
+        Self {
+            key: padded,
+            key_len: key.len() as u8,
+            counter: *iv,
+            keystream: [0u8; 16],
+            offset: 0,
+        }
+    }
+
+    pub fn apply(&mut self, data: &mut [u8]) {
+        let key = &self.key[..usize::from(self.key_len)];
+        if let Some(backend) = AES_CTR_BACKEND.get() {
+            if backend(
+                key,
+                &mut self.offset,
+                &mut self.counter,
+                &mut self.keystream,
+                data,
+            ) {
+                return;
+            }
+        }
+        soft_aes_ctr(
+            key,
+            &mut self.offset,
+            &mut self.counter,
+            &mut self.keystream,
+            data,
+        );
+    }
+}
+
+/// [`AesCtrBackend`] in software. It expands the key once per call, which costs little next
+/// to a 509-byte cell on a desktop and is not used on the device.
+fn soft_aes_ctr(
+    key: &[u8],
+    offset: &mut usize,
+    counter: &mut [u8; 16],
+    keystream: &mut [u8; 16],
+    data: &mut [u8],
+) {
+    use aes::cipher::KeyInit;
+    match key.len() {
+        16 => ctr_with(
+            &aes::Aes128::new(key.into()),
+            offset,
+            counter,
+            keystream,
+            data,
+        ),
+        _ => ctr_with(
+            &aes::Aes256::new(key.into()),
+            offset,
+            counter,
+            keystream,
+            data,
+        ),
+    }
+}
+
+fn ctr_with(
+    cipher: &impl aes::cipher::BlockEncrypt<BlockSize = aes::cipher::consts::U16>,
+    offset: &mut usize,
+    counter: &mut [u8; 16],
+    keystream: &mut [u8; 16],
+    data: &mut [u8],
+) {
+    for byte in data {
+        if *offset == 0 {
+            *keystream = *counter;
+            cipher.encrypt_block(keystream.into());
+            for b in counter.iter_mut().rev() {
+                *b = b.wrapping_add(1);
+                if *b != 0 {
+                    break;
+                }
+            }
+        }
+        *byte ^= keystream[*offset];
+        *offset = (*offset + 1) % 16;
+    }
+}
+
+/// Check a backend against the CTR-AES128 and CTR-AES256 examples of NIST SP 800-38A
+/// (F.5.1, F.5.5: the first two blocks), fed in two uneven pieces so the keystream position
+/// is exercised too. For a platform to run once before [`set_aes_ctr_backend`]: a backend
+/// that produced a wrong keystream would break every circuit in a way that is hard to
+/// diagnose from outside.
+pub fn aes_ctr_backend_works(backend: AesCtrBackend) -> bool {
+    const IV: [u8; 16] = [
+        0xf0, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xfb, 0xfc, 0xfd, 0xfe,
+        0xff,
+    ];
+    const PLAIN: &str = "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51";
+    let cases = [
+        (
+            "2b7e151628aed2a6abf7158809cf4f3c",
+            "874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff",
+        ),
+        (
+            "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4",
+            "601ec313775789a5b7a7f504bbf3d228f443e3ca4d62b59aca84e990cacaf5c5",
+        ),
+    ];
+    cases.iter().all(|(key, expected)| {
+        let (Ok(key), Ok(mut data), Ok(expected)) = (
+            crate::util::hex_decode(key),
+            crate::util::hex_decode(PLAIN),
+            crate::util::hex_decode(expected),
+        ) else {
+            return false;
+        };
+        let (mut offset, mut counter, mut keystream) = (0usize, IV, [0u8; 16]);
+        let (head, tail) = data.split_at_mut(5);
+        backend(&key, &mut offset, &mut counter, &mut keystream, head)
+            && backend(&key, &mut offset, &mut counter, &mut keystream, tail)
+            && data == expected
+    })
 }
 
 pub fn aes256_ctr_apply(key: &[u8; 32], iv: &[u8; 16], data: &mut [u8]) {
-    aes256_ctr(key, iv).apply_keystream(data);
+    AesCtr::new(key, iv).apply(data);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -667,6 +816,85 @@ fn der_take(data: &[u8], tag: u8) -> Result<(&[u8], &[u8]), Error> {
 mod tests {
     use super::*;
     use crate::util::hex_decode;
+
+    #[test]
+    fn software_aes_passes_the_self_test_and_a_wrong_backend_fails() {
+        fn soft(
+            key: &[u8],
+            offset: &mut usize,
+            counter: &mut [u8; 16],
+            keystream: &mut [u8; 16],
+            data: &mut [u8],
+        ) -> bool {
+            soft_aes_ctr(key, offset, counter, keystream, data);
+            true
+        }
+        fn off_by_one(
+            key: &[u8],
+            offset: &mut usize,
+            counter: &mut [u8; 16],
+            keystream: &mut [u8; 16],
+            data: &mut [u8],
+        ) -> bool {
+            soft(key, offset, counter, keystream, data);
+            if let Some(b) = data.last_mut() {
+                *b ^= 1;
+            }
+            true
+        }
+        fn refuses(
+            _: &[u8],
+            _: &mut usize,
+            _: &mut [u8; 16],
+            _: &mut [u8; 16],
+            _: &mut [u8],
+        ) -> bool {
+            false
+        }
+        assert!(aes_ctr_backend_works(soft));
+        assert!(!aes_ctr_backend_works(off_by_one));
+        assert!(!aes_ctr_backend_works(refuses));
+    }
+
+    /// `AesCtr` against the RustCrypto CTR mode, fed in pieces that straddle block edges the
+    /// way 509-byte cells do.
+    #[test]
+    fn aes_ctr_matches_reference() {
+        use aes::cipher::{KeyIvInit, StreamCipher};
+        let iv: [u8; 16] = core::array::from_fn(|i| 0xf0 + i as u8);
+        let plain: Vec<u8> = (0..3000u32).map(|i| (i * 7 + 3) as u8).collect();
+        for key_len in [16usize, 32] {
+            let key: Vec<u8> = (0..key_len as u8).map(|i| i.wrapping_mul(29)).collect();
+            let mut expected = plain.clone();
+            if key_len == 16 {
+                ctr::Ctr128BE::<aes::Aes128>::new(key[..].into(), &iv.into())
+                    .apply_keystream(&mut expected);
+            } else {
+                ctr::Ctr128BE::<aes::Aes256>::new(key[..].into(), &iv.into())
+                    .apply_keystream(&mut expected);
+            }
+            let mut ours = plain.clone();
+            let mut cipher = AesCtr::new(&key, &iv);
+            let mut at = 0;
+            for piece in [509usize, 1, 15, 16, 17, 509, 0, 33].iter().cycle() {
+                let end = (at + piece).min(ours.len());
+                cipher.apply(&mut ours[at..end]);
+                at = end;
+                if at == ours.len() {
+                    break;
+                }
+            }
+            assert_eq!(ours, expected, "AES-{}", key_len * 8);
+        }
+        // The counter carries across all 128 bits.
+        let mut expected = vec![0u8; 64];
+        let wrap = [0xffu8; 16];
+        ctr::Ctr128BE::<aes::Aes128>::new(&[9u8; 16].into(), &wrap.into())
+            .apply_keystream(&mut expected);
+        let mut ours = vec![0u8; 64];
+        AesCtr::new(&[9u8; 16], &wrap).apply(&mut ours);
+        assert_eq!(ours, expected);
+    }
 
     fn h32(s: &str) -> [u8; 32] {
         hex_decode(s).unwrap().try_into().unwrap()

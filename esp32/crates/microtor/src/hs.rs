@@ -770,6 +770,10 @@ pub struct OnionConn {
     _circ: Circuit,
 }
 
+/// Free heap a descriptor fetch waits for: what checking one takes (15.2 KB for a 14 KB
+/// descriptor, measured on a desktop; `tests/descriptor_memory.rs`) and 20 KB to spare.
+const DESCRIPTOR_ROOM: usize = 36 * 1024;
+
 /// Fetch and decrypt the descriptor of `identity` from the directories found at the last
 /// refresh (the service must have been listed in `ServiceConfig::peers`, or the ring queried
 /// some other way).
@@ -803,23 +807,33 @@ pub async fn fetch_descriptor(
         let dir = &dirs[(start + i) % dirs.len()];
         let attempt = async {
             let circ = tor.circuit_to(dir).await?;
-            // Fetching and opening a descriptor takes a few tens of kilobytes at once.
+            // Fetching and opening a descriptor takes the downloaded text plus a little
+            // (15 KB in all for a 14 KB descriptor, measured on a desktop), at a moment a
+            // download may be holding most of the heap; it waits for room like an HTTPS
+            // request does, and tunnels pause until it is done.
             let _heavy = crate::rt::heavy().await;
+            let _resume = crate::rt::ResumeTunnels;
+            crate::rt::make_room(DESCRIPTOR_ROOM).await.map_err(|e| {
+                log::info!("descriptor fetch postponed: {e}");
+                Error::Unavailable("short of memory for a descriptor")
+            })?;
             let mut text = descriptor_buffer();
             dir_get(&circ, &path, &mut |chunk| {
                 if text.len() + chunk.len() > 50_000 {
                     return Err(Error::Parse("descriptor too large"));
+                }
+                // Past the usual size, grow by small steps: doubling would ask for one block
+                // twice the descriptor's size in the middle of the fetch.
+                if text.capacity() - text.len() < chunk.len() {
+                    text.reserve_exact(chunk.len().max(2048));
                 }
                 text.extend_from_slice(chunk);
                 Ok(())
             })
             .await?;
             drop(circ);
-            let text = String::from_utf8(text).map_err(|_| Error::Parse("descriptor utf8"))?;
-            let outer = parse_outer(&text, &blinded, now_unix())?;
-            // The text is not needed past its signature check; free it before the layers
-            // are opened.
-            drop(text);
+            // The downloaded text becomes the outer layer in place (see `parse_outer`).
+            let outer = parse_outer(text, &blinded, now_unix())?;
             parse_inner(outer, identity, &blinded, now_unix())
         };
         match attempt.await {

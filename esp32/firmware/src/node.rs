@@ -160,6 +160,16 @@ pub struct Platform {
 
 /// Run the node. Only returns on a configuration error; the caller keeps the radio alive.
 pub fn run(mut platform: Platform) -> Result<()> {
+    // Relay-cell AES on the accelerator: first, before any circuit exists, and only if it
+    // reproduces the NIST examples. A wrong keystream would break every circuit with
+    // nothing in the log to say why.
+    if microtor::crypto::aes_ctr_backend_works(platform::aes_ctr_hw) {
+        microtor::crypto::set_aes_ctr_backend(platform::aes_ctr_hw);
+    } else {
+        log::error!("AES accelerator failed its self-test; relay cells use software AES");
+    }
+    // Jobs that need a lot of heap at once wait for it (`microtor::rt::make_room`).
+    microtor::rt::set_free_heap(platform::heap_free);
     let store = Store::open(&platform.nvs)?;
     set_limits(Limits::SMALL);
 
@@ -324,8 +334,12 @@ pub fn run(mut platform: Platform) -> Result<()> {
     let mut last_status = Instant::now();
     let mut last_wifi_check = Instant::now();
     let mut announced = false;
+    // Lowest free heap the loop has seen since the last STATUS line. `heap_min` is the
+    // low-water mark since boot, which boot itself usually sets.
+    let mut heap_low = usize::MAX;
     loop {
         turn(tor.core(), &mut exec);
+        heap_low = heap_low.min(platform::heap_free());
         if last_wifi_check.elapsed() >= Duration::from_secs(5) {
             last_wifi_check = Instant::now();
             node.set_draining(platform::DRAIN.load(core::sync::atomic::Ordering::Relaxed));
@@ -350,7 +364,7 @@ pub fn run(mut platform: Platform) -> Result<()> {
             let stats = node.stats();
             let svc = service.stats();
             println!(
-                "STATUS uptime_s={} unix={} wifi={} intro_points={} circuits={} tunnels={} admitted={} refused={} bytes_up={} bytes_down={} verify_ms={} rendezvous={} publishes={} refreshes={} roots={} sessions={} tickets={} draining={} heap_free={} heap_largest={} heap_min={} stack_free_min={}",
+                "STATUS uptime_s={} unix={} wifi={} intro_points={} circuits={} tunnels={} admitted={} refused={} bytes_up={} bytes_down={} verify_ms={} rendezvous={} publishes={} refreshes={} roots={} sessions={} tickets={} draining={} heap_free={} heap_largest={} heap_low={} heap_min={} stack_free_min={}",
                 started.elapsed().as_secs(),
                 now_unix(),
                 platform.wifi.is_connected() as u8,
@@ -371,9 +385,11 @@ pub fn run(mut platform: Platform) -> Result<()> {
                 node.is_draining() as u8,
                 platform::heap_free(),
                 platform::heap_largest(),
+                heap_low,
                 platform::heap_min_free(),
                 platform::stack_high_water(),
             );
+            heap_low = usize::MAX;
         }
     }
 }

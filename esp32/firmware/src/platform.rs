@@ -92,6 +92,44 @@ pub fn idle_stack_high_water(core: i32) -> usize {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// AES accelerator
+// ---------------------------------------------------------------------------------------------
+
+/// `microtor`'s AES-CTR on the chip's AES accelerator, through ESP-IDF's own driver (the one
+/// mbedTLS uses, so the HTTPS client and this take turns on its lock). Measured on a 509-byte
+/// cell: 101 us, against 525 us (AES-128) and 686 us (AES-256) for the software cipher. The
+/// driver holds a spinlock with interrupts off on this core for the length of one call,
+/// about 100 us per cell; the radio runs on the other core.
+pub fn aes_ctr_hw(
+    key: &[u8],
+    offset: &mut usize,
+    counter: &mut [u8; 16],
+    keystream: &mut [u8; 16],
+    data: &mut [u8],
+) -> bool {
+    let mut ctx = sys::esp_aes_context::default();
+    let ptr = data.as_mut_ptr();
+    // SAFETY: `ctx` is initialised before use and zeroed by `esp_aes_free`. The driver reads
+    // each input byte before it writes the same output byte, so encrypting in place is fine;
+    // every pointer is valid for the length passed.
+    unsafe {
+        sys::esp_aes_init(&mut ctx);
+        let ok = sys::esp_aes_setkey(&mut ctx, key.as_ptr(), (key.len() * 8) as u32) == 0
+            && sys::esp_aes_crypt_ctr(
+                &mut ctx,
+                data.len(),
+                offset,
+                counter.as_mut_ptr(),
+                keystream.as_mut_ptr(),
+                ptr,
+                ptr,
+            ) == 0;
+        sys::esp_aes_free(&mut ctx);
+        ok
+    }
+}
+
 /// Microseconds since boot (64-bit, monotonic, 1 us resolution).
 pub fn now_us() -> i64 {
     unsafe { sys::esp_timer_get_time() }
@@ -844,9 +882,28 @@ struct TaskStart {
     job: Box<dyn FnOnce() + Send + 'static>,
 }
 
-/// The deepest any helper task has gone into its stack, so the sizes can be checked against
-/// what the jobs really need.
-static DEEPEST_STACK_USE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// The deepest each kind of helper task (by name) has gone into its stack, so each size can
+/// be checked against what its jobs really need. One entry per name; there are a handful.
+static DEEPEST_STACK_USE: std::sync::Mutex<Vec<(&'static str, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Record a finished task's stack use. True when it is the deepest yet for that name.
+fn note_stack_use(name: &'static str, used: usize) -> bool {
+    let mut deepest = DEEPEST_STACK_USE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match deepest.iter_mut().find(|(n, _)| *n == name) {
+        Some((_, most)) if used <= *most => false,
+        Some((_, most)) => {
+            *most = used;
+            true
+        }
+        None => {
+            deepest.push((name, used));
+            true
+        }
+    }
+}
 
 /// Start a FreeRTOS task that runs `job` and deletes itself: the node's `Spawn` on this
 /// platform. It bypasses `std::thread`, because every finished `std::thread` leaves about
@@ -866,8 +923,7 @@ pub fn rtos_spawn(
         // SAFETY: a null handle means the calling task.
         let unused = unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) } as usize;
         let used = stack.saturating_sub(unused);
-        let deepest = DEEPEST_STACK_USE.fetch_max(used, core::sync::atomic::Ordering::Relaxed);
-        if used > deepest + 512 {
+        if note_stack_use(name, used) {
             println!("TASK name={name} stack={stack} used={used}");
         }
         // SAFETY: a null handle deletes the calling task; this call does not return.

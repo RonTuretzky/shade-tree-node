@@ -97,7 +97,7 @@ impl Node {
                     } else {
                         None
                     };
-                    let probe = node.heavy_job(move || http.get_status(&target)).await;
+                    let probe = node.http_job(move || http.get_status(&target)).await;
                     outcomes.push(match probe.and_then(|r| r) {
                         Ok((status, mitigated)) => classify(status, mitigated),
                         Err(_) => Outcome::Unknown,

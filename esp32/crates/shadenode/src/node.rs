@@ -66,8 +66,10 @@ pub struct NodeConfig {
     pub spawn: Spawn,
     /// How long to keep trying when a thread's stack cannot be allocated right now.
     pub spawn_patience: Duration,
-    /// Stack for a heavy job (a pairing, an HTTPS request).
+    /// Stack for a heavy job (a pairing, a slash).
     pub verify_stack: usize,
+    /// Stack for an HTTPS request (a chain read, a canary probe).
+    pub http_stack: usize,
     /// Stack for a dial (DNS and connect).
     pub dial_stack: usize,
     /// One deadline for connecting to a destination, shared by its addresses.
@@ -109,6 +111,7 @@ impl Default for NodeConfig {
             spawn: crate::worker::std_spawn,
             spawn_patience: Duration::from_secs(8),
             verify_stack: 512 * 1024,
+            http_stack: 256 * 1024,
             dial_stack: 256 * 1024,
             connect_timeout: Duration::from_secs(30),
             ipv4_only: false,
@@ -130,6 +133,10 @@ impl NodeConfig {
             max_envelope_bytes: 8 * 1024,
             spent_capacity: 256,
             verify_stack: 32 * 1024,
+            // Measured: a chain read over ESP-IDF's HTTPS client used at most 4.7 KB. The
+            // pairing's 32 KB was 20 KB more heap for every request, and a block that large
+            // could not always be had during a download.
+            http_stack: 12 * 1024,
             dial_stack: 8 * 1024,
             // A dead destination should not hold a tunnel slot and a stack for long.
             connect_timeout: Duration::from_secs(12),
@@ -466,28 +473,64 @@ impl Node {
         };
         let early = line.split_off(at + 1);
         line.pop();
-        let envelope: Value = serde_json::from_slice(&line).map_err(|e| e.to_string())?;
-        if !envelope.is_object() && !envelope.is_array() {
-            return Err("envelope is not an object".into());
-        }
-        Ok((envelope, early))
+        Ok((parse_envelope(&line)?, early))
     }
 
-    /// Run blocking work that needs a deep stack (a pairing, an HTTPS request) on a thread
-    /// of its own. Callers hold the heavy-job slot, so only one such thread exists at a time.
+    /// Run blocking work that needs a deep stack (a pairing, a slash) on a thread of its own.
+    /// Callers hold the heavy-job slot, so only one such thread exists at a time.
     pub async fn heavy_job<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<T, String> {
-        // No room for the stack: connections nobody is using give theirs back.
+        self.job_on_thread("heavy", self.config.verify_stack, work)
+            .await
+    }
+
+    /// A heavy job that also makes HTTPS requests (a slash: secret recovery, then seven RPC
+    /// calls). Like [`Self::http_job`] it ends the tunnels' pause when it is done, rather
+    /// than leaving it to run to its cap after the last request.
+    pub async fn heavy_https_job<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
+        let result = self
+            .job_on_thread("heavy", self.config.verify_stack, work)
+            .await;
+        microtor::rt::resume_tunnels();
+        result
+    }
+
+    /// The same for an HTTPS request, which needs a much smaller stack. The platform's HTTPS
+    /// client may pause the tunnels while memory is short (`microtor::rt::pause_tunnels`);
+    /// the pause ends with the job, however many requests the job made.
+    pub async fn http_job<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
+        let result = self
+            .job_on_thread("https", self.config.http_stack, work)
+            .await;
+        microtor::rt::resume_tunnels();
+        result
+    }
+
+    async fn job_on_thread<T: Send + 'static>(
+        &self,
+        name: &'static str,
+        stack: usize,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, String> {
+        // No room for the stack: connections nobody is using give theirs back. (Pausing busy
+        // tunnels did not help here: a 32 KB stack fails for want of one free block that
+        // large, and each retry stalled the tunnels further.)
         let relieve = || {
             let closed = self.service.shed_idle();
             log::info!("short of memory for a job: closing {closed} idle rendezvous circuits");
         };
         run_on_thread(
             self.config.spawn,
-            "heavy",
-            self.config.verify_stack,
+            name,
+            stack,
             self.config.spawn_patience,
             &relieve,
             work,
@@ -621,11 +664,12 @@ impl Node {
         let (verified, job) = prechecked.map_err(|r| self.gate_refusal(r))?;
         match pairing_refusal(self.pairing(job).await) {
             Some(refusal) => Err(self.gate_refusal(refusal)),
-            None => Ok(verified),
+            None => Ok(canonical(verified)),
         }
     }
 
     fn admit(&self, verified: &Verified, nonce: &str) -> Result<(), String> {
+        // `verified` is canonical (see `canonical`); `SpentSet::admit` makes sure anyway.
         let mut s = self.state.borrow_mut();
         match s.spent.admit(
             &verified.nullifier,
@@ -910,12 +954,19 @@ impl Node {
         let (mut down_len, mut down_at) = (0, 0);
         let mut chunk = [0u8; 1024];
         let mut last_activity = Instant::now();
+        // When this tunnel last told the runtime it moves data (see `note_tunnel_traffic`).
+        let mut traffic_noted: Option<Instant> = None;
 
         loop {
             let mut moved = false;
+            // While another job asks for memory back (`microtor::rt::pause_tunnels`), take in
+            // nothing new from either side; what was already read still goes out, so the
+            // socket buffers drain. Measured with only downloads paused: an upload kept the
+            // destination's send buffer full and a chain read during it went to 17 KB free.
+            let paused = microtor::rt::tunnels_paused();
 
             // Onion stream -> destination.
-            if up_at == up.len() && !exhausted {
+            if up_at == up.len() && !exhausted && !paused {
                 let quota = self.quota(chunk.len(), book, true);
                 if quota > 0 {
                     match stream.try_read(&mut chunk[..quota]) {
@@ -929,7 +980,10 @@ impl Node {
                             moved = true;
                         }
                         Ok(None) => {}
-                        Err(_) => return "client-error",
+                        Err(e) => {
+                            log::debug!("tunnel: reading the client stream failed: {e}");
+                            return "client-error";
+                        }
                     }
                 }
             }
@@ -948,8 +1002,8 @@ impl Node {
             }
 
             // Destination -> onion stream, only while the stream's flow-control window is open
-            // so nothing piles up in this node.
-            if down_at == down_len && !exhausted {
+            // and the link can take it, so nothing piles up in this node.
+            if down_at == down_len && !exhausted && !paused {
                 let quota = self.quota(down.len(), book, false);
                 match stream.can_send() {
                     Ok(true) if quota > 0 => match upstream.read(&mut down[..quota]) {
@@ -966,7 +1020,10 @@ impl Node {
                         Err(_) => return "upstream-error",
                     },
                     Ok(_) => {}
-                    Err(_) => return "peer",
+                    Err(e) => {
+                        log::debug!("tunnel: client stream closed: {e}");
+                        return "peer";
+                    }
                 }
             }
             while down_at < down_len {
@@ -977,7 +1034,10 @@ impl Node {
                         self.state.borrow_mut().stats.bytes_down += n as u64;
                         moved = true;
                     }
-                    Err(_) => return "client-error",
+                    Err(e) => {
+                        log::debug!("tunnel: writing the client stream failed: {e}");
+                        return "client-error";
+                    }
                 }
             }
 
@@ -993,6 +1053,10 @@ impl Node {
                 }
             }
             if moved {
+                if traffic_noted.is_none_or(|at| at.elapsed() > Duration::from_millis(250)) {
+                    microtor::rt::note_tunnel_traffic();
+                    traffic_noted = Some(Instant::now());
+                }
                 last_activity = Instant::now();
                 note_progress();
             } else if last_activity.elapsed() > self.config.idle_timeout {
@@ -1003,10 +1067,105 @@ impl Node {
     }
 }
 
+/// The envelope line as JSON. The error text follows `bad-envelope:` in the refusal.
+fn parse_envelope(line: &[u8]) -> Result<Value, String> {
+    // The parser recurses per level on the event loop's stack; an envelope a few hundred
+    // brackets deep would overflow it. Refused the way the parser itself words it past its
+    // own limit, so a client sees the usual malformed-envelope refusal.
+    if let Some(at) = crate::proto::too_deep(line, MAX_ENVELOPE_DEPTH) {
+        return Err(format!(
+            "recursion limit exceeded at line 1 column {}",
+            at + 1
+        ));
+    }
+    let envelope: Value = serde_json::from_slice(line).map_err(|e| e.to_string())?;
+    if !envelope.is_object() && !envelope.is_array() {
+        return Err("envelope is not an object".into());
+    }
+    Ok(envelope)
+}
+
+/// Deepest nesting accepted in an envelope. A proof envelope goes 6 deep
+/// (`proof.snarkProof.proof.pi_b[0][0]`); session and ticket envelopes less.
+const MAX_ENVELOPE_DEPTH: usize = 10;
+
+/// The verified signals as canonical decimals (`proto::canonical_signal`). Everything keyed
+/// on them after the proof check (the spent set, the per-nullifier tunnel cap, the byte
+/// budget, a session book's slot, the shares of an over-spend) uses these, so a proof
+/// cannot be admitted twice by respelling a signal.
+fn canonical(verified: Verified) -> Verified {
+    Verified {
+        nullifier: crate::proto::canonical_signal(&verified.nullifier),
+        external_nullifier: crate::proto::canonical_signal(&verified.external_nullifier),
+        share_x: crate::proto::canonical_signal(&verified.share_x),
+        share_y: crate::proto::canonical_signal(&verified.share_y),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn envelope_depth_is_bounded_before_parsing() {
+        let nested = |depth: usize| format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+        // At the bound: parsed as usual.
+        assert!(parse_envelope(nested(MAX_ENVELOPE_DEPTH).as_bytes()).is_ok());
+        // One over and far over: the parser's own wording, so the client gets the ordinary
+        // `bad-envelope:` refusal; nothing is parsed.
+        for depth in [MAX_ENVELOPE_DEPTH + 1, 127, 100_000] {
+            let err = parse_envelope(nested(depth).as_bytes()).unwrap_err();
+            assert_eq!(
+                err,
+                format!(
+                    "recursion limit exceeded at line 1 column {}",
+                    MAX_ENVELOPE_DEPTH + 1
+                )
+            );
+            let line = refusal_line(&format!("bad-envelope:{err}"), "");
+            assert!(line.starts_with("{\"ok\":false,\"err\":\"bad-envelope:recursion limit"));
+        }
+        // Brackets inside strings are text, not nesting.
+        let text = format!(
+            r#"{{"v":4,"target":"{}\"{}"}}"#,
+            "[".repeat(300),
+            "{".repeat(300)
+        );
+        assert!(parse_envelope(text.as_bytes()).is_ok());
+        // The real envelope, 6 deep, passes.
+        let fixture = include_str!("../../../firmware/fixtures/envelope.json");
+        assert!(parse_envelope(fixture.trim_end().as_bytes()).is_ok());
+    }
+
+    /// The per-nullifier tunnel cap, the byte budget and a book's slot are keyed on the
+    /// verified signals, which `canonical` normalises.
+    #[test]
+    fn verified_signals_are_canonical() {
+        let n = "8749305838470394839283748392837483928374839283748392837483928374";
+        let hex = format!(
+            "0x{}",
+            num_bigint::BigUint::parse_bytes(n.as_bytes(), 10)
+                .unwrap()
+                .to_str_radix(16)
+        );
+        for spelled in [n.to_string(), format!("00{n}"), format!(" {n}\n"), hex] {
+            let v = canonical(Verified {
+                nullifier: spelled.clone(),
+                external_nullifier: spelled.clone(),
+                share_x: spelled.clone(),
+                share_y: spelled,
+            });
+            assert_eq!(v.nullifier, n);
+            assert_eq!(v.external_nullifier, n);
+            assert_eq!(v.share_x, n);
+            assert_eq!(v.share_y, n);
+            assert_eq!(
+                slot_key(&v.external_nullifier, &v.nullifier),
+                slot_key(n, n)
+            );
+        }
+    }
 
     #[test]
     fn version_gate_reasons() {

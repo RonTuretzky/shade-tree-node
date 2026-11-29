@@ -26,7 +26,7 @@ client (`shadenet` 0.7.5, embedded Arti):
 | Time for a stock Tor client to connect, new rendezvous each time | median 2.1 s, 1.6 to 2.8 s over 13 tries; a desktop node on the same network measured 1.5 to 1.8 s median |
 | Rendezvous on the board, introduction received to joined | 0.35 to 0.8 s (1.2 to 1.4 s before the spare circuit) |
 | Tor consensus verified on the board | 9 of 9 directory-authority signatures, 9,600 relays |
-| 1 MB download through the board | about 60 KB/s |
+| Download through the board, 1 / 4 / 10 MB (2026-11-29, final build: 4 / 3 / 3 runs, all byte-exact) | 78 to 97 / 85 to 94 / 80 to 98 KB/s; lowest free heap 29.6 KB during downloads, 22 KB during 600 KB uploads |
 | Free heap idle / with four rendezvous circuits held open / lowest during boot | about 105 KB / 64 KB, largest block 43 KB / 29 KB |
 | Firmware image | 1.88 MB, 72 % of the 2.5 MB app partition |
 
@@ -80,13 +80,56 @@ benchmarks of the verifier.
   abandoned after a few seconds and tried another way. When all rendezvous slots are taken,
   a circuit with no stream for 5 s is closed for the new client instead of the new client
   being dropped. When a proof check cannot get its 32 KB stack, idle circuits and the spare
-  are closed to make room. A relay hop's cipher state is 1,120 bytes, not 1,872.
+  are closed to make room. A relay hop's cipher state is 392 bytes (it was 1,120): its AES
+  state is the key and a counter, not an expanded key schedule.
 - **Background jobs take turns too.** A directory refresh, a descriptor publish (its uploads
   included), an announce to an Elder and an HTTPS request each hold tens of kilobytes for
   seconds. One runs at a time; a proof check does not queue behind them. Before this, a
   chain poll that landed in the middle of the uploads ran the heap out during boot.
+- **Writing to the link never blocks the loop.** When the TCP send buffer to the guard is
+  full, finished TLS records wait in a small outbox and stream data waits for room. The loop
+  used to wait inside the write instead. Unread segments then held all of the Wi-Fi driver's
+  receive buffers, the driver dropped the guard's ACKs that the write was waiting for, and
+  after 20 s the link timed out with every circuit on it: large downloads failed partway.
+  While more than one record waits, the loop also stops reading the link (and reads at most
+  four cells a turn while anything waits), and the replies tasks make that can wait (a
+  CONNECTED, an END) queue in the core instead, so a peer cannot make it queue replies
+  faster than they leave: a flood of BEGINs on four or six circuits, answered in bursts,
+  left at most 8 KB in the outbox. SENDMEs, DESTROYs and circuit handshakes still go at
+  once. Reading can
+  still block: once a TLS record has started to arrive the loop waits up to 20 s for the rest
+  of it (one desktop run logged a 367 ms wait). That is survivable because received frames
+  are copied out of the driver (`CONFIG_LWIP_L2_TO_L3_COPY`), so unread data waits in lwIP's
+  receive windows and never holds the driver's buffers.
+- **Relay-cell AES runs on the chip's accelerator** (`platform::aes_ctr_hw`): the four layers
+  of an outgoing cell cost 0.88 ms instead of 2.73 ms. The TLS record layer (0.9 ms per cell,
+  over half of it GHASH) is still software; it is not what limits a download (see below).
+- **A download runs at the link's send buffer per round trip to the guard.** 17,280 bytes
+  every ~0.25 s here, 60 to 98 KB/s across runs; at 11,520 bytes it was 46 KB/s. The event
+  loop idles about half the time during a download, so the CPU is not the limit. A bigger
+  buffer would be faster and costs heap while it is full. A nearer guard would be too: the
+  candidates were 54 to 206 ms away, but from this home network the four nearer than the one
+  in use (134 ms) answer the TLS handshake with garbage, so it is already the nearest usable.
+- **Jobs that need memory at once ask tunnels to pause** (`microtor::rt::make_room`). A
+  chain read's TLS handshake and request take 11 to 28 KB. One that landed in the middle of
+  a download ran the heap down to 6 KB, and both the request and the tunnel's radio
+  transmissions failed. While a download runs its buffers swing by tens of kilobytes (free
+  heap at a request's start ranged from 26 to 64 KB), so a request made while tunnels are
+  moving data first pauses them: they stop reading from either side, their buffers drain (26
+  KB free became 56 KB within 0.15 s), and the request starts once 48 KB is free, or is
+  refused before any handshake if that does not happen within 1.5 s. A pause lasts at most 6
+  s and ends with the job, however many requests the job makes; after one, tunnels run for
+  at least 4 s before the next. With tunnels idle and 48 KB free nothing pauses. Fetching an
+  Elder's descriptor for an announce waits for 36 KB the same way (checking a 14 KB
+  descriptor takes 15 KB in all, the download included, because it is decoded in place);
+  four fetches that landed in two 10 MB downloads paused them 1.4 to 1.6 s each. A slash is
+  the costly case: seven RPC requests, two to a pause, so on a node whose tunnels are busy
+  about four pauses (up to 6 s each, 4 s apart), roughly 35 s with the proof-check slot
+  held, during which proofs wait and tunnels are paused for about 20 s in all, never more
+  than 6 s at a time.
 - **Deep-stack jobs get a FreeRTOS task each, not a `std::thread`.** A proof check needs
-  18.6 KB of stack and an HTTPS request blocks, so both leave the event loop. On this ESP-IDF
+  18.6 KB of stack and an HTTPS request blocks, so both leave the event loop. A proof check
+  gets 32 KB of stack, an HTTPS request 12 KB (it uses at most 4.7 KB). On this ESP-IDF
   and Rust combination every finished `std::thread` leaves about 177 bytes behind (measured
   on the board), which drained the heap by roughly 4 KB every ten minutes of polling; a raw
   task leaves nothing. If the 32 KB stack cannot be had at that moment the job waits and

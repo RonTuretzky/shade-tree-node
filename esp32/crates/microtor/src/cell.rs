@@ -1,11 +1,10 @@
 //! Cell and relay-cell formats (tor-spec 3, 6.1) and the per-hop relay cryptography.
 
-use aes::cipher::StreamCipher;
 use sha1::Sha1;
 use sha2::Digest;
 use sha3::Sha3_256;
 
-use crate::crypto::{aes128_ctr, aes256_ctr, Aes128Ctr, Aes256Ctr, CIRC_KEYS_LEN, HS_KEYS_LEN};
+use crate::crypto::{AesCtr, CIRC_KEYS_LEN, HS_KEYS_LEN};
 
 pub const PAYLOAD_LEN: usize = 509;
 /// A fixed-length cell on link protocol 4 and later: 4-byte circuit id, command, payload.
@@ -135,26 +134,19 @@ pub fn parse_relay(payload: &[u8; PAYLOAD_LEN]) -> Option<(u8, u16, &[u8])> {
     ))
 }
 
-// The larger variant is boxed so a relay hop (three of every circuit's hops) is not sized
-// for the onion hop's AES-256 and SHA3 state: that is 2.5 KB less per circuit, for four
-// small allocations on the one hop of a rendezvous circuit that needs them. The common
-// variant stays inline: it is touched for every cell.
-#[allow(clippy::large_enum_variant)]
-enum Cipher {
-    Aes128(Aes128Ctr),
-    Aes256(Box<Aes256Ctr>),
-}
+/// One direction's cipher: AES-128 for a relay hop, AES-256 for the onion hop. Both are the
+/// raw key plus a keystream position (see [`AesCtr`]), so every hop has the same small size.
+struct Cipher(AesCtr);
 
 impl Cipher {
     fn apply(&mut self, data: &mut [u8]) {
-        match self {
-            Cipher::Aes128(c) => c.apply_keystream(data),
-            Cipher::Aes256(c) => c.apply_keystream(data),
-        }
+        self.0.apply(data);
     }
 }
 
-// Boxed for the same reason as `Cipher`.
+// The larger variant is boxed so a relay hop (three of every circuit's hops) is not sized
+// for the onion hop's SHA3 state. The common variant stays inline: it is touched for every
+// cell.
 #[derive(Clone)]
 enum Running {
     Sha1(Sha1),
@@ -202,8 +194,8 @@ impl HopCrypto {
         let mut recv_digest = Sha1::new();
         recv_digest.update(&keys[20..40]);
         Self {
-            send_cipher: Cipher::Aes128(aes128_ctr(keys[40..56].try_into().unwrap())),
-            recv_cipher: Cipher::Aes128(aes128_ctr(keys[56..72].try_into().unwrap())),
+            send_cipher: Cipher(AesCtr::new(&keys[40..56], &[0u8; 16])),
+            recv_cipher: Cipher(AesCtr::new(&keys[56..72], &[0u8; 16])),
             send_digest: Running::Sha1(send_digest),
             recv_digest: Running::Sha1(recv_digest),
             kh: keys[72..92].try_into().unwrap(),
@@ -218,16 +210,16 @@ impl HopCrypto {
         df.update(&keys[..32]);
         let mut db = Sha3_256::new();
         db.update(&keys[32..64]);
-        let kf = aes256_ctr(keys[64..96].try_into().unwrap(), &zero_iv);
-        let kb = aes256_ctr(keys[96..128].try_into().unwrap(), &zero_iv);
+        let kf = AesCtr::new(&keys[64..96], &zero_iv);
+        let kb = AesCtr::new(&keys[96..128], &zero_iv);
         let (send_cipher, recv_cipher, send_digest, recv_digest) = if we_are_service {
             (kb, kf, db, df)
         } else {
             (kf, kb, df, db)
         };
         Self {
-            send_cipher: Cipher::Aes256(Box::new(send_cipher)),
-            recv_cipher: Cipher::Aes256(Box::new(recv_cipher)),
+            send_cipher: Cipher(send_cipher),
+            recv_cipher: Cipher(recv_cipher),
             send_digest: Running::Sha3(Box::new(send_digest)),
             recv_digest: Running::Sha3(Box::new(recv_digest)),
             kh: [0u8; 20],
@@ -243,8 +235,8 @@ pub struct CircCrypto {
 
 impl CircCrypto {
     pub fn push(&mut self, hop: HopCrypto) {
-        // A hop is nearly 2 KB of cipher and digest state; doubling the vector would hold
-        // and copy several of them at once.
+        // A relay hop is 392 bytes of cipher and digest state (`HOP_STATE_BYTES`); doubling
+        // the vector would hold and copy several of them at once.
         self.hops.reserve_exact(1);
         self.hops.push(hop);
     }

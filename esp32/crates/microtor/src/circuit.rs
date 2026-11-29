@@ -121,9 +121,23 @@ struct Circ {
     closed: Option<Error>,
 }
 
+/// A reply a task sends that may wait while its link is backed up (see
+/// [`Core::send_or_defer`]).
+struct Deferred {
+    link: usize,
+    circ: u32,
+    hop: u8,
+    cmd: u8,
+    stream: u16,
+    /// The END reason, if any.
+    reason: Option<u8>,
+}
+
 pub struct Core {
     links: Vec<Option<Link>>,
     circs: Vec<Circ>,
+    /// Task replies waiting for a backed-up link, oldest first.
+    deferred: VecDeque<Deferred>,
     /// Circuits and streams whose handles were dropped; torn down on the next pump.
     graveyard: Graveyard,
     pub cells_in: u64,
@@ -139,6 +153,7 @@ impl Core {
         Rc::new(RefCell::new(Self {
             links: Vec::new(),
             circs: Vec::new(),
+            deferred: VecDeque::new(),
             graveyard: Rc::new(RefCell::new(Vec::new())),
             cells_in: 0,
             cells_out: 0,
@@ -196,6 +211,7 @@ impl Core {
             None => Err(Error::Io(std::io::ErrorKind::NotConnected)),
         };
         if let Err(e) = &result {
+            log::debug!("link {link}: send failed: {e}");
             self.drop_link(link, e.clone());
         } else {
             self.cells_out += 1;
@@ -409,6 +425,63 @@ impl Core {
             .any(|s| s.inbuf.len() > high_water)
     }
 
+    /// Send a reply a task makes that can wait (a CONNECTED for an accepted stream, an END
+    /// for a refused or finished one), or queue it while the link is backed up or replies
+    /// are already queued for it. Unlike replies to the cells being read, these do not stop
+    /// when reading stops: a burst of queued BEGINs answered at once overfilled the outbox
+    /// and dropped the link. Stream data waits behind them (see [`Stream::can_send`]), so a
+    /// stream's CONNECTED still comes before its data and its END after.
+    fn send_or_defer(&mut self, circ: u32, hop: u8, cmd: u8, stream: u16, reason: Option<u8>) {
+        let Some(link) = self.circs.iter().find(|c| c.id == circ).map(|c| c.link) else {
+            return;
+        };
+        let wait = self.link(link).is_some_and(Link::backlogged) || self.deferred_for(link);
+        if wait {
+            self.deferred.push_back(Deferred {
+                link,
+                circ,
+                hop,
+                cmd,
+                stream,
+                reason,
+            });
+        } else {
+            let data = reason.map(|r| [r]);
+            let _ = self.send_relay(
+                circ,
+                hop as usize,
+                cmd,
+                stream,
+                data.as_ref().map_or(&[][..], |d| &d[..]),
+                false,
+            );
+        }
+    }
+
+    fn deferred_for(&self, link: usize) -> bool {
+        self.deferred.iter().any(|d| d.link == link)
+    }
+
+    /// Send queued replies while their link can take them, one at a time.
+    fn send_deferred(&mut self) {
+        while let Some(d) = self.deferred.front() {
+            if self.link(d.link).is_some_and(Link::backlogged) {
+                break;
+            }
+            let d = self.deferred.pop_front().expect("front was just seen");
+            let data = d.reason.map(|r| [r]);
+            // A circuit closed meanwhile takes its replies with it.
+            let _ = self.send_relay(
+                d.circ,
+                d.hop as usize,
+                d.cmd,
+                d.stream,
+                data.as_ref().map_or(&[][..], |r| &r[..]),
+                false,
+            );
+        }
+    }
+
     fn bury(&mut self) {
         let graveyard = self.graveyard.clone();
         let dead: Vec<(u32, u16)> = graveyard.borrow_mut().drain(..).collect();
@@ -425,13 +498,12 @@ impl Core {
             };
             let stream = circ.streams.swap_remove(pos);
             if stream.remote_end.is_none() && circ.closed.is_none() {
-                let _ = self.send_relay(
+                self.send_or_defer(
                     circ_id,
-                    stream.hop as usize,
+                    stream.hop,
                     relay::END,
                     stream_id,
-                    &[end_reason::DONE],
-                    false,
+                    Some(end_reason::DONE),
                 );
             }
         }
@@ -449,10 +521,22 @@ fn parse_begin_port(data: &[u8]) -> Option<u16> {
 pub fn pump(core: &Shared) {
     let cells_per_turn = crate::rt::limits().cells_per_turn;
     let mut c = core.borrow_mut();
+    // A DESTROY goes at once; a dead stream's END waits like any task reply.
     c.bury();
+    c.send_deferred();
     for idx in 0..c.links.len() {
-        for _ in 0..cells_per_turn {
-            if c.rx_blocked() {
+        // While the socket's buffer is full, take in only a few cells a turn: each may be
+        // answered at once, and the answers queue in the outbox.
+        let congested = c.links[idx].as_ref().is_some_and(Link::congested);
+        let limit = if congested {
+            cells_per_turn.min(CONGESTED_CELLS_PER_TURN)
+        } else {
+            cells_per_turn
+        };
+        for _ in 0..limit {
+            // Checked before every cell: what a cell provokes is queued at once.
+            let backlogged = c.links[idx].as_ref().is_some_and(Link::backlogged);
+            if c.rx_blocked() || backlogged {
                 break;
             }
             let next = match c.links[idx].as_mut() {
@@ -474,6 +558,15 @@ pub fn pump(core: &Shared) {
 }
 
 fn flush_locked(c: &mut Core) {
+    flush_links(c);
+    // The flush may have made room for replies that were waiting.
+    if !c.deferred.is_empty() {
+        c.send_deferred();
+        flush_links(c);
+    }
+}
+
+fn flush_links(c: &mut Core) {
     for idx in 0..c.links.len() {
         let result = match c.links[idx].as_mut() {
             Some(link) => link.flush(),
@@ -484,6 +577,9 @@ fn flush_locked(c: &mut Core) {
         }
     }
 }
+
+/// Cells read from a link per turn while its socket's send buffer is full.
+const CONGESTED_CELLS_PER_TURN: usize = 4;
 
 pub fn flush(core: &Shared) {
     flush_locked(&mut core.borrow_mut());
@@ -808,14 +904,14 @@ impl PendingStream {
     pub fn accept(self) -> Result<Stream> {
         {
             let mut c = self.stream.core.borrow_mut();
-            c.send_relay(
+            c.circ(self.stream.circ)?;
+            c.send_or_defer(
                 self.stream.circ,
-                self.stream.hop as usize,
+                self.stream.hop,
                 relay::CONNECTED,
                 self.stream.id,
-                &[],
-                false,
-            )?;
+                None,
+            );
             if let Some(s) = c
                 .circ(self.stream.circ)?
                 .streams
@@ -930,10 +1026,12 @@ impl Stream {
         .await
     }
 
-    /// Whether one more DATA cell fits in both flow-control windows right now.
+    /// Whether one more DATA cell fits in both flow-control windows and the link can take it
+    /// right now.
     pub fn can_send(&self) -> Result<bool> {
         let mut c = self.core.borrow_mut();
         let circ = c.circ(self.circ)?;
+        let link = circ.link;
         let circ_ok = circ.package_window > 0;
         let s = circ
             .streams
@@ -943,7 +1041,9 @@ impl Stream {
         if let Some(reason) = s.remote_end {
             return Err(Error::Closed(reason));
         }
-        Ok(circ_ok && s.package_window > 0)
+        let windows_ok = circ_ok && s.package_window > 0;
+        let link_ready = !c.link(link).is_some_and(Link::congested) && !c.deferred_for(link);
+        Ok(windows_ok && link_ready)
     }
 
     /// Send up to one cell of data without waiting. Returns how much was taken.
@@ -998,14 +1098,7 @@ impl Stream {
                 })
                 .unwrap_or(false);
             if open {
-                let _ = c.send_relay(
-                    self.circ,
-                    self.hop as usize,
-                    relay::END,
-                    self.id,
-                    &[reason],
-                    false,
-                );
+                c.send_or_defer(self.circ, self.hop, relay::END, self.id, Some(reason));
             }
         }
         drop(self);

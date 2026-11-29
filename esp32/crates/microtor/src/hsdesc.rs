@@ -5,7 +5,10 @@ use crate::crypto::{
     aes256_ctr_apply, ct_eq, curve_to_ed_public, ed_verify, rand_array, sha3_256, shake256,
     EdExpanded,
 };
-use crate::util::{b32_decode, b32_encode, b64_decode, b64_encode, b64_fixed, b64_lines};
+use crate::util::{
+    b32_decode, b32_encode, b64_decode, b64_decode_in_place, b64_decode_into, b64_encode,
+    b64_fixed, b64_lines,
+};
 use crate::{Error, Result};
 
 const CERT_LIFETIME_HOURS: u64 = 54;
@@ -327,20 +330,36 @@ pub fn descriptor_buffer() -> Vec<u8> {
     buf
 }
 
-/// The base64 body of the object that follows the line `keyword`, joined into one string.
-fn object_after<'a>(lines: &mut impl Iterator<Item = &'a str>) -> Result<String> {
-    let mut body = String::new();
+/// Where the base64 body of the object after the current line lies in `text`, as byte
+/// offsets. `lines` must iterate over `text` itself. The body is decoded straight from there
+/// (see `b64_decode_in_place`): joining it into a string first held a second copy of a
+/// descriptor's largest part, and during a download the node ran out of memory doing so.
+fn object_range<'a>(
+    text: &str,
+    lines: &mut impl Iterator<Item = &'a str>,
+) -> Result<(usize, usize)> {
+    let offset = |line: &str| line.as_ptr() as usize - text.as_ptr() as usize;
     match lines.next() {
         Some(l) if l.starts_with("-----BEGIN ") => {}
         _ => return Err(Error::Parse("descriptor object")),
     }
+    let mut start = None;
     for line in lines {
         if line.starts_with("-----END ") {
-            return Ok(body);
+            let end = offset(line);
+            return Ok((start.unwrap_or(end), end));
         }
-        body.push_str(line);
+        start.get_or_insert(offset(line));
     }
     Err(Error::Parse("descriptor object unterminated"))
+}
+
+/// A small object (a certificate), decoded into a buffer of its own.
+fn small_object<'a>(text: &str, lines: &mut impl Iterator<Item = &'a str>) -> Result<Vec<u8>> {
+    let (start, end) = object_range(text, lines)?;
+    let mut out = Vec::with_capacity((end - start) * 3 / 4 + 3);
+    b64_decode_into(&text.as_bytes()[start..end], &mut out)?;
+    Ok(out)
 }
 
 /// The verified outside of a descriptor: what is left once its signature has been checked.
@@ -351,48 +370,60 @@ pub struct OuterLayer {
 }
 
 /// Verify the signature and certificate of a descriptor fetched for `blinded`. `prefixed` is
-/// the buffer from [`descriptor_buffer`] with the descriptor text appended. The caller can
-/// drop that buffer before [`parse_inner`] opens the layers.
-pub fn parse_outer(prefixed: &str, blinded: &[u8; 32], now: u64) -> Result<OuterLayer> {
-    let text = prefixed
-        .strip_prefix(SIG_PREFIX)
-        .ok_or(Error::Parse("descriptor buffer has no prefix"))?;
-    let sig_at = text
-        .rfind("\nsignature ")
-        .ok_or(Error::Parse("descriptor signature"))?
-        + 1;
-    let signature = b64_decode(text[sig_at + 10..].trim())?;
+/// the buffer from [`descriptor_buffer`] with the descriptor text appended; it becomes the
+/// returned layer. The signature is checked before anything large is decoded, and the
+/// encrypted body is then decoded in place over the text, so checking a descriptor needs no
+/// memory beyond the downloaded buffer and a certificate.
+pub fn parse_outer(mut prefixed: Vec<u8>, blinded: &[u8; 32], now: u64) -> Result<OuterLayer> {
+    let (body, signing_key, revision) = {
+        let all = core::str::from_utf8(&prefixed).map_err(|_| Error::Parse("descriptor utf8"))?;
+        let text = all
+            .strip_prefix(SIG_PREFIX)
+            .ok_or(Error::Parse("descriptor buffer has no prefix"))?;
+        let sig_at = text
+            .rfind("\nsignature ")
+            .ok_or(Error::Parse("descriptor signature"))?
+            + 1;
+        let signature = b64_decode(text[sig_at + 10..].trim())?;
 
-    let mut signing_key = None;
-    let mut revision = None;
-    let mut outer_blob = None;
-    let mut lines = text[..sig_at].lines();
-    while let Some(line) = lines.next() {
-        match line.split(' ').next() {
-            Some("hs-descriptor") if line != "hs-descriptor 3" => {
-                return Err(Error::Parse("descriptor version"));
+        let mut signing_key = None;
+        let mut revision = None;
+        let mut body = None;
+        let mut lines = text[..sig_at].lines();
+        while let Some(line) = lines.next() {
+            match line.split(' ').next() {
+                Some("hs-descriptor") if line != "hs-descriptor 3" => {
+                    return Err(Error::Parse("descriptor version"));
+                }
+                Some("descriptor-signing-key-cert") => {
+                    let cert = small_object(text, &mut lines)?;
+                    let (key, _) =
+                        check_cert(&cert, cert_type::HS_DESC_SIGNING, Some(blinded), now)?;
+                    signing_key = Some(key);
+                }
+                Some("revision-counter") => {
+                    revision = line.split(' ').nth(1).and_then(|v| v.parse::<u64>().ok());
+                }
+                Some("superencrypted") => body = Some(object_range(text, &mut lines)?),
+                _ => {}
             }
-            Some("descriptor-signing-key-cert") => {
-                let cert = b64_decode(&object_after(&mut lines)?)?;
-                let (key, _) = check_cert(&cert, cert_type::HS_DESC_SIGNING, Some(blinded), now)?;
-                signing_key = Some(key);
-            }
-            Some("revision-counter") => {
-                revision = line.split(' ').nth(1).and_then(|v| v.parse::<u64>().ok());
-            }
-            Some("superencrypted") => outer_blob = Some(b64_decode(&object_after(&mut lines)?)?),
-            _ => {}
         }
-    }
-    let signing_key = signing_key.ok_or(Error::Parse("descriptor has no signing key"))?;
-    let revision = revision.ok_or(Error::Parse("descriptor has no revision"))?;
-    let blob = outer_blob.ok_or(Error::Parse("descriptor has no body"))?;
-    let signed = &prefixed.as_bytes()[..SIG_PREFIX.len() + sig_at];
-    if !ed_verify(&signing_key, signed, &signature) {
-        return Err(Error::Proto("descriptor signature"));
-    }
+        let signing_key = signing_key.ok_or(Error::Parse("descriptor has no signing key"))?;
+        let revision = revision.ok_or(Error::Parse("descriptor has no revision"))?;
+        let (start, end) = body.ok_or(Error::Parse("descriptor has no body"))?;
+        let signed = &all.as_bytes()[..SIG_PREFIX.len() + sig_at];
+        if !ed_verify(&signing_key, signed, &signature) {
+            return Err(Error::Proto("descriptor signature"));
+        }
+        (
+            (SIG_PREFIX.len() + start, SIG_PREFIX.len() + end),
+            signing_key,
+            revision,
+        )
+    };
+    b64_decode_in_place(&mut prefixed, body.0, body.1)?;
     Ok(OuterLayer {
-        blob,
+        blob: prefixed,
         revision,
         signing_key,
     })
@@ -406,9 +437,8 @@ pub fn parse_descriptor(
     blinded: &[u8; 32],
     now: u64,
 ) -> Result<Vec<IntroInfo>> {
-    let prefixed = format!("{SIG_PREFIX}{text}");
-    let outer = parse_outer(&prefixed, blinded, now)?;
-    drop(prefixed);
+    let prefixed = format!("{SIG_PREFIX}{text}").into_bytes();
+    let outer = parse_outer(prefixed, blinded, now)?;
     parse_inner(outer, identity, blinded, now)
 }
 
@@ -432,17 +462,23 @@ pub fn parse_inner(
         revision,
         b"hsdir-superencrypted-data",
     )?;
-    let end = middle.iter().position(|&b| b == 0).unwrap_or(middle.len());
-    let middle =
-        core::str::from_utf8(&middle[..end]).map_err(|_| Error::Parse("descriptor utf8"))?;
-    let mut lines = middle.lines();
-    let mut inner_blob = None;
-    while let Some(line) = lines.next() {
-        if line == "encrypted" {
-            inner_blob = Some(b64_decode(&object_after(&mut lines)?)?);
+    let mut middle = middle;
+    let range = {
+        let end = middle.iter().position(|&b| b == 0).unwrap_or(middle.len());
+        let text =
+            core::str::from_utf8(&middle[..end]).map_err(|_| Error::Parse("descriptor utf8"))?;
+        let mut lines = text.lines();
+        let mut range = None;
+        while let Some(line) = lines.next() {
+            if line == "encrypted" {
+                range = Some(object_range(text, &mut lines)?);
+            }
         }
-    }
-    let inner_blob = inner_blob.ok_or(Error::Parse("descriptor has no inner layer"))?;
+        range.ok_or(Error::Parse("descriptor has no inner layer"))?
+    };
+    // Decoded in place, like the outer layer: the middle layer is not needed past this.
+    b64_decode_in_place(&mut middle, range.0, range.1)?;
+    let inner_blob = middle;
     let inner = open_layer(
         inner_blob,
         blinded,
@@ -499,7 +535,7 @@ pub fn parse_inner(
                 }
             }
             (Some("auth-key"), None, _) => {
-                let cert = b64_decode(&object_after(&mut lines)?)?;
+                let cert = small_object(inner, &mut lines)?;
                 let (key, _) = check_cert(&cert, cert_type::HS_IP_AUTH, Some(&signing_key), now)?;
                 if let Some(p) = current.as_mut() {
                     p.auth_key = Some(key);

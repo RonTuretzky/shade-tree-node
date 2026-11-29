@@ -93,8 +93,23 @@ CONFIG_MBEDTLS_ASYMMETRIC_CONTENT_LEN=y
 CONFIG_MBEDTLS_SSL_OUT_CONTENT_LEN=2048
 
 # lwIP's default TCP send buffer is 5760 bytes (4 segments, about 11 cells). Every tunnel's
-# bytes leave through the one link to the guard, whose round trip is ~100 ms, so the node
-# could send about 11 cells per round trip. Twice the buffer doubles that ceiling and
-# costs heap only while the guard link actually has that much queued. The receive window
-# stays at the default: it applies to every socket, and received data is what fills RAM.
-CONFIG_LWIP_TCP_SND_BUF_DEFAULT=11520
+# bytes leave through the one link to the guard, and a download through the node runs at
+# about this buffer per round trip to the guard (measured, guard ~0.2 s away: 46 KB/s at
+# 11520, 64 to 67 KB/s at 17280). The buffer costs heap only while the guard link actually
+# has that much queued (the lowest free heap during a download was ~10 KB lower at 17280),
+# and the event loop stops feeding tunnels while it is full. It is the default for every TCP
+# socket, not only the guard link: a tunnel's upstream socket (uploads) and the HTTPS client
+# get it too, and each costs only what it has queued. The receive window stays at the
+# default: it applies to every socket, and received data is what fills RAM.
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=17280
+
+# Copy every received frame out of the Wi-Fi driver's buffer into a pbuf of its own size, so
+# the driver gets the buffer back at once. Without this a received TCP segment keeps its
+# 1.6 KB driver buffer until the application reads the socket. A tunnel's upstream socket is
+# deliberately left unread while the guard link is backed up; its unread segments (and those
+# of any other socket) held all 8 dynamic RX buffers, the driver then dropped every frame,
+# including the guard's ACKs that the backed-up link was waiting for, and the link stalled
+# until it timed out (seen in the driver's statistics: `fail_fc` drops climbing and no data
+# frame delivered for 17 s). Unread data is still bounded by each socket's receive window;
+# it now sits in pbufs of the frames' size instead of in whole driver buffers.
+CONFIG_LWIP_L2_TO_L3_COPY=y

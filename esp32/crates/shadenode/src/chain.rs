@@ -58,6 +58,12 @@ impl Rpc {
                     continue;
                 }
             };
+            // The parser recurses once per level (352 bytes of stack each, measured), and on
+            // the device this runs on a 12 KB stack: a reply nested 30 deep would overflow it.
+            if crate::proto::too_deep(reply.as_bytes(), MAX_REPLY_DEPTH).is_some() {
+                last = format!("{method}: reply nested too deep");
+                continue;
+            }
             let parsed: Value = match serde_json::from_str(&reply) {
                 Ok(v) => v,
                 Err(_) => {
@@ -87,6 +93,10 @@ impl Rpc {
             .ok_or_else(|| format!("{method}: not a quantity"))
     }
 }
+
+/// Deepest nesting of arrays and objects accepted in a JSON-RPC reply. The replies this
+/// node asks for go 5 deep at most (a receipt: reply, result, logs, log, topics).
+const MAX_REPLY_DEPTH: usize = 8;
 
 fn from_quantity(text: &str) -> Option<BigUint> {
     let hex = text.strip_prefix("0x")?;
@@ -427,7 +437,7 @@ impl Node {
                     } else {
                         None
                     };
-                    node.heavy_job(move || read_root(&rpc, &contract, &tag))
+                    node.http_job(move || read_root(&rpc, &contract, &tag))
                         .await
                 };
                 match read.and_then(|r| r) {
@@ -486,7 +496,7 @@ impl Node {
                         None
                     };
                     let outcome = node
-                        .heavy_job(move || {
+                        .heavy_https_job(move || {
                             slash(&rpc, &contract, wallet.as_deref(), &tiers, &shares)
                         })
                         .await;
@@ -508,6 +518,48 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Answers every request with one fixed body.
+    struct Canned(String);
+
+    impl Http for Canned {
+        fn post_json(&self, _url: &str, _body: &str) -> Result<String, String> {
+            Ok(self.0.clone())
+        }
+        fn get_status(&self, _url: &str) -> Result<(u16, bool), String> {
+            Ok((200, false))
+        }
+    }
+
+    #[test]
+    fn real_replies_pass_the_nesting_check() {
+        // The shapes of every reply this node asks for, at their deepest.
+        let replies = [
+            r#"{"jsonrpc":"2.0","id":1,"result":"0x1d4c"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"oldestBlock":"0x10","baseFeePerGas":["0x1","0x2"],"gasUsedRatio":[0.5],"reward":[["0x1","0x2"]]}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"result":{"status":"0x1","logs":[{"address":"0xab","topics":["0x01","0x02"],"data":"0x"}],"logsBloom":"0x00"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted: [x]","data":{"cause":{"detail":["a"]}}}}"#,
+        ];
+        for reply in replies {
+            assert!(
+                crate::proto::too_deep(reply.as_bytes(), MAX_REPLY_DEPTH).is_none(),
+                "{reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reply_nested_too_deep_is_refused_before_parsing() {
+        let deep = format!("{{\"result\":{}0{}}}", "[".repeat(60), "]".repeat(60));
+        let rpc = Rpc::new(Arc::new(Canned(deep)), vec!["https://rpc.invalid".into()]);
+        let err = rpc.call("eth_chainId", json!([])).unwrap_err();
+        assert!(err.contains("nested too deep"), "{err}");
+        let fine = Rpc::new(
+            Arc::new(Canned(r#"{"jsonrpc":"2.0","id":1,"result":"0x2a"}"#.into())),
+            vec!["https://rpc.invalid".into()],
+        );
+        assert_eq!(fine.call("eth_chainId", json!([])).unwrap(), json!("0x2a"));
+    }
 
     #[test]
     fn selectors_and_words() {
