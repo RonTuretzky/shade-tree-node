@@ -237,7 +237,8 @@ impl Node {
     /// Build the node around an onion service. Parses the verification key and computes the
     /// members root, so it can take a moment on a slow CPU.
     pub fn new(service: OnionService, config: NodeConfig) -> Result<Self, String> {
-        // The key's one pairing needs more stack than a device's main task has.
+        // Parsing the key checks its G2 points are in the subgroup (and for a key other than
+        // the built-in one computes a pairing); that runs on a thread with the verifier's stack.
         let (tx, key) = std::sync::mpsc::channel();
         (config.spawn)(
             "vkey",
@@ -498,12 +499,23 @@ impl Node {
     async fn pairing(&self, job: PairingJob) -> Result<bool, String> {
         let _heavy = microtor::rt::heavy().await;
         let started = Instant::now();
-        let result = match self.heavy_job(move || job.run()).await {
-            Ok(result) => result,
+        let outcome = self.heavy_job(move || job.run_timed()).await;
+        let verify_ms = started.elapsed().as_millis() as u64;
+        let result = match outcome {
+            Ok((result, timings)) => {
+                let verdict = match &result {
+                    Ok(true) => "valid",
+                    Ok(false) => "invalid",
+                    Err(_) => "error",
+                };
+                // verify_ms includes starting the thread; job_ms is the work on it.
+                log::info!("proof check: {verdict} verify_ms={verify_ms} {timings}");
+                result
+            }
             Err(e) => Err(format!("verifier unavailable: {e}")),
         };
         let mut s = self.state.borrow_mut();
-        s.stats.verify_ms_last = started.elapsed().as_millis() as u64;
+        s.stats.verify_ms_last = verify_ms;
         note_progress();
         result
     }

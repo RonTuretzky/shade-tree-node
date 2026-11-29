@@ -9,8 +9,11 @@ has been verified end to end.
 The rest of this file documents the platform and the on-device benchmark of the stock
 arkworks Groth16 verifier, which is behind the `bench` cargo feature
 (`cargo build --release --features bench`). Those numbers were taken before the node was
-integrated; the node itself now uses a table-free pairing (`shadenode::rln`) that trades
-about 250 ms per proof for roughly 110 KB less heap, and its image is 1.56 MB.
+integrated; the node itself uses its own pairing (`shadenode::rln`) that keeps the key's line
+tables in flash and computes only the proof's on the fly, for roughly 110 KB less heap. Its
+image size is to be re-measured: the tables added about 39.5 KB of read-only data to the
+1.56 MB measured before them. Its per-phase times are in the `proof check:` log line; they have not
+been measured on the board with the flash tables yet.
 
 Everything below was measured on one board: ESP32-D0WD-V3 rev 3.1, 2 cores at 240 MHz, 4 MB
 flash, no PSRAM, CP2102 USB bridge on `/dev/cu.usbserial-0001`, macOS host.
@@ -321,6 +324,33 @@ device's limits, with keys and settings from NVS and the `scratch` partition as 
 directory's working storage, then runs the event loop and prints a `STATUS` line every 30 s.
 The benchmarks, the vendored arkworks verifier and the counting allocator are only compiled
 with `--features bench`.
+
+## Testing on a 32-bit target
+
+The verifier's flash tables are built by the compiler for the target, so it is worth running
+`shadenode`'s tests on a 32-bit little-endian target like the ESP32's. The host cannot run
+Xtensa code, but `wasm32-wasip1` under Node's WASI works (from `esp32/`, with
+`rustup target add wasm32-wasip1` done once):
+
+```sh
+cargo test --target wasm32-wasip1 -p shadenode --lib --no-run   # prints the .wasm path
+node --no-warnings run-wasi.mjs target/wasm32-wasip1/debug/deps/shadenode-<hash>.wasm \
+    --test-threads=1 rln::
+```
+
+where `run-wasi.mjs` is:
+
+```js
+import { readFile } from 'node:fs/promises';
+import { WASI } from 'node:wasi';
+import { argv, env, exit } from 'node:process';
+const wasi = new WASI({ version: 'preview1', args: argv.slice(2), env, preopens: {}, returnOnExit: true });
+const module = await WebAssembly.compile(await readFile(argv[2]));
+exit(wasi.start(await WebAssembly.instantiate(module, wasi.getImportObject())));
+```
+
+`--test-threads=1` because wasip1 has no threads; for the same reason `worker::tests` abort
+there and are not meaningful on this target.
 
 ## Fixtures
 

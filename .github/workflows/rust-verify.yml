@@ -87,6 +87,13 @@ jobs:
       - name: Test workspace (all features)
         run: cargo test --workspace --all-features --locked
 
+      # esp32/ is its own Cargo workspace. Among its tests is the one that checks the line
+      # tables compiled into the firmware (esp32/crates/shadenode/src/rln/fixed_key.rs) belong
+      # to circuits/rln/verification_key.json; a wrong table would accept forged proofs.
+      - name: Test the ESP32 node crate (esp32 workspace)
+        working-directory: esp32
+        run: cargo test -p shadenode --locked
+
       - name: Set up Node for cross-implementation verification
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:

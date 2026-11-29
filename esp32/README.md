@@ -56,10 +56,15 @@ benchmarks of the verifier.
 - **Flash as scratch space.** Finding the onion service's directories needs the ed25519
   identity of every HSDir (about 5,100). Their consensus entries go to a raw flash partition
   during the first pass and are read back in batches for the second.
-- **A table-free pairing.** arkworks precomputes about 50 KB of line tables per verification
-  key and 24 KB per proof. `shadenode::rln` computes each line as the Miller loop needs it
-  (same arithmetic, checked against arkworks in the tests), so a verification allocates
-  almost nothing.
+- **Line tables in flash, not RAM.** arkworks precomputes about 50 KB of line tables per
+  verification key and 24 KB per proof. The two tables that belong to the built-in key
+  (`-gamma`, `-delta`), a comb for its `IC` points and `e(alpha, beta)` are compiled into
+  flash instead (`crates/shadenode/src/rln/fixed_key.rs`, generated from the key file and
+  checked against it by a test). The proof's own `B` has each line computed as the Miller
+  loop needs it (same arithmetic, checked against arkworks in the tests), so a verification
+  allocates almost nothing. Another key still works; its lines are computed on the fly.
+  The node logs each check's phases: `proof check: valid verify_ms=... parse_ms=...
+  checks_ms=... inputs_ms=... vk_x_ms=... miller_ms=... final_exp_ms=... job_ms=...`.
 - **Fixed-width Poseidon.** The reference crate links constants for every width; this links
   two.
 - **Heavy jobs take turns.** A directory refresh, a descriptor build or fetch, an HTTPS

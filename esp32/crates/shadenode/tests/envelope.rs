@@ -2,6 +2,7 @@
 //! tier 8, a one-member tree, epoch 7, target example.com:443).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::Value;
 use shadenode::proto::artifact_id_of;
@@ -164,6 +165,82 @@ fn the_pairing_catches_what_the_cheap_checks_cannot() {
         pairing_refusal(job.run()),
         Some(Refusal::Reason(
             "verify-threw:proof pi_a is not a G1 point".into()
+        ))
+    );
+}
+
+#[test]
+fn a_timed_check_reports_every_phase() {
+    let env = envelope();
+    let mut v = verifier();
+    let (_, job) = v
+        .precheck(&env, &root(&env), Binding::Target, NOW)
+        .ok()
+        .unwrap();
+    let (result, t) = job.run_timed();
+    assert_eq!(pairing_refusal(result), None);
+    let phases = [t.parse, t.checks, t.inputs, t.vk_x, t.miller, t.final_exp];
+    // Every phase is recorded (the host clock resolves well below a microsecond).
+    let names = ["parse", "checks", "inputs", "vk_x", "miller", "final_exp"];
+    for (phase, name) in phases.iter().zip(names) {
+        assert!(*phase > Duration::ZERO, "{name} was not recorded");
+    }
+    assert!(phases.iter().sum::<Duration>() <= t.total);
+    // The log line carries every one of them, each as milliseconds with one decimal.
+    let ms = |d: Duration| format!("{}.{}", d.as_micros() / 1000, d.as_micros() % 1000 / 100);
+    let expected = format!(
+        "parse_ms={} checks_ms={} inputs_ms={} vk_x_ms={} miller_ms={} final_exp_ms={} job_ms={}",
+        ms(t.parse),
+        ms(t.checks),
+        ms(t.inputs),
+        ms(t.vk_x),
+        ms(t.miller),
+        ms(t.final_exp),
+        ms(t.total)
+    );
+    assert_eq!(t.to_string(), expected);
+    // A forged proof is timed through to the end as well.
+    let mut forged = env.clone();
+    forged["proof"]["snarkProof"]["publicSignals"]["y"] = "12345".into();
+    let (_, job) = v
+        .precheck(&forged, &root(&env), Binding::Target, NOW)
+        .ok()
+        .unwrap();
+    let (result, t) = job.run_timed();
+    assert_eq!(result, Ok(false));
+    assert!(t.final_exp > Duration::ZERO);
+}
+
+#[test]
+fn a_bad_proof_is_reported_before_a_bad_signal() {
+    // The proof is parsed before the public signals, as at HEAD (verified against that code):
+    // with both broken, the refusal names the proof.
+    let env = envelope();
+    let mut v = verifier();
+    let mut broken = env.clone();
+    broken["proof"]["snarkProof"]["proof"]["pi_a"][0] = "1".into();
+    broken["proof"]["snarkProof"]["publicSignals"]["y"] = "abc".into();
+    let (_, job) = v
+        .precheck(&broken, &root(&env), Binding::Target, NOW)
+        .ok()
+        .unwrap();
+    assert_eq!(
+        pairing_refusal(job.run()),
+        Some(Refusal::Reason(
+            "verify-threw:proof pi_a is not a G1 point".into()
+        ))
+    );
+    // With only the signal broken, the signal is what is reported.
+    let mut bad_signal = env.clone();
+    bad_signal["proof"]["snarkProof"]["publicSignals"]["y"] = "abc".into();
+    let (_, job) = v
+        .precheck(&bad_signal, &root(&env), Binding::Target, NOW)
+        .ok()
+        .unwrap();
+    assert_eq!(
+        pairing_refusal(job.run()),
+        Some(Refusal::Reason(
+            "verify-threw:public signal y: \"abc\" is not a decimal or 0x-hex field element".into()
         ))
     );
 }

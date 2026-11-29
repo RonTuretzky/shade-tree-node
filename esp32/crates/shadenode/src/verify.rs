@@ -2,13 +2,19 @@
 //! first failure returned. Field elements are compared as the strings the client sent.
 
 use std::sync::Arc;
+use std::time::Instant;
 
+use ark_bn254::Fr;
+use ark_ec::AdditiveGroup;
 use serde_json::Value;
 
 use crate::proto::{
     calculate_signal_hash, is_artifact_id, request_signal, signal_field_safe, LEGACY_ARTIFACT_ID,
 };
-use crate::rln::{external_nullifier, fr_to_dec, parse_fr, parse_proof, verify, VerifyingKey};
+use crate::rln::{
+    external_nullifier, fr_to_dec, parse_fr, parse_proof_timed, verify_timed, VerifyTimings,
+    VerifyingKey,
+};
 
 const TARGET_MAX_LEN: usize = 256;
 const NONCE_MAX_LEN: usize = 128;
@@ -79,13 +85,36 @@ impl PairingJob {
     /// Parse the proof and public inputs and run the Groth16 check. `Err` is the text after
     /// `verify-threw:`.
     pub fn run(self) -> Result<bool, String> {
-        let proof = parse_proof(&self.proof)?;
+        self.run_timed().0
+    }
+
+    /// `run`, also saying how long each phase took.
+    pub fn run_timed(self) -> (Result<bool, String>, VerifyTimings) {
+        let started = Instant::now();
+        let mut timings = VerifyTimings::default();
+        let result = self.check(&mut timings);
+        timings.total = started.elapsed();
+        (result, timings)
+    }
+
+    fn check(self, timings: &mut VerifyTimings) -> Result<bool, String> {
+        let PairingJob {
+            key,
+            proof,
+            signals,
+        } = self;
+        let parsed = parse_proof_timed(&proof, timings);
+        // The JSON tree is not needed for the pairing; give its heap back first.
+        drop(proof);
+        let proof = parsed?;
+        let started = Instant::now();
         let names = ["y", "root", "nullifier", "x", "externalNullifier"];
-        let mut inputs = Vec::with_capacity(5);
-        for (name, value) in names.iter().zip(self.signals.iter()) {
-            inputs.push(parse_fr(value).map_err(|e| format!("public signal {name}: {e}"))?);
+        let mut inputs = [Fr::ZERO; 5];
+        for ((name, value), input) in names.iter().zip(signals.iter()).zip(inputs.iter_mut()) {
+            *input = parse_fr(value).map_err(|e| format!("public signal {name}: {e}"))?;
         }
-        verify(&self.key, &proof, &inputs)
+        timings.inputs = started.elapsed();
+        verify_timed(&key, &proof, &inputs, timings)
     }
 }
 
