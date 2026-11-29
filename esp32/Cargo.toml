@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/microtor", "crates/shadenode", "crates/host"]
+members = ["crates/microtor", "crates/shadenode", "crates/host", "crates/setup"]
 
 [profile.release]
 opt-level = "s"
