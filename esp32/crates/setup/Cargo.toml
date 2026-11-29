@@ -1,0 +1,23 @@
+[package]
+name = "shadenode-setup"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Phone setup for the ESP32 Shade Tree node: the setup page, its HTTP routes and the Wi-Fi, wallet and bond steps, independent of the device"
+
+[dependencies]
+shadenode = { path = "../shadenode" }
+microtor = { path = "../microtor" }
+num-bigint = { version = "0.4", default-features = false }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.10", default-features = false }
+log = "0.4"
+# QR codes for the wallet address, drawn as SVG on the board. No dependencies of its own.
+qrcodegen = "1.8"
+# Only the fake chain (tests and the simulator) uses it, to recover who signed a transaction.
+# Already in the firmware through shadenode, same version and features.
+k256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+
+[dev-dependencies]
+# Already in the tree through microtor; only the test that checks the gzipped page uses it.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }

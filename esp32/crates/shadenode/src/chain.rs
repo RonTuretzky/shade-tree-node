@@ -389,6 +389,329 @@ pub fn slash(
 }
 
 // ---------------------------------------------------------------------------------------------
+// Operator setup: the reads and the one payable transaction a board makes to bond itself as
+// an operator in the gateway registry, and the operator authorization it signs. Errors never
+// carry calldata or keys, like everything above.
+
+/// Fee caps for an EIP-1559 transaction, in wei per gas.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fees {
+    pub max_fee: BigUint,
+    pub priority: BigUint,
+}
+
+/// The fee caps `send_transaction` uses: twice the next block's base fee plus the priority fee
+/// the endpoint suggests, never below the plain gas price.
+pub fn fees(rpc: &Rpc) -> Result<Fees, String> {
+    let gas_price = rpc.quantity("eth_gasPrice", json!([]))?;
+    let history = rpc.call("eth_feeHistory", json!(["0x1", "latest", []]))?;
+    let base_fee = history["baseFeePerGas"]
+        .as_array()
+        .and_then(|fees| fees.last())
+        .and_then(Value::as_str)
+        .and_then(from_quantity)
+        .ok_or("eth_feeHistory returned no base fee")?;
+    let priority = rpc
+        .quantity("eth_maxPriorityFeePerGas", json!([]))
+        .ok()
+        .or_else(|| (gas_price > base_fee).then(|| &gas_price - &base_fee))
+        .unwrap_or_else(|| gas_price.clone().min(BigUint::from(1_000_000_000u64)));
+    let max_fee = (&base_fee * 2u32 + &priority).max(gas_price);
+    Ok(Fees { max_fee, priority })
+}
+
+/// The smallest priority fee [`fee_quote`] offers: 0.1 gwei. An empty latest block reports a
+/// median tip of zero, and a transaction with no tip may never be included.
+pub const MIN_PRIORITY_FEE: u64 = 100_000_000;
+
+/// Fee caps from a single `eth_feeHistory` call (for callers that make one request at a time):
+/// twice the next block's base fee plus the latest block's median priority fee, at least
+/// [`MIN_PRIORITY_FEE`] (also when the endpoint reports no tips).
+pub fn fee_quote(rpc: &Rpc) -> Result<Fees, String> {
+    let history = rpc.call("eth_feeHistory", json!(["0x1", "latest", [50]]))?;
+    let base_fee = history["baseFeePerGas"]
+        .as_array()
+        .and_then(|fees| fees.last())
+        .and_then(Value::as_str)
+        .and_then(from_quantity)
+        .ok_or("eth_feeHistory returned no base fee")?;
+    let priority = history["reward"]
+        .as_array()
+        .and_then(|blocks| blocks.last())
+        .and_then(|block| block.as_array()?.first()?.as_str())
+        .and_then(from_quantity)
+        .unwrap_or_default()
+        .max(BigUint::from(MIN_PRIORITY_FEE));
+    Ok(Fees {
+        max_fee: &base_fee * 2u32 + &priority,
+        priority,
+    })
+}
+
+/// The balance of `address` in wei at the latest block.
+pub fn balance(rpc: &Rpc, address: &str) -> Result<BigUint, String> {
+    rpc.quantity("eth_getBalance", json!([address, "latest"]))
+}
+
+/// The transaction count of `address` at a block tag (`latest` counts mined transactions,
+/// `pending` also those the endpoint has seen but not mined).
+pub fn nonce(rpc: &Rpc, address: &str, tag: &str) -> Result<BigUint, String> {
+    rpc.quantity("eth_getTransactionCount", json!([address, tag]))
+}
+
+/// The first 32-byte word an `eth_call` returns, as a number.
+fn call_word(rpc: &Rpc, to: &str, data: &[u8]) -> Result<BigUint, String> {
+    let value = rpc.call("eth_call", json!([{"to": to, "data": hex(data)}, "latest"]))?;
+    let text = value
+        .as_str()
+        .and_then(|t| t.strip_prefix("0x"))
+        .ok_or("eth_call: not a hex result")?;
+    if text.len() < 64 {
+        return Err("eth_call: empty result (is this the right contract?)".into());
+    }
+    BigUint::parse_bytes(&text.as_bytes()[..64], 16).ok_or_else(|| "eth_call: not hex".into())
+}
+
+fn address_call(signature: &str, address: &str) -> Result<Vec<u8>, String> {
+    let mut data = selector(signature).to_vec();
+    data.extend_from_slice(&[0u8; 12]);
+    data.extend_from_slice(&parse_address(address)?);
+    Ok(data)
+}
+
+/// The gateway registry's fixed bond, `BOND()`, in wei.
+pub fn registry_bond(rpc: &Rpc, registry: &str) -> Result<BigUint, String> {
+    call_word(rpc, registry, &selector("BOND()"))
+}
+
+/// `isStaked(address)`: bonded and not exiting.
+pub fn is_staked(rpc: &Rpc, registry: &str, operator: &str) -> Result<bool, String> {
+    Ok(
+        call_word(rpc, registry, &address_call("isStaked(address)", operator)?)?
+            != BigUint::default(),
+    )
+}
+
+/// The bond the registry holds for `operator` (`stakes(address).bond`). Non-zero while
+/// `isStaked` is false means the operator is exiting, and `register()` would revert.
+pub fn registry_stake(rpc: &Rpc, registry: &str, operator: &str) -> Result<BigUint, String> {
+    call_word(rpc, registry, &address_call("stakes(address)", operator)?)
+}
+
+/// `stakes(address)` as `(bond, exitInitiatedAt)`: the registry's own record of whether the
+/// operator started an exit (non-zero `exitInitiatedAt` with a bond still held).
+pub fn registry_exit(
+    rpc: &Rpc,
+    registry: &str,
+    operator: &str,
+) -> Result<(BigUint, BigUint), String> {
+    let value = rpc.call(
+        "eth_call",
+        json!([{"to": registry, "data": hex(&address_call("stakes(address)", operator)?)}, "latest"]),
+    )?;
+    let text = value
+        .as_str()
+        .and_then(|t| t.strip_prefix("0x"))
+        .ok_or("eth_call: not a hex result")?;
+    let word = |i: usize| {
+        text.get(i * 64..(i + 1) * 64)
+            .and_then(|w| BigUint::parse_bytes(w.as_bytes(), 16))
+            .ok_or_else(|| "stakes(address): short or not hex".to_string())
+    };
+    Ok((word(0)?, word(2)?))
+}
+
+/// Calldata of `GatewayRegistry.register()`.
+pub fn register_calldata() -> [u8; 4] {
+    selector("register()")
+}
+
+/// What a transaction receipt says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Receipt {
+    /// No receipt yet: not mined, or unknown to the endpoint.
+    Pending,
+    Succeeded {
+        block: u64,
+    },
+    Reverted {
+        block: u64,
+    },
+}
+
+pub fn receipt(rpc: &Rpc, hash: &str) -> Result<Receipt, String> {
+    let value = rpc.call("eth_getTransactionReceipt", json!([hash]))?;
+    if value.is_null() {
+        return Ok(Receipt::Pending);
+    }
+    let block = value["blockNumber"]
+        .as_str()
+        .and_then(from_quantity)
+        .and_then(|b| u64::try_from(b).ok())
+        .ok_or("eth_getTransactionReceipt: no block number")?;
+    match value["status"].as_str() {
+        Some("0x1") => Ok(Receipt::Succeeded { block }),
+        Some("0x0") => Ok(Receipt::Reverted { block }),
+        _ => Err("eth_getTransactionReceipt: no status".into()),
+    }
+}
+
+/// Whether the endpoint knows the transaction at all (mined or waiting). A transaction that
+/// is neither has been dropped and will not be mined.
+pub fn transaction_known(rpc: &Rpc, hash: &str) -> Result<bool, String> {
+    Ok(!rpc
+        .call("eth_getTransactionByHash", json!([hash]))?
+        .is_null())
+}
+
+/// Gas to estimate a call with value, for a transaction from `from`.
+pub fn estimate_gas(
+    rpc: &Rpc,
+    from: &str,
+    to: &str,
+    data: &[u8],
+    value: &BigUint,
+) -> Result<BigUint, String> {
+    rpc.quantity(
+        "eth_estimateGas",
+        json!([{"from": from, "to": to, "data": hex(data), "value": format!("0x{}", value.to_str_radix(16))}]),
+    )
+}
+
+/// A signed transaction that has not been broadcast yet.
+pub struct SignedTransaction {
+    pub raw: Vec<u8>,
+    /// `0x` hash, known before broadcast so it can be saved first.
+    pub hash: String,
+    /// The most the transaction can cost the sender: value plus gas limit times fee cap.
+    pub max_cost: BigUint,
+}
+
+/// Prepare a transaction carrying `value` wei: check the endpoint is on `chain_id`, estimate
+/// gas (with 20 % headroom), price it with [`fees`] and sign it at the `pending` nonce.
+/// Nothing is sent.
+pub fn prepare_value_transaction(
+    rpc: &Rpc,
+    wallet: &Wallet,
+    chain_id: u64,
+    to: &str,
+    data: &[u8],
+    value: &BigUint,
+) -> Result<SignedTransaction, String> {
+    let reported = rpc.quantity("eth_chainId", json!([]))?;
+    if reported != BigUint::from(chain_id) {
+        return Err(format!(
+            "the RPC endpoint is on chain {reported}, not {chain_id}"
+        ));
+    }
+    let from = wallet.address_hex();
+    let gas = estimate_gas(rpc, &from, to, data, value)? * 120u32 / 100u32;
+    let nonce = nonce(rpc, &from, "pending")?;
+    let fees = fees(rpc)?;
+    let raw = wallet.sign_value(
+        &BigUint::from(chain_id),
+        &nonce,
+        &fees.priority,
+        &fees.max_fee,
+        &gas,
+        &parse_address(to)?,
+        value,
+        data,
+    )?;
+    Ok(SignedTransaction {
+        hash: hex(&keccak256(&raw)),
+        max_cost: value + &gas * &fees.max_fee,
+        raw,
+    })
+}
+
+/// Broadcast a prepared transaction.
+pub fn broadcast(rpc: &Rpc, tx: &SignedTransaction) -> Result<(), String> {
+    rpc.call("eth_sendRawTransaction", json!([hex(&tx.raw)]))
+        .map(|_| ())
+}
+
+impl Wallet {
+    /// The raw signed type-2 transaction, carrying `value` wei. With a value of zero the
+    /// bytes are the same as `sign` makes (checked in the tests).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_value(
+        &self,
+        chain_id: &BigUint,
+        nonce: &BigUint,
+        max_priority_fee: &BigUint,
+        max_fee: &BigUint,
+        gas: &BigUint,
+        to: &[u8; 20],
+        value: &BigUint,
+        data: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let mut fields = Vec::with_capacity(160 + data.len());
+        rlp_uint(chain_id, &mut fields);
+        rlp_uint(nonce, &mut fields);
+        rlp_uint(max_priority_fee, &mut fields);
+        rlp_uint(max_fee, &mut fields);
+        rlp_uint(gas, &mut fields);
+        rlp_bytes(to, &mut fields);
+        rlp_uint(value, &mut fields);
+        rlp_bytes(data, &mut fields);
+        rlp_list(&[], &mut fields); // access list
+        let mut unsigned = vec![0x02];
+        rlp_list(&fields, &mut unsigned);
+        let (signature, recovery) = self
+            .key
+            .sign_prehash_recoverable(&keccak256(&unsigned))
+            .map_err(|_| "signing failed".to_string())?;
+        let bytes = signature.to_bytes();
+        rlp_uint(&BigUint::from(recovery.to_byte()), &mut fields);
+        rlp_uint(&BigUint::from_bytes_be(&bytes[..32]), &mut fields);
+        rlp_uint(&BigUint::from_bytes_be(&bytes[32..]), &mut fields);
+        let mut raw = vec![0x02];
+        rlp_list(&fields, &mut raw);
+        Ok(raw)
+    }
+
+    /// EIP-191 `personal_sign`: the 65-byte `r || s || v` signature (v = 27 or 28) over
+    /// `"\x19Ethereum Signed Message:\n" + len + message`.
+    pub fn personal_sign(&self, message: &[u8]) -> Result<[u8; 65], String> {
+        let mut prefixed = format!("\x19Ethereum Signed Message:\n{}", message.len()).into_bytes();
+        prefixed.extend_from_slice(message);
+        let (signature, recovery) = self
+            .key
+            .sign_prehash_recoverable(&keccak256(&prefixed))
+            .map_err(|_| "signing failed".to_string())?;
+        let mut out = [0u8; 65];
+        out[..64].copy_from_slice(&signature.to_bytes());
+        out[64] = 27 + recovery.to_byte();
+        Ok(out)
+    }
+
+    /// The `operator_sig` setting for this wallet as the operator of `onion`: `0x` and 130
+    /// hex digits.
+    pub fn operator_signature(&self, onion: &str) -> Result<String, String> {
+        let message = crate::heartbeat::operator_auth_message(onion, &self.address_hex());
+        Ok(hex(&self.personal_sign(message.as_bytes())?))
+    }
+}
+
+/// A decimal ETH amount for people: `wei` divided by 10^18, at most `decimals` places, trailing
+/// zeros dropped, rounded up so that "send this much" is never short.
+pub fn format_eth(wei: &BigUint, decimals: u32) -> String {
+    let unit = BigUint::from(10u32).pow(18 - decimals.min(18));
+    let scaled = (wei + &unit - 1u32) / &unit;
+    let scale = BigUint::from(10u32).pow(decimals.min(18));
+    let whole = &scaled / &scale;
+    let frac = (&scaled % &scale).to_str_radix(10);
+    let frac = format!("{frac:0>width$}", width = decimals.min(18) as usize);
+    let frac = frac.trim_end_matches('0');
+    if frac.is_empty() {
+        whole.to_str_radix(10)
+    } else {
+        format!("{whole}.{frac}")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Tasks
 
 #[derive(Clone)]
@@ -632,6 +955,221 @@ mod tests {
             VerifyingKey::recover_from_prehash(&keccak256(&unsigned), &signature, recovery)
                 .unwrap();
         assert_eq!(recovered, *wallet.key.verifying_key());
+    }
+
+    /// The `operatorAnnounce` golden vector: a fixed test-only key signs the operator
+    /// authorization byte for byte as the reference does.
+    #[test]
+    fn operator_signature_matches_the_golden_vector() {
+        let vectors: Value =
+            serde_json::from_str(include_str!("../../../../testdata/vectors.json")).unwrap();
+        let v = &vectors["operatorAnnounce"];
+        let secret: [u8; 32] =
+            microtor::util::hex_fixed(v["operatorPriv"].as_str().unwrap().trim_start_matches("0x"))
+                .unwrap();
+        let wallet = Wallet::from_secret(&secret).unwrap();
+        let operator = v["operator"].as_str().unwrap();
+        assert_eq!(wallet.address_hex(), operator.to_ascii_lowercase());
+        let message = v["operatorAuthMessage"].as_str().unwrap();
+        let onion = message
+            .lines()
+            .find_map(|l| l.strip_prefix("onion="))
+            .unwrap();
+        assert_eq!(
+            crate::heartbeat::operator_auth_message(onion, operator),
+            message
+        );
+        let expected = v["operatorSig"].as_str().unwrap();
+        assert_eq!(
+            hex(&wallet.personal_sign(message.as_bytes()).unwrap()),
+            expected
+        );
+        assert_eq!(wallet.operator_signature(onion).unwrap(), expected);
+    }
+
+    #[test]
+    fn value_transactions() {
+        let mut secret = [0u8; 32];
+        secret[31] = 1;
+        let wallet = Wallet::from_secret(&secret).unwrap();
+        let n = |v: u64| BigUint::from(v);
+        let args = (
+            n(11_155_111),
+            n(3),
+            n(1_000_000_000),
+            n(2_000_000_000),
+            n(100_000),
+        );
+        let plain = wallet
+            .sign(
+                &args.0,
+                &args.1,
+                &args.2,
+                &args.3,
+                &args.4,
+                &[0x11; 20],
+                &[1, 2, 3],
+            )
+            .unwrap();
+        let zero = wallet
+            .sign_value(
+                &args.0,
+                &args.1,
+                &args.2,
+                &args.3,
+                &args.4,
+                &[0x11; 20],
+                &n(0),
+                &[1, 2, 3],
+            )
+            .unwrap();
+        assert_eq!(plain, zero, "value 0 signs the same bytes as `sign`");
+        let bond = n(1_000_000_000_000_000);
+        let paid = wallet
+            .sign_value(
+                &args.0,
+                &args.1,
+                &args.2,
+                &args.3,
+                &args.4,
+                &[0x11; 20],
+                &bond,
+                &register_calldata(),
+            )
+            .unwrap();
+        // chain id, nonce, fees and gas encode the same way; then `to` (0x94 + 20 bytes), then
+        // the value as a minimal big-endian integer.
+        let to = paid
+            .windows(21)
+            .position(|w| w[0] == 0x94 && w[1..] == [0x11; 20])
+            .unwrap();
+        let mut value = Vec::new();
+        rlp_uint(&bond, &mut value);
+        assert_eq!(&paid[to + 21..to + 21 + value.len()], &value[..]);
+        assert_eq!(register_calldata(), selector("register()"));
+    }
+
+    #[test]
+    fn eth_amounts_for_people() {
+        let wei = |s: &str| BigUint::parse_bytes(s.as_bytes(), 10).unwrap();
+        assert_eq!(format_eth(&wei("1000000000000000"), 6), "0.001");
+        assert_eq!(format_eth(&wei("0"), 6), "0");
+        assert_eq!(format_eth(&wei("2000000000000000000"), 6), "2");
+        // Rounded up: never tells someone to send too little.
+        assert_eq!(format_eth(&wei("1000000000000001"), 6), "0.001001");
+        assert_eq!(format_eth(&wei("123456789012345678"), 6), "0.123457");
+    }
+
+    /// An endpoint that answers every method from a table.
+    struct CannedByMethod(Vec<(&'static str, &'static str)>);
+    impl Http for CannedByMethod {
+        fn post_json(&self, _url: &str, body: &str) -> Result<String, String> {
+            let request: Value = serde_json::from_str(body).unwrap();
+            let method = request["method"].as_str().unwrap();
+            let result = self
+                .0
+                .iter()
+                .find(|(m, _)| *m == method)
+                .map(|(_, r)| *r)
+                .ok_or("no such method")?;
+            Ok(format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{result}}}"
+            ))
+        }
+        fn get_status(&self, _url: &str) -> Result<(u16, bool), String> {
+            Err("unused".into())
+        }
+    }
+
+    #[test]
+    fn registry_reads_and_receipts() {
+        let rpc = |table| {
+            Rpc::new(
+                Arc::new(CannedByMethod(table)),
+                vec!["https://rpc.test".into()],
+            )
+        };
+        let registry = "0x94eced0c1c7a8793a5c901c8c1995c8e7039a868";
+        let operator = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
+        let r = rpc(vec![(
+            "eth_call",
+            "\"0x00000000000000000000000000000000000000000000000000038d7ea4c68000\"",
+        )]);
+        assert_eq!(
+            registry_bond(&r, registry).unwrap(),
+            BigUint::from(1_000_000_000_000_000u64)
+        );
+        let r = rpc(vec![(
+            "eth_call",
+            "\"0x0000000000000000000000000000000000000000000000000000000000000001\"",
+        )]);
+        assert!(is_staked(&r, registry, operator).unwrap());
+        assert!(is_staked(&r, registry, "not an address").is_err());
+        // No code at the address answers `0x`.
+        let r = rpc(vec![("eth_call", "\"0x\"")]);
+        assert!(registry_bond(&r, registry).is_err());
+        let r = rpc(vec![("eth_getTransactionReceipt", "null")]);
+        assert_eq!(receipt(&r, "0xab").unwrap(), Receipt::Pending);
+        let r = rpc(vec![(
+            "eth_getTransactionReceipt",
+            "{\"status\":\"0x1\",\"blockNumber\":\"0x10\"}",
+        )]);
+        assert_eq!(
+            receipt(&r, "0xab").unwrap(),
+            Receipt::Succeeded { block: 16 }
+        );
+        let r = rpc(vec![(
+            "eth_getTransactionReceipt",
+            "{\"status\":\"0x0\",\"blockNumber\":\"0x11\"}",
+        )]);
+        assert_eq!(
+            receipt(&r, "0xab").unwrap(),
+            Receipt::Reverted { block: 17 }
+        );
+        // A transaction is never signed for an endpoint on another chain.
+        let mut secret = [0u8; 32];
+        secret[31] = 1;
+        let wallet = Wallet::from_secret(&secret).unwrap();
+        let r = rpc(vec![("eth_chainId", "\"0x1\"")]);
+        let err = prepare_value_transaction(
+            &r,
+            &wallet,
+            11_155_111,
+            registry,
+            &register_calldata(),
+            &BigUint::from(1u32),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("chain 1"), "{err}");
+    }
+
+    #[test]
+    fn fee_quotes_have_a_tip_floor() {
+        let rpc = |history: &'static str| {
+            Rpc::new(
+                Arc::new(CannedByMethod(vec![("eth_feeHistory", history)])),
+                vec!["https://rpc.test".into()],
+            )
+        };
+        let gwei = |n: u64| BigUint::from(n * 1_000_000_000);
+        let floor = BigUint::from(MIN_PRIORITY_FEE);
+        // An empty block: a zero median tip.
+        let quote = fee_quote(&rpc(
+            r#"{"baseFeePerGas":["0x3b9aca00","0x3b9aca00"],"reward":[["0x0"]]}"#,
+        ))
+        .unwrap();
+        assert_eq!(quote.priority, floor);
+        assert_eq!(quote.max_fee, gwei(2) + &floor);
+        // No reward field at all.
+        let quote = fee_quote(&rpc(r#"{"baseFeePerGas":["0x3b9aca00"]}"#)).unwrap();
+        assert_eq!(quote.priority, floor);
+        let quote = fee_quote(&rpc(
+            r#"{"baseFeePerGas":["0x1"],"reward":[["0x77359400"]]}"#,
+        ))
+        .unwrap();
+        assert_eq!(quote.priority, gwei(2));
+        assert!(fee_quote(&rpc(r#"{"baseFeePerGas":"0x1"}"#)).is_err());
     }
 
     #[test]
