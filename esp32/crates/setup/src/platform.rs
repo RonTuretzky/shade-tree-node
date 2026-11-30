@@ -21,7 +21,9 @@
 //!   client's timeout, 15 s on the board), one scan (about 4 s), starting a join (1 s), or a
 //!   handful of flash writes. A Wi-Fi change requested on the page is always started before
 //!   any chain request, so it waits for at most one of those.
-//! - **DNS** on the hotspot: [`crate::dns::reply`] per datagram, no state, 1 KB of stack.
+//! - **DNS** on the hotspot: [`crate::dns::reply`] per datagram, no state, 1 KB of stack for
+//!   the reply itself (keep the 512-byte buffers on the heap); **mDNS** on the home network
+//!   likewise with [`crate::mdns::reply`].
 //!
 //! So the implementation must be `Send + Sync`, but it never sees two worker calls at once.
 //!
@@ -52,7 +54,9 @@
 //! advertise the name [`crate::Setup::local_name`] (`shadenode-xxxx.local`, derived like the
 //! hotspot name) over mDNS (an A record for the station's address), from the moment the
 //! station has an address until setup mode ends. This is required: the sticker prints the
-//! name. The page shows the name and the IP address side by side, because some Android
+//! name. [`crate::mdns`] has the replies (only this name; ESP-IDF's mDNS component is not
+//! needed): one UDP socket on port 5353, bound to the station interface as above and joined
+//! to [`crate::mdns::GROUP`]. The page shows the name and the IP address side by side, because some Android
 //! versions do not resolve `.local`. The core accepts the name as `Host` on the home network.
 //!
 //! # Memory
@@ -93,7 +97,8 @@
 //!
 //! (`ssid` and `pass` stay with the console's `wifi` and `wifi-clear` commands.)
 //! [`crate::setup_needed`] decides whether to boot into setup mode, and the node must not start
-//! while it says so.
+//! while it says so. The firmware decides before it has started the radio, so it uses
+//! [`crate::setup_needed_by`], which needs only [`Platform::get`].
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -181,12 +186,19 @@ pub enum SetupReason {
     NoCredentials,
     /// [`crate::setup_needed`] said the settings are not complete.
     NotConfigured,
-    /// The saved network could not be joined for a few minutes. A fully set-up board leaves
-    /// setup mode by itself once it is back on that network and nobody is using the page.
+    /// The saved network could not be joined for 10 minutes (or the reason for setup mode
+    /// could not be read). A fully set-up board leaves setup mode by itself 2 minutes after it
+    /// is back on that network with the page unused.
     NetworkUnreachable,
-    /// The owner held the BOOT button. Setup mode then lasts until the owner finishes.
+    /// The owner held the BOOT button.
     Button,
+    /// The serial console asked for setup mode (`setup`).
+    Console,
 }
+// Whatever the reason, a fully set-up board (one [`crate::setup_needed`] passes) restarts as
+// a node by itself after 15 minutes without authenticated use of the page, so a setup mode
+// nobody asked for, or one that misbehaves, never keeps a node off the network for good. A
+// board that is not set up stays in setup mode: it cannot run as a node.
 
 /// The device, as the setup core sees it.
 pub trait Platform: Send + Sync + 'static {
@@ -199,8 +211,10 @@ pub trait Platform: Send + Sync + 'static {
     /// Start joining `ssid` with `password` (empty for an open network) while the hotspot
     /// stays up (AP+STA). Leaves any network joined before. Worker only; returns as soon as
     /// the attempt has started (at most a second); the outcome is read with
-    /// [`Platform::join_status`]. Lengths are already checked (SSID 1 to 32 bytes, password
-    /// empty or 8 to 63). Does not store anything: the core writes [`KEY_SSID`] and
+    /// [`Platform::join_status`]. The SSID is 1 to 32 bytes; the password is empty, 8 to 63
+    /// characters (from the page, checked), or whatever the saved settings hold, which may be
+    /// a raw key as 64 hex digits ([`crate::device::station_password_ok`] says what WPA2
+    /// takes). Does not store anything: the core writes [`KEY_SSID`] and
     /// [`KEY_PASS`] once the join succeeds. `Err` means the attempt could not start (driver
     /// error). Retries within the join are described at [`JoinFailure::WrongPassword`].
     ///
@@ -233,7 +247,11 @@ pub trait Platform: Send + Sync + 'static {
 
     /// HTTPS for JSON-RPC (the firmware's `EspHttp`, which verifies certificates). Worker
     /// only. The core makes at most one request per [`crate::Setup::poll`], to one of
-    /// [`crate::network::RPC_URLS`], only while the station is connected.
+    /// [`crate::network::RPC_URLS`], only while the station is connected. The firmware reads
+    /// at most 4 KB of a reply and does not read error pages; the largest reply the core
+    /// needs is the bond's receipt, about 2.2 KB on Sepolia (see the test
+    /// `the_largest_reply_fits_the_firmware_s_cap`). In setup mode no free-heap gauge is set,
+    /// so the client's wait for memory (`microtor::rt::make_room_blocking`) passes at once.
     fn http(&self) -> Arc<dyn Http>;
 
     /// The onion address the node will publish, `<56 letters>.onion`, from the identity seed

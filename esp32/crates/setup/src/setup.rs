@@ -50,12 +50,13 @@ const CHECK_EVERY: Duration = Duration::from_secs(2);
 const FINISH_DELAY: Duration = Duration::from_secs(2);
 /// How recent a BOOT press must be for the backup key.
 pub const PRESENCE: Duration = Duration::from_secs(180);
-/// A board that was already set up when it fell into setup mode restarts as a node after
-/// the page has been unused this long, once it is back on its network.
+/// A board that was already set up when its network went away restarts as a node after the
+/// page has been unused this long, once it is back on its network.
 const IDLE_RESTART: Duration = Duration::from_secs(120);
-/// After a first-time setup, the owner gets this long to take the backup before the board
-/// restarts by itself (Finish restarts it at once).
-const FIRST_SETUP_IDLE: Duration = Duration::from_secs(15 * 60);
+/// Any other set-up board restarts as a node after the page has been unused this long: long
+/// enough to take the backup after a first-time setup (Finish restarts it at once), short
+/// enough that a setup mode nobody uses, or one that misbehaves, ends.
+const SETUP_IDLE: Duration = Duration::from_secs(15 * 60);
 
 /// Where the server listens.
 #[derive(Clone, Debug)]
@@ -199,7 +200,16 @@ pub enum SetupNeeded {
 /// Whether the node may start. The firmware boots into setup mode on `Some`, besides when
 /// the saved network does not answer and when the BOOT button is held.
 pub fn setup_needed(platform: &impl Platform) -> Option<SetupNeeded> {
-    let present = |key| platform.get(key).map(|v| v.is_some());
+    setup_needed_by(|key| platform.get(key))
+}
+
+/// [`setup_needed`] with only the settings reader ([`Platform::get`]'s contract), for the
+/// firmware, which decides how to boot before it has started the radio a whole [`Platform`]
+/// needs.
+pub fn setup_needed_by(
+    get: impl Fn(&str) -> Result<Option<String>, String>,
+) -> Option<SetupNeeded> {
+    let present = |key| get(key).map(|v| v.is_some());
     let check = || -> Result<Option<SetupNeeded>, String> {
         if !present(KEY_SSID)? {
             return Ok(Some(SetupNeeded::NoWifi));
@@ -601,19 +611,21 @@ impl<P: Platform> Setup<P> {
         Work::Nothing
     }
 
-    /// How long until a set-up board restarts as a node by itself, if it will: never when
-    /// the BOOT button put it in setup mode; after 2 minutes without authenticated use for a
-    /// board that was already set up; after 15 for a first-time setup, so the owner can take
-    /// the backup first.
+    /// How long until a set-up board restarts as a node by itself: 2 minutes without
+    /// authenticated use for a board whose network went away, once it is back on it; 15
+    /// minutes for every other set-up board, whatever brought it here and whether or not it
+    /// is on a network (so the owner can take the backup after a first-time setup, and a
+    /// setup mode nobody uses ends). Never for a board that is not set up, or while a bond or
+    /// the settings write is unfinished (`complete` says so), or once it is restarting.
     fn restart_in(&self, s: &State, now: Duration) -> Option<Duration> {
-        if self.reason == SetupReason::Button || !s.saved.complete() || !can_finish(s) {
+        if !s.saved.complete() || s.fault.is_some() || s.finishing {
             return None;
         }
-        let idle = if s.entered_complete && s.authorized.is_none() {
-            IDLE_RESTART
-        } else {
-            FIRST_SETUP_IDLE
-        };
+        let back_home = self.reason == SetupReason::NetworkUnreachable
+            && s.entered_complete
+            && s.authorized.is_none()
+            && can_finish(s);
+        let idle = if back_home { IDLE_RESTART } else { SETUP_IDLE };
         Some(idle.saturating_sub(now.saturating_sub(s.page_seen)))
     }
 

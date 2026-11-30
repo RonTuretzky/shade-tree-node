@@ -939,36 +939,169 @@ fn a_stuck_bond_is_replaced_at_higher_fees_under_the_ceiling() {
 
 /// Item 9.
 #[test]
-fn a_set_up_board_leaves_setup_mode_by_itself_unless_the_button_was_used() {
+fn a_set_up_board_leaves_setup_mode_by_itself() {
     let configured = [
         ("ssid", HOME),
         ("pass", HOME_PASS),
         ("operator", "0x00000000000000000000000000000000000000aa"),
         ("operator_sig", "0x01"),
     ];
-    for (reason, page_open, restarts) in [
-        (SetupReason::NetworkUnreachable, false, 1),
-        (SetupReason::Button, false, 0),
-        (SetupReason::NetworkUnreachable, true, 0),
+    // (reason, page in use, the network is reachable, settings complete,
+    //  restarted within 2.5 minutes, restarted within 16 minutes)
+    use SetupReason::*;
+    for (reason, page_open, home, complete, early, late) in [
+        (NetworkUnreachable, false, true, true, true, true),
+        (NetworkUnreachable, true, true, true, false, false),
+        (Button, false, true, true, false, true),
+        (Console, false, true, true, false, true),
+        (NotConfigured, false, true, true, false, true),
+        // Off the network: the unreachable reason's 2 minutes need the network back, the
+        // 15 minutes do not.
+        (NetworkUnreachable, false, false, true, false, true),
+        (Button, false, false, true, false, true),
+        (Button, true, true, true, false, false),
+        // Not set up: it cannot run as a node, so it never leaves.
+        (Button, false, true, false, false, false),
+        (NoCredentials, false, true, false, false, false),
     ] {
         let p = Board::platform(20);
         for (k, v) in configured {
-            p.set(k, v).unwrap();
+            if complete || !k.starts_with("operator") {
+                p.set(k, v).unwrap();
+            }
+        }
+        if !home {
+            p.drop_connection();
+            p.networks.lock().unwrap().retain(|n| n.ssid != HOME);
         }
         *p.reason.lock().unwrap() = reason;
         let b = Board::boot(p);
-        for _ in 0..10 {
+        let mut restarted_early = false;
+        for minute in 0..64 {
             b.run(15);
             if page_open {
                 b.state();
             }
+            if minute == 9 {
+                restarted_early = b.p.restarts.load(Ordering::SeqCst) > 0;
+            }
         }
+        let label = format!("{reason:?} page_open={page_open} home={home} complete={complete}");
+        assert_eq!(restarted_early, early, "{label}: within 2.5 minutes");
         assert_eq!(
-            b.p.restarts.load(Ordering::SeqCst),
-            restarts,
-            "{reason:?} page_open={page_open}"
+            b.p.restarts.load(Ordering::SeqCst) > 0,
+            late,
+            "{label}: within 16 minutes"
         );
     }
+}
+
+/// A board set up for the first time in a setup mode whose reason was the unreachable network
+/// gets the 15 minutes to take the backup, not the 2-minute return of a board that was set up
+/// before.
+#[test]
+fn a_first_time_setup_gets_fifteen_minutes_whatever_the_reason() {
+    let b = board_with(
+        35,
+        SetupReason::NetworkUnreachable,
+        &[("ssid", HOME), ("pass", HOME_PASS)],
+    );
+    b.run(10);
+    assert_eq!(b.state()["wifi"]["status"], "connected");
+    b.consent();
+    b.fund(2);
+    for _ in 0..30 {
+        b.run(5);
+        b.p.chain.mine();
+        if b.state()["step"] == "authorized" {
+            break;
+        }
+    }
+    assert_eq!(b.state()["step"], "authorized");
+    // Nobody on the page from now on.
+    for _ in 0..12 {
+        b.run(15);
+    }
+    assert_eq!(
+        b.p.restarts.load(Ordering::SeqCst),
+        0,
+        "not after 3 minutes"
+    );
+    b.run(15 * 60);
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 1, "after 15");
+}
+
+/// A bond on its way keeps a set-up board in setup mode: it never restarts by itself, and the
+/// node would not start either.
+#[test]
+fn a_bond_record_keeps_a_set_up_board_in_setup_mode() {
+    let b = board_with(
+        36,
+        SetupReason::Console,
+        &[
+            ("ssid", HOME),
+            ("pass", HOME_PASS),
+            ("operator", "0x00000000000000000000000000000000000000aa"),
+            ("operator_sig", "0x01"),
+            (KEY_BOND_TX, "not a record"),
+        ],
+    );
+    assert_eq!(setup_needed(&b.p), Some(SetupNeeded::Unfinished));
+    b.run(20 * 60);
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 0);
+    assert_eq!(b.state()["restart_in"], Value::Null);
+}
+
+/// The largest reply setup mode reads is the receipt of its `register()` bond. The firmware's
+/// HTTPS client reads at most 4 KB of a reply (`firmware/src/http.rs`) and `Rpc::call` refuses
+/// JSON nested more than 8 deep. A real receipt of a `register()` call to the gateway registry
+/// on Sepolia (read on 2026-11-30) was 2,228 and 2,248 bytes from two endpoints, 5 deep: 15
+/// fields, two logs with 3 and 2 topics and a 32-byte data word each, and the 256-byte bloom.
+/// This builds the same shape with every number at its widest and checks it fits with room
+/// to spare, passes the depth check and reads as a receipt. (Every other reply setup mode
+/// reads was under 800 bytes: the bond transaction itself 759, `eth_feeHistory` 219.)
+#[test]
+fn the_largest_reply_fits_the_firmware_s_cap() {
+    let word = format!("0x{}", "f".repeat(64));
+    let address = format!("0x{}", "a".repeat(40));
+    let wide = "0xffffffffffffffff";
+    let log = |topics: usize, index: &str| {
+        json!({
+            "address": address, "blockHash": word, "blockNumber": wide,
+            "blockTimestamp": wide, "data": word, "logIndex": index, "removed": false,
+            "topics": vec![word.clone(); topics], "transactionHash": word,
+            "transactionIndex": wide,
+        })
+    };
+    let receipt = json!({
+        "blobGasUsed": wide, "blockHash": word, "blockNumber": "0xffffffff",
+        "contractAddress": null, "cumulativeGasUsed": wide, "effectiveGasPrice": wide,
+        "from": address, "gasUsed": wide, "logs": [log(3, wide), log(2, wide)],
+        "logsBloom": format!("0x{}", "f".repeat(512)), "status": "0x1", "to": address,
+        "transactionHash": word, "transactionIndex": wide, "type": "0x2",
+    });
+    let reply = json!({"jsonrpc": "2.0", "id": 1, "result": receipt}).to_string();
+    assert!(
+        reply.len() <= 3 * 1024,
+        "{} bytes: within 4 KB with a quarter to spare",
+        reply.len()
+    );
+    assert_eq!(shadenode::proto::too_deep(reply.as_bytes(), 8), None);
+
+    struct One(String);
+    impl shadenode::chain::Http for One {
+        fn post_json(&self, _url: &str, _body: &str) -> Result<String, String> {
+            Ok(self.0.clone())
+        }
+        fn get_status(&self, _url: &str) -> Result<(u16, bool), String> {
+            Err("unused".into())
+        }
+    }
+    let rpc = shadenode::chain::Rpc::new(std::sync::Arc::new(One(reply)), vec!["x".into()]);
+    assert_eq!(
+        shadenode::chain::receipt(&rpc, &word),
+        Ok(shadenode::chain::Receipt::Succeeded { block: 0xffff_ffff })
+    );
 }
 
 /// Item 10: one request per poll, and a Wi-Fi change goes before chain work.
@@ -1370,19 +1503,65 @@ fn exiting_and_configured_boards_are_caught_before_funding() {
     b.run(1);
     b.join_home();
     b.run(120);
-    assert_eq!(b.state()["step"], "configured");
+    let s = b.state();
+    assert_eq!(s["step"], "configured");
+    // Only the wallet's balance is read, for the page (the owner tops it up for slash gas).
+    let calls: Vec<String> = b.p.calls.lock().unwrap().clone();
+    let rpc: Vec<&String> = calls.iter().filter(|c| c.starts_with("rpc")).collect();
+    assert!(!rpc.is_empty(), "the balance is read");
     assert!(
-        !b.p.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|c| c.starts_with("rpc")),
-        "no chain work"
+        rpc.iter().all(|c| *c == "rpc eth_getBalance"),
+        "no other chain work: {rpc:?}"
     );
+    assert_eq!(s["chain"]["balance"], "1");
+    assert_eq!(s["wallet"]["status"], "ready");
     assert_eq!(
         b.post("/api/start", Via::Hotspot, json!({}), None).status,
         409
     );
+}
+
+/// A bonded board reads its balance for the page: about every 10 s while the page is in use,
+/// and not at all once nobody has used it for a minute.
+#[test]
+fn a_bonded_board_reads_its_balance_at_the_page_rate() {
+    let b = board_with_key(
+        34,
+        &[
+            ("operator", &vector_operator()),
+            ("operator_sig", vector()["operatorSig"].as_str().unwrap()),
+        ],
+    );
+    b.p.chain.fund(&vector_operator(), &wei(1000));
+    b.run(1);
+    b.join_home();
+    let reads = |b: &Board| {
+        let mut calls = b.p.calls.lock().unwrap();
+        let n = calls.iter().filter(|c| *c == "rpc eth_getBalance").count();
+        assert!(calls
+            .iter()
+            .filter(|c| c.starts_with("rpc"))
+            .all(|c| c == "rpc eth_getBalance"));
+        calls.clear();
+        n
+    };
+    b.run(5);
+    reads(&b);
+    // Two minutes with the page open (it asks for the state every 2 s).
+    for _ in 0..60 {
+        b.run(2);
+        b.state();
+    }
+    let active = reads(&b);
+    assert!(
+        (11..=13).contains(&active),
+        "{active} reads in 120 s of use"
+    );
+    // Nobody on the page: it stops within the minute the page counts as in use.
+    b.run(60);
+    reads(&b);
+    b.run(600);
+    assert_eq!(reads(&b), 0, "no reads while nobody looks");
 }
 
 /// Item 31: isStaked is read again just before preparing a bond.
@@ -1446,6 +1625,11 @@ fn when_setup_mode_is_needed() {
     p.remove(KEY_CONSENT).unwrap();
     p.set(KEY_IN_PROGRESS, "1").unwrap();
     assert_eq!(setup_needed(&p), Some(SetupNeeded::Unfinished));
+    p.remove(KEY_IN_PROGRESS).unwrap();
+    p.set(KEY_BOND_TX, "1 2 3 0xab").unwrap();
+    assert_eq!(setup_needed(&p), Some(SetupNeeded::Unfinished));
+    p.remove(KEY_BOND_TX).unwrap();
+    assert_eq!(setup_needed(&p), None);
 }
 
 #[test]

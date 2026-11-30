@@ -109,6 +109,15 @@ impl Store {
     }
 }
 
+/// The onion address this node publishes, from its identity seed (made now if there is none,
+/// exactly as [`run`] would make it). Setup mode signs the operator authorization for it.
+pub fn identity_onion(nvs: &EspDefaultNvsPartition) -> Result<String> {
+    let seed = Store::open(nvs)?.seed("id_seed")?;
+    Ok(microtor::hsdesc::onion_address(
+        &microtor::crypto::EdExpanded::from_seed(&seed).public,
+    ))
+}
+
 pub struct Platform {
     pub wifi: platform::WifiStation,
     pub nvs: EspDefaultNvsPartition,
@@ -302,6 +311,8 @@ pub fn run(mut platform: Platform) -> Result<()> {
     let mut last_wifi_check = Instant::now();
     let mut wifi_up = true;
     let mut announced = false;
+    // Since when the saved network has not answered; after 10 minutes, setup mode.
+    let mut offline = shadenode_setup::device::Offline::default();
     // Lowest free heap the loop has seen since the last STATUS line. `heap_min` is the
     // low-water mark since boot, which boot itself usually sets.
     let mut heap_low = usize::MAX;
@@ -338,13 +349,21 @@ pub fn run(mut platform: Platform) -> Result<()> {
         }
         if last_wifi_check.elapsed() >= Duration::from_secs(5) {
             node.set_draining(platform::DRAIN.load(core::sync::atomic::Ordering::Relaxed));
+            // A BOOT hold, released: restart into setup mode.
+            crate::mode::button_service(&platform.nvs);
             #[cfg(feature = "diag")]
             if platform::DIAG_WIFI_DROP.swap(false, core::sync::atomic::Ordering::Relaxed) {
                 if let Err(error) = platform.wifi.disconnect() {
                     println!("WIFI state=disconnect_failed msg=\"{error:#}\"");
                 }
             }
-            if platform.wifi.is_up() {
+            let up = platform.wifi.is_up();
+            // Off the network for 10 minutes in a row (see `Offline`), the reconnects below
+            // having failed all that time: setup mode, credentials kept.
+            if offline.check(up, started.elapsed()) {
+                crate::mode::reboot_into_setup(&platform.nvs, crate::mode::Entry::Unreachable);
+            }
+            if up {
                 wifi_up = true;
             } else {
                 // The links are dead already: when the station leaves the network ESP-IDF

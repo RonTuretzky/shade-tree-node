@@ -51,6 +51,9 @@ thiserror = { version = "2", optional = true }
 # The node: the portable protocol crates, the same ones `../crates/host` runs on a desktop.
 microtor = { path = "../crates/microtor" }
 shadenode = { path = "../crates/shadenode" }
+# Setup mode: the setup page, its routes and the Wi-Fi, wallet and bond steps (`src/setup.rs`
+# provides the device side).
+shadenode-setup = { path = "../crates/setup" }
 
 [build-dependencies]
 embuild = "0.33"

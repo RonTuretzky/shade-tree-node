@@ -2,7 +2,8 @@
 """Make the setup sticker for a board: a Wi-Fi QR code for its setup hotspot, the network name,
 the password in text, and one line of instructions.
 
-    uv run --with segno tools/sticker.py --random-password --save-password ap_pass.txt
+    uv run --with segno --with pyserial tools/sticker.py --random-password --port /dev/cu.usbserial-0001 \
+        --out label.png --svg label.svg
     uv run --with segno tools/sticker.py --password-file ap_pass.txt --out label.png --svg label.svg
 
 The password is the board's `ap_pass` setting (see `crates/setup/src/platform.rs`). The
@@ -16,10 +17,12 @@ Those 16 bits let anyone who sees the network name test password guesses offline
 capturing a WPA2 handshake. That is harmless for a long random password and not for a
 short chosen one, so passwords under 16 characters are refused unless made here.
 
-Writing the password to the board belongs with the sticker: save it with `--save-password`
-and store it with `provision.py --no-wifi --set-file ap_pass=<file>` (once the console accepts
-the `ap_pass` key), or, later, with a `--port` option here that sends `set ap_pass <password>`
-through `provision.py`'s `send()`. The password is never printed to the terminal.
+With `--port`, the password is first written to the board over its serial console (`set
+ap_pass <password>`, through `provision.py`'s `send()`), read back by length, and only then is
+the label drawn: a label is never made for a password the board does not have. A board that
+already had a hotspot password gets the new one (the old sticker stops working); a board in
+setup mode uses it from its next boot. The password is never printed to the terminal; keep a
+copy with `--save-password` if you want one besides the label.
 
 The PNG is drawn here at 300 dpi with a built-in 5x7 pixel font (no imaging library); the SVG
 uses the printer's fonts and is the better choice where it can be printed.
@@ -30,6 +33,7 @@ import os
 import secrets
 import struct
 import sys
+import time
 import zlib
 
 import segno
@@ -203,6 +207,59 @@ def render_svg(ssid, password):
     return "\n".join(out) + "\n"
 
 
+def reported_length(reply: str):
+    """The `len=N` field of a console reply (the console never echoes a secret's value)."""
+    for field in reply.split():
+        if field.startswith("len=") and field[4:].isdigit():
+            return int(field[4:])
+    return None
+
+
+def write_to_board(port_name: str, password: str) -> bool:
+    """Store `password` as the board's `ap_pass` over the serial console and check it."""
+    import serial
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from provision import send
+
+    port = serial.Serial()
+    port.port = port_name
+    port.baudrate = 115200
+    port.timeout = 0.2
+    # Released control lines: opening the port must not hold the chip in its bootloader.
+    port.dtr = False
+    port.rts = False
+    try:
+        port.open()
+    except serial.SerialException as e:
+        print(f"cannot open {port_name}: {e}", file=sys.stderr)
+        return False
+    try:
+        # Opening the port can reset the board; wait until its console answers.
+        deadline = time.time() + 40
+        while not send(port, "help", "cmd=help", timeout=3.0):
+            if time.time() > deadline:
+                print("the board's console did not answer (is the firmware flashed and running?)",
+                      file=sys.stderr)
+                return False
+        before = send(port, "get ap_pass", "cmd=get")
+        if before and "error" in before:
+            print(f"the board's firmware does not know the ap_pass setting: {before}", file=sys.stderr)
+            return False
+        reply = send(port, f"set ap_pass {password}", "cmd=set")
+        if not reply or "error" in reply or reported_length(reply) != len(password):
+            print(f"the board did not store the password: {reply or 'no reply'}", file=sys.stderr)
+            return False
+        check = send(port, "get ap_pass", "cmd=get")
+        if not check or "set=1" not in check.split() or reported_length(check) != len(password):
+            print(f"the board does not read the password back: {check or 'no reply'}", file=sys.stderr)
+            return False
+        replaced = before and "set=1" in before
+        print("stored on the board as ap_pass" + (" (replacing its previous hotspot password)" if replaced else ""))
+        return True
+    finally:
+        port.close()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     source = ap.add_mutually_exclusive_group()
@@ -213,6 +270,8 @@ def main() -> int:
     ap.add_argument("--save-password", metavar="PATH", help="write the password to this file (mode 0600)")
     ap.add_argument("--out", default="sticker.png", help="PNG label to write (default sticker.png)")
     ap.add_argument("--svg", metavar="PATH", help="also write the label as SVG")
+    ap.add_argument("--port", help="first write the password to the board on this serial port "
+                    "(needs pyserial), then draw the label")
     ap.add_argument("--self-test", action="store_true", help="check the hotspot name derivation and exit")
     args = ap.parse_args()
 
@@ -234,6 +293,10 @@ def main() -> int:
     if not valid_wpa_password(password):
         print("the password must be 8 to 63 printable ASCII characters", file=sys.stderr)
         return 1
+    if password != password.strip():
+        # The console's `set` trims the value, so the board would store another password.
+        print("the password must not start or end with a space", file=sys.stderr)
+        return 1
     if not args.random_password and len(password) < MIN_CHOSEN:
         print(f"a chosen password must be at least {MIN_CHOSEN} characters (the network name "
               "gives away 16 bits of a hash of it); use --random-password", file=sys.stderr)
@@ -243,17 +306,34 @@ def main() -> int:
         print(f"that password gives the hotspot name {ssid}, not {args.ssid}", file=sys.stderr)
         return 1
 
+    # The new password goes to a file of its own before the board gets it, so a failure
+    # after the write cannot leave a board whose hotspot password nobody has; it replaces the
+    # saved file (which may hold the only copy of the board's previous password) only once
+    # the board has read it back.
+    pending = None
     if args.save_password:
-        fd = os.open(args.save_password, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        pending = args.save_password + ".new"
+        fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)  # also when the file was already there
         with os.fdopen(fd, "w") as f:
             f.write(password + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+    if args.port and not write_to_board(args.port, password):
+        print("no label made: the board does not have this password", file=sys.stderr)
+        if pending:
+            print(f"the new password is kept in {pending}, the old file is unchanged", file=sys.stderr)
+        return 1
+    if pending:
+        os.replace(pending, args.save_password)
+        os.chmod(args.save_password, 0o600)
     with open(args.out, "wb") as f:
         f.write(render_png(ssid, password))
     if args.svg:
         with open(args.svg, "w") as f:
             f.write(render_svg(ssid, password))
     print(f"sticker for {ssid}: {args.out}" + (f", {args.svg}" if args.svg else ""))
-    if args.random_password and not args.save_password:
+    if args.random_password and not args.save_password and not args.port:
         print("the new password is only on the label: write it to the board before you lose it "
               "(or run again with --save-password)", file=sys.stderr)
     return 0

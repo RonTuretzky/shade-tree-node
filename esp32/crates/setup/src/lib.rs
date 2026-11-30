@@ -19,8 +19,8 @@
 //!   read_request(stream, via, deadline)            let wait = setup.poll();
 //!   setup.handle(&request)                         sleep(wait);
 //!     .write_to(stream, head_only)               }
-//! DNS on the hotspot (UDP 53)
-//!   dns::reply(query, hotspot_ip, &mut out)
+//! DNS on the hotspot (UDP 53)                mDNS on the home network (UDP 5353)
+//!   dns::reply(query, hotspot_ip, &mut out)      mdns::reply(packet, port, name, ip, &mut out)
 //! ```
 //!
 //! There is no web server while the node runs: setup mode is a separate boot.
@@ -38,9 +38,14 @@
 //!   1.5 gwei (twice the base fee plus the tip must fit) the board waits and says so.
 
 mod bond;
+pub mod device;
 pub mod dns;
+// The pretend board and chain, for the tests and the simulator. It uses 64-bit atomics, which
+// the ESP32 (32-bit Xtensa) does not have, and the firmware does not need it.
+#[cfg(target_has_atomic = "64")]
 pub mod fake;
 pub mod http;
+pub mod mdns;
 pub mod network;
 pub mod platform;
 pub mod qr;
@@ -49,9 +54,9 @@ mod setup;
 pub use http::{read_request, Method, Request, Response, Via};
 pub use platform::{JoinFailure, JoinStatus, Network, Platform, SetupReason};
 pub use setup::{
-    checksum_address, hmac_sha256, hotspot_ssid, local_name, setup_needed, valid_wpa_password,
-    Config, HotspotCredentials, Setup, SetupNeeded, BACKUP_CONFIRM, HOTSPOT_PREFIX, LOGIN_CONTEXT,
-    PRESENCE,
+    checksum_address, hmac_sha256, hotspot_ssid, local_name, setup_needed, setup_needed_by,
+    valid_wpa_password, Config, HotspotCredentials, Setup, SetupNeeded, BACKUP_CONFIRM,
+    HOTSPOT_PREFIX, LOGIN_CONTEXT, PRESENCE,
 };
 
 #[cfg(test)]

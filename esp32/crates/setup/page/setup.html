@@ -98,7 +98,8 @@ img{display:block;margin:.5rem auto;width:200px;height:200px}
 <button id="start" class="wide" type="button">Set this board up as a node</button>
 </div>
 <div id="fund">
-<p><b>Send Sepolia test ETH</b> (the Sepolia test network, not real ETH) to this address:</p>
+<p id="fund-send"><b>Send Sepolia test ETH</b> (the Sepolia test network, not real ETH) to this address:</p>
+<p id="fund-kept" hidden><b>The board's wallet.</b> When the board catches a client spending a proof twice, it pays the network fee of the slash transaction from here. Keep a little Sepolia test ETH in it; you can top it up at this address at any time:</p>
 <img id="qr" alt="QR code of the board's wallet address">
 <p id="addr-groups" class="key"></p>
 <input id="addr" class="mono" type="text" readonly>
@@ -245,21 +246,24 @@ function render(s){
   show("next",lanStep);
   if(lanStep){text("next-ssid",w.ssid);var l=$("next-link");l.href=w.url;l.textContent=w.url;l=$("next-local");l.href=s.local;l.textContent=s.local}
   // Bond
-  var showW=step=="wallet"||step=="bonding"||step=="authorized";
+  var bonded=step=="authorized"||step=="configured";
+  var showW=step=="wallet"||step=="bonding"||step=="authorized"||step=="configured"&&wl.status=="ready";
   show("wallet",showW);
   if(showW){
     document.querySelectorAll(".bond-amt").forEach(function(e){e.textContent=eth(c.bond)});
     text("intro-fee",eth(c.ceiling)+(c.fee?" (about "+eth(c.fee)+" at today's prices)":""));
     say("notice",c.notice);
-    show("intro",!s.consent&&step!="authorized");
+    show("intro",!s.consent&&!bonded);
     say("refused",s.start_refused);$("start").disabled=!!s.start_refused;
-    var ready=wl.status=="ready"&&s.consent&&step!="authorized";
-    show("fund",ready&&(c.status=="funding"||c.status=="fees_high"||c.status=="sending"||c.status=="checking"));
+    var ready=wl.status=="ready"&&s.consent&&!bonded,kept=bonded&&wl.status=="ready";
+    show("fund",kept||ready&&(c.status=="funding"||c.status=="fees_high"||c.status=="sending"||c.status=="checking"));
+    show("fund-send",!kept);show("fund-kept",kept);
     if(wl.status=="ready"){
       if(qrFor!=wl.address){qrFor=wl.address;$("qr").src="/wallet.svg?a="+wl.address;$("addr").value=wl.address;text("addr-groups",groups(wl.address,5))}
     }
     var b="";
-    if(wl.status=="broken")b=wl.error;
+    if(step=="configured")b="";
+    else if(wl.status=="broken")b=wl.error;
     else if(c.status=="blocked")b=c.reason;
     else if(c.status=="checking")b="Checking the gateway registry.";
     else if(c.status=="ready")b=c.balance&&c.balance!="0"?"The board's wallet already holds "+eth(c.balance)+".":"";
@@ -281,6 +285,7 @@ function render(s){
     var bal="";
     if(ready&&c.balance!=null&&c.status!="sending"){bal="Received so far: "+eth(c.balance)+". "+(c.more&&c.more!="0"?"Still needed: "+eth(c.more)+". ":"")+"The board checks every 10 seconds; this page updates by itself.";
       if(s.via=="hotspot")bal+=" Your phone has no internet on the board's network: send from another device, or from your own Wi-Fi.";}
+    if(kept)bal=c.balance!=null?"Balance: "+eth(c.balance)+".":"Reading the balance.";
     text("bal",bal);
     say("chain-err",c.error?"Trouble talking to the Sepolia network: "+c.error+" The board keeps trying.":"");
     show("retry",c.status=="failed");show("cancel",s.can_cancel);
@@ -296,7 +301,8 @@ function render(s){
   else if(step=="configured")d="This board is already set up"+(s.operator?" as operator "+s.operator:"")+"."+(conn?" You can change its Wi-Fi above, or restart it as a node.":" Connect it to Wi-Fi, then restart it as a node.");
   else if(step=="authorized")d=conn?"Everything is ready. Restart the board to run it as a node.":"Everything is ready. Connect the board to Wi-Fi to finish.";
   else if(s.complete&&conn)d="This board already has what a node needs. You can restart it as a node now.";
-  if(d&&s.restart_in!=null&&!s.finishing)d+=" If nobody uses this page, it restarts as a node by itself in "+mins(s.restart_in)+(step=="authorized"?": take the backup key first.":".");
+  if(d&&!s.finishing&&wl.status=="ready")d+=" Take the backup key first"+(s.via=="hotspot"?" (below)":": join the board's own Wi-Fi network ("+s.hotspot+") and open this page there")+". Once the board runs as a node this page is gone, and the key is shown nowhere else.";
+  if(d&&s.restart_in!=null&&!s.finishing)d+=" If nobody uses this page, it restarts as a node by itself in "+mins(s.restart_in)+".";
   show("done",!!d);text("done-text",d);show("finish",s.can_finish);
   // Backup
   show("backup",s.backup&&!s.finishing);

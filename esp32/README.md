@@ -40,8 +40,8 @@ crates/microtor    Tor client + v3 onion-service host and client, no async runti
 crates/shadenode   the Shade Tree node: envelope checks, RLN verifier, sessions, spent set,
                    egress, heartbeat, chain roots, slashing, canary
 crates/host        the same stack as a desktop process (development and interop tests)
-crates/setup       phone setup (hotspot, captive page, wallet and bond), host-tested; not yet
-                   wired into the firmware. `cargo run -p shadenode-setup --example simulator`
+crates/setup       phone setup (hotspot, captive page, wallet and bond, mDNS name), host-tested;
+                   the firmware's setup mode runs it. `cargo run -p shadenode-setup --example simulator`
 firmware/          ESP-IDF std firmware: Wi-Fi, NVS keys and settings, flash scratch, console
 tools/             generator for the directory-authority table
 firmware/tools/    flash, provision, capture, and sticker.py (the setup sticker)
@@ -182,11 +182,15 @@ benchmarks of the verifier.
   is down the loop sleeps instead of turning, and rejoins: a station still associated waits
   for its address rather than leaving, and one attempt blocks the loop for 23 s at most. A
   board whose network dropped again during the SNTP wait at boot starts the node, which
-  reconnects; it used to wait there for good. The links need no help to fail: when the station
-  leaves the network ESP-IDF takes its address away, and lwIP (ESP-IDF v5.5.5's) aborts every
-  TCP connection bound to the old address then, as it does when the address changes, so each
-  link fails at its next read or write and every circuit on it with it. The node drops them
-  all as soon as it sees the loss anyway (`Tor::reset_transport`), which only makes that
+  reconnects; it used to wait there for good. Only after 10 minutes in a row without the
+  network does a board give up on its loop and restart into setup mode, its saved network
+  kept, which tries the network again every minute and restarts as a node once it is back and
+  the page has gone unused for 2 minutes (firmware/README.md, "Setup mode"). The links need no
+  help to fail: when the station leaves the network ESP-IDF takes its address away, and lwIP
+  (ESP-IDF v5.5.5's) aborts every TCP connection bound to the old address then, as it does
+  when the address changes, so each link fails at its next read or write and every circuit on
+  it with it. The node drops them all as soon as it sees the loss anyway
+  (`Tor::reset_transport`), which only makes that
   happen then rather than at the first pump after reconnecting. The consensus and the guard
   stay; once the network is back the introduction points are rebuilt and the descriptor is
   published again under the same onion address (once all are back, or 10 s after the first,
