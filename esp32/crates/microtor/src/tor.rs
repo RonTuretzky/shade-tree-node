@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use crate::bootstrap_data::{AUTHORITIES, FALLBACKS};
 use crate::circuit::{connect_link, Circuit, Core, RelayInfo, Shared};
 use crate::crypto::rand_u32;
-use crate::dir::{AuthCert, ConsensusMeta};
+use crate::dir::{AuthCert, ConsensusMeta, Inflater};
+use crate::netdir::DirTurn;
 use crate::netdir::{
     clock_is_plausible, fetch_certs, fetch_netdir, set_clock, NetDir, RingQuery, Scratch,
 };
@@ -182,10 +183,28 @@ impl Tor {
     }
 
     /// Fetch a fresh consensus and answer ring queries. The first call bootstraps through a
-    /// directory mirror; later calls go through the guard.
+    /// directory mirror; later calls go through the guard. Inflates with an inflater of its
+    /// own if one can be had (see [`Inflater::try_new`]); a caller that manages the memory
+    /// itself uses [`Tor::refresh_with`].
     pub async fn refresh(
         &self,
         make_queries: &mut dyn FnMut(&ConsensusMeta) -> Vec<RingQuery>,
+    ) -> Result<()> {
+        let mut turn = DirTurn {
+            inflater: Inflater::try_new(),
+            background: None,
+            yield_to_tunnels: false,
+        };
+        self.refresh_with(make_queries, &mut turn).await
+    }
+
+    /// [`Tor::refresh`] with what the caller took for it: an inflater, or none (then every
+    /// document is fetched uncompressed), and the background slot (see [`DirTurn`]). The
+    /// inflater is used for every document of the refresh and may be let go part way.
+    pub async fn refresh_with(
+        &self,
+        make_queries: &mut dyn FnMut(&ConsensusMeta) -> Vec<RingQuery>,
+        turn: &mut DirTurn,
     ) -> Result<()> {
         let (link, circ, temporary) = match self.guard_alive() {
             Some((link, guard)) => (
@@ -198,7 +217,7 @@ impl Tor {
                 (link, Circuit::create_fast(&self.core, link).await?, true)
             }
         };
-        let result = self.refresh_over(&circ, make_queries).await;
+        let result = self.refresh_over(&circ, make_queries, turn).await;
         drop(circ);
         if temporary {
             // Let the DESTROY go out, then close the mirror link.
@@ -216,9 +235,10 @@ impl Tor {
         &self,
         circ: &Circuit,
         make_queries: &mut dyn FnMut(&ConsensusMeta) -> Vec<RingQuery>,
+        turn: &mut DirTurn,
     ) -> Result<()> {
         if self.inner.borrow().certs.is_empty() {
-            let certs = fetch_certs(circ).await?;
+            let certs = fetch_certs(circ, turn.inflater.as_mut()).await?;
             self.inner.borrow_mut().certs = Rc::new(certs);
         }
         let mut scratch = self
@@ -231,12 +251,12 @@ impl Tor {
         let mut attempt = 0;
         let result = loop {
             let certs = self.inner.borrow().certs.clone();
-            let r = fetch_netdir(circ, &certs, scratch.as_mut(), &seed, make_queries).await;
+            let r = fetch_netdir(circ, &certs, scratch.as_mut(), &seed, make_queries, turn).await;
             match r {
                 // An authority rotated its signing key: fetch certificates again, once.
                 Err(Error::Proto("too few authority signatures on consensus")) if attempt == 0 => {
                     attempt += 1;
-                    match fetch_certs(circ).await {
+                    match fetch_certs(circ, turn.inflater.as_mut()).await {
                         Ok(certs) => self.inner.borrow_mut().certs = Rc::new(certs),
                         Err(e) => break Err(e),
                     }

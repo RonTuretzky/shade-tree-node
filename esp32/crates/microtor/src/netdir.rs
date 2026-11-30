@@ -11,8 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::circuit::{Circuit, RelayInfo};
 use crate::crypto::{rand_unit, sha256, sha3_256};
 use crate::dir::{
-    dir_get, flag, verify_consensus, AuthCert, AuthCertParser, ConsensusMeta, ConsensusParser,
-    Microdesc, MicrodescParser, RouterEntry, ROUTER_RECORD_LEN,
+    dir_get_with, flag, verify_consensus, AuthCert, AuthCertParser, ConsensusMeta, ConsensusParser,
+    Inflater, Microdesc, MicrodescParser, RouterEntry, ROUTER_RECORD_LEN,
 };
 use crate::util::b64_encode;
 use crate::{Error, Result};
@@ -313,31 +313,190 @@ impl NetDir {
     }
 }
 
-fn md_path(digests: &[[u8; 32]]) -> String {
-    let mut path = String::with_capacity(14 + digests.len() * 44);
+/// The request path for some microdescriptors, written into `path` (cleared first). One path
+/// is reused for every batch of a refresh: 4 KB for 90 digests, allocated once.
+fn md_path_into<'a>(path: &mut String, digests: impl Iterator<Item = &'a [u8; 32]>) {
+    path.clear();
     path.push_str("/tor/micro/d/");
-    for (i, d) in digests.iter().enumerate() {
+    for (i, d) in digests.enumerate() {
         if i > 0 {
             path.push('-');
         }
         path.push_str(&b64_encode(d, false));
     }
-    path
 }
 
 async fn fetch_microdescs(
     circ: &Circuit,
-    digests: &[[u8; 32]],
+    path: &str,
+    inflater: Option<&mut Inflater>,
     on_md: &mut dyn FnMut(Microdesc),
 ) -> Result<usize> {
     let mut parser = MicrodescParser::new();
-    let bytes = dir_get(circ, &md_path(digests), &mut |chunk| {
+    let bytes = dir_get_with(circ, path, inflater, &mut |chunk| {
         parser.feed(chunk, on_md);
         Ok(())
     })
     .await?;
     parser.finish(on_md);
     Ok(bytes)
+}
+
+/// Free heap, and the largest block, a directory document needs besides the inflater: the
+/// stream's receive buffer (up to 8 KB in one piece: a loop turn reads at most sixteen
+/// cells), the 2 KB read buffer, the request path (4 KB for a microdescriptor batch), the
+/// parser's line and the response head.
+const DOCUMENT_FREE: usize = 24 * 1024;
+const DOCUMENT_BLOCK: usize = 12 * 1024;
+/// How long a document waits for that memory before the refresh gives up and is retried
+/// later. Busy tunnels give memory back within a second or two as their buffers drain.
+const DOCUMENT_WAIT: Duration = Duration::from_secs(5);
+/// Between two documents, tunnels that moved data this recently are busy: a download has
+/// started beside the refresh.
+const DOCUMENT_QUIET: Duration = Duration::from_secs(5);
+/// How long an uncompressed refresh waits between two documents for busy tunnels before it
+/// goes on anyway.
+const DOCUMENT_PATIENCE: Duration = Duration::from_secs(30 * 60);
+
+/// Wait, briefly, until the next document's memory is there (see [`DOCUMENT_FREE`]). Every
+/// allocation a document makes is a few kilobytes at most, so checking before each one keeps
+/// the refresh from being the allocation that fails; a refresh that cannot have its memory
+/// fails here, before allocating, and is tried again later.
+async fn room_for_document() -> Result<()> {
+    let started = Instant::now();
+    loop {
+        let free = crate::rt::free_heap().unwrap_or(usize::MAX);
+        let largest = crate::rt::largest_free().unwrap_or(usize::MAX);
+        if free >= DOCUMENT_FREE && largest >= DOCUMENT_BLOCK {
+            return Ok(());
+        }
+        if started.elapsed() >= DOCUMENT_WAIT {
+            log::info!(
+                "directory fetch short of memory: {free} bytes free, largest block {largest}"
+            );
+            return Err(Error::Unavailable("short of memory for a directory fetch"));
+        }
+        crate::rt::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Whether a refresh lets its inflater go before the next document, and why. It holds 45 KB
+/// of a heap that is about 108 KB free at idle; on the board a client that arrived during a
+/// compressed refresh took the rest, and the next allocation restarted the node. So it goes
+/// as soon as anything else wants memory: a proof check waiting for the heavy slot (a client
+/// has arrived), tunnels moving data, or less room than the next document needs.
+fn inflater_must_go(
+    free: usize,
+    largest: usize,
+    tunnels_busy: bool,
+    proof_waiting: bool,
+) -> Option<&'static str> {
+    if proof_waiting {
+        Some("a proof check is waiting")
+    } else if tunnels_busy {
+        Some("tunnels are moving data")
+    } else if free < DOCUMENT_FREE || largest < DOCUMENT_BLOCK {
+        Some("memory is short")
+    } else {
+        None
+    }
+}
+
+/// Let go of the inflater between two documents when something else wants the memory (see
+/// [`inflater_must_go`]).
+fn shed_inflater(inflater: &mut Option<Inflater>) {
+    if inflater.is_none() {
+        return;
+    }
+    let free = crate::rt::free_heap().unwrap_or(usize::MAX);
+    let largest = crate::rt::largest_free().unwrap_or(usize::MAX);
+    let why = inflater_must_go(
+        free,
+        largest,
+        crate::rt::tunnel_traffic_within(DOCUMENT_QUIET),
+        crate::rt::heavy_wanted(),
+    );
+    if let Some(why) = why {
+        log::info!(
+            "directory fetch: letting the inflater go ({why}; {free} bytes free, largest block {largest}), the rest uncompressed"
+        );
+        *inflater = None;
+    }
+}
+
+/// What a refresh holds while it fetches, given back as it goes.
+#[derive(Default)]
+pub struct DirTurn {
+    /// The inflater, while there is one (see [`fetch_netdir`]).
+    pub inflater: Option<Inflater>,
+    /// The background-job slot, if the caller took it. Without an inflater the refresh gives
+    /// it to a job waiting for it between two documents and takes it back afterwards (see
+    /// [`crate::rt::give_way`]): an uncompressed refresh takes minutes, and a chain read that
+    /// waited that long would let the accepted roots go stale. With the inflater held it does
+    /// not: the job would find 43 KB less than it reckons on.
+    pub background: Option<crate::rt::Background>,
+    /// Give the guard link back to tunnels: stop the consensus download as soon as a tunnel
+    /// moves data (see [`TUNNELS_BUSY`]), and wait between documents while they do. Without it
+    /// the refresh only waits between documents, for [`DOCUMENT_PATIENCE`] at most.
+    pub yield_to_tunnels: bool,
+}
+
+/// Why a refresh that gives way to tunnels stopped: a tunnel moved data while the consensus
+/// was arriving. Directory cells and a download's cells share the one link to the guard, the
+/// guard sends the directory's as fast as the link takes them, and the client's SENDMEs wait
+/// behind them: on the board a 10 MB download that started while an uncompressed consensus
+/// arrived moved 6 KB/s until it was in, then 110 KB/s, and the client gave up at 180 s. A
+/// microdescriptor batch takes a second or two and is let finish; the consensus takes two
+/// minutes uncompressed, so the refresh stops and is tried again once the tunnels are quiet.
+pub const TUNNELS_BUSY: Error = Error::Unavailable("directory fetch stopped for busy tunnels");
+
+/// Tunnels that moved data this recently stop a consensus download that yields to them.
+const TUNNELS_BUSY_WINDOW: Duration = Duration::from_secs(2);
+
+impl DirTurn {
+    /// Give the background slot to a job waiting for it, if there is one and no inflater is
+    /// held.
+    async fn give_way(&mut self) {
+        if self.inflater.is_none() && crate::rt::background_wanted() {
+            if let Some(turn) = self.background.take() {
+                let paused = Instant::now();
+                self.background = Some(crate::rt::give_way(turn).await);
+                log::info!(
+                    "directory fetch: gave way to another background job for {} ms",
+                    paused.elapsed().as_millis()
+                );
+            }
+        }
+    }
+
+    /// Between two documents: let the inflater go if something else wants the memory, wait
+    /// while tunnels move data (for [`DOCUMENT_PATIENCE`] at most: a refresh beside a
+    /// download slows it to a crawl and both run the heap low), giving way to waiting jobs
+    /// meanwhile, then wait for the next document's memory. What the next document allocates
+    /// first comes right after this, with no wait in between.
+    async fn between_documents(&mut self) -> Result<()> {
+        shed_inflater(&mut self.inflater);
+        let waiting = Instant::now();
+        let mut logged = false;
+        while crate::rt::tunnel_traffic_within(DOCUMENT_QUIET)
+            && (self.yield_to_tunnels || waiting.elapsed() < DOCUMENT_PATIENCE)
+        {
+            if !logged {
+                log::info!("directory fetch: waiting for tunnels to go quiet");
+                logged = true;
+            }
+            self.give_way().await;
+            crate::rt::sleep(Duration::from_millis(500)).await;
+        }
+        if logged {
+            log::info!(
+                "directory fetch: went on after {} s",
+                waiting.elapsed().as_secs()
+            );
+        }
+        self.give_way().await;
+        room_for_document().await
+    }
 }
 
 fn complete(entry: &RouterEntry, md: &Microdesc) -> Option<RelayInfo> {
@@ -349,10 +508,14 @@ fn complete(entry: &RouterEntry, md: &Microdesc) -> Option<RelayInfo> {
     })
 }
 
-/// Fetch authority certificates over `circ`.
-pub async fn fetch_certs(circ: &Circuit) -> Result<Vec<AuthCert>> {
+/// Fetch authority certificates over `circ`, inflating with `inflater` if there is one.
+pub async fn fetch_certs(circ: &Circuit, inflater: Option<&mut Inflater>) -> Result<Vec<AuthCert>> {
+    room_for_document().await?;
     let mut parser = AuthCertParser::new(now_unix());
-    dir_get(circ, "/tor/keys/all", &mut |chunk| parser.feed(chunk)).await?;
+    dir_get_with(circ, "/tor/keys/all", inflater, &mut |chunk| {
+        parser.feed(chunk)
+    })
+    .await?;
     if parser.certs.len() <= crate::bootstrap_data::AUTHORITIES.len() / 2 {
         return Err(Error::Proto("too few valid authority certificates"));
     }
@@ -362,14 +525,20 @@ pub async fn fetch_certs(circ: &Circuit) -> Result<Vec<AuthCert>> {
 
 /// Download and verify a consensus over the directory circuit `circ`, sample relays, and
 /// answer the ring queries that `make_queries` builds once the consensus header is known.
+///
+/// Every document is inflated with the turn's inflater while there is one, the same one for
+/// all of them; it may be let go between two documents (see [`inflater_must_go`]), and
+/// without one the documents are fetched uncompressed, four times the bytes on the wire and
+/// nothing larger than a few kilobytes in memory. The caller takes the heavy-job slot for the
+/// inflater if it wants one (see [`Inflater::hold`]); nothing here waits for it.
 pub async fn fetch_netdir(
     circ: &Circuit,
     certs: &[AuthCert],
     scratch: &mut dyn Scratch,
     guard_seed: &[u8; 32],
     make_queries: &mut dyn FnMut(&ConsensusMeta) -> Vec<RingQuery>,
+    turn: &mut DirTurn,
 ) -> Result<(NetDir, Vec<RingQuery>)> {
-    let _heavy = crate::rt::heavy().await;
     let started = Instant::now();
     scratch.reset()?;
     let mut parser = ConsensusParser::new();
@@ -378,10 +547,16 @@ pub async fn fetch_netdir(
     let mut hsdirs = 0u32;
     let mut scratch_error = None;
 
-    let mut wire_bytes = dir_get(
+    room_for_document().await?;
+    let yield_to_tunnels = turn.yield_to_tunnels;
+    let mut wire_bytes = dir_get_with(
         circ,
         "/tor/status-vote/current/consensus-microdesc",
+        turn.inflater.as_mut(),
         &mut |chunk| {
+            if yield_to_tunnels && crate::rt::tunnel_traffic_within(TUNNELS_BUSY_WINDOW) {
+                return Err(TUNNELS_BUSY);
+            }
             parser.feed(chunk, &mut |entry| {
                 if has(entry.flags, GUARD_FLAGS) {
                     // A fixed pseudo-random draw per relay keeps the guard choice stable.
@@ -410,25 +585,40 @@ pub async fn fetch_netdir(
     let meta = parser.meta.clone();
     drop(parser);
     log::info!(
-        "consensus valid-after {} with {} relays, {} hsdirs ({} KB on the wire, {:?})",
+        "consensus valid-after {} with {} relays, {} hsdirs ({} KB on the wire, {}, {:?})",
         meta.valid_after,
         meta.relays,
         hsdirs,
         wire_bytes / 1024,
+        if turn.inflater.is_some() {
+            "deflate"
+        } else {
+            "uncompressed"
+        },
         started.elapsed()
     );
 
-    // Microdescriptors for the sampled relays: ntor keys and ed25519 identities.
+    // Microdescriptors for the sampled relays: ntor keys and ed25519 identities. What both
+    // microdescriptor passes keep (the sample, one request path, one batch of records) is
+    // allocated here, right after the memory check, with no wait in between.
+    turn.between_documents().await?;
     let guard_entries = guards.into_sorted();
-    let pool_entries = pool.into_sorted();
+    let guard_count = guard_entries.len();
     let mut sampled: Vec<(RouterEntry, Option<RelayInfo>)> = guard_entries
-        .iter()
-        .chain(pool_entries.iter())
-        .map(|e| (e.clone(), None))
+        .into_iter()
+        .chain(pool.into_sorted())
+        .map(|e| (e, None))
         .collect();
-    let digests: Vec<[u8; 32]> = sampled.iter().map(|(e, _)| e.md_digest).collect();
-    for batch in digests.chunks(MD_BATCH) {
-        wire_bytes += fetch_microdescs(circ, batch, &mut |md| {
+    let mut batch: Vec<RouterEntry> = Vec::with_capacity(MD_BATCH);
+    let mut path = String::with_capacity(14 + MD_BATCH * 44);
+    for at in (0..sampled.len()).step_by(MD_BATCH) {
+        let end = (at + MD_BATCH).min(sampled.len());
+        md_path_into(
+            &mut path,
+            sampled[at..end].iter().map(|(e, _)| &e.md_digest),
+        );
+        turn.between_documents().await?;
+        wire_bytes += fetch_microdescs(circ, &path, turn.inflater.as_mut(), &mut |md| {
             for (entry, info) in sampled.iter_mut().filter(|(e, _)| e.md_digest == md.digest) {
                 *info = complete(entry, &md);
             }
@@ -438,7 +628,7 @@ pub async fn fetch_netdir(
     let mut sampled = sampled.into_iter();
     let guards: Vec<RelayInfo> = sampled
         .by_ref()
-        .take(guard_entries.len())
+        .take(guard_count)
         .filter_map(|(_, info)| info)
         .collect();
     let pool: Vec<Relay> = sampled
@@ -459,7 +649,6 @@ pub async fn fetch_netdir(
     let mut placed = 0u32;
     if !queries.is_empty() {
         let total = scratch.len() / ROUTER_RECORD_LEN;
-        let mut batch: Vec<RouterEntry> = Vec::with_capacity(MD_BATCH);
         let mut at = 0;
         while at < total {
             batch.clear();
@@ -469,8 +658,9 @@ pub async fn fetch_netdir(
                 batch.push(RouterEntry::from_record(&record));
                 at += 1;
             }
-            let digests: Vec<[u8; 32]> = batch.iter().map(|e| e.md_digest).collect();
-            wire_bytes += fetch_microdescs(circ, &digests, &mut |md| {
+            md_path_into(&mut path, batch.iter().map(|e| &e.md_digest));
+            turn.between_documents().await?;
+            wire_bytes += fetch_microdescs(circ, &path, turn.inflater.as_mut(), &mut |md| {
                 let Some(entry) = batch.iter().find(|e| e.md_digest == md.digest) else {
                     return;
                 };
@@ -571,6 +761,61 @@ mod tests {
         // Clockwise from 0x8080..: 0x81, 0x90, 0xf0, then wrapping to 0x10 and 0x70.
         let got: Vec<u8> = q.relays().map(|r| r.rsa_id[0]).collect();
         assert_eq!(got, vec![2, 4]);
+    }
+
+    /// The inflater goes before the next document whenever anything else wants memory, and
+    /// a waiting proof check is reason enough on its own.
+    #[test]
+    fn the_inflater_goes_when_anything_else_wants_memory() {
+        let plenty = (60 * 1024, 40 * 1024);
+        assert_eq!(inflater_must_go(plenty.0, plenty.1, false, false), None);
+        assert_eq!(
+            inflater_must_go(plenty.0, plenty.1, false, true),
+            Some("a proof check is waiting")
+        );
+        assert_eq!(
+            inflater_must_go(plenty.0, plenty.1, true, false),
+            Some("tunnels are moving data")
+        );
+        // The case that restarted the node: 37 KB free, but in pieces of 11.5 KB at most.
+        assert_eq!(
+            inflater_must_go(37_564, 11_776, false, false),
+            Some("memory is short")
+        );
+        assert_eq!(
+            inflater_must_go(DOCUMENT_FREE - 1, plenty.1, false, false),
+            Some("memory is short")
+        );
+        assert_eq!(
+            inflater_must_go(DOCUMENT_FREE, DOCUMENT_BLOCK, false, false),
+            None
+        );
+    }
+
+    /// The microdescriptor request path is the same as before for every batch, written into
+    /// one reused string.
+    #[test]
+    fn one_path_string_serves_every_batch() {
+        let digests: Vec<[u8; 32]> = (0..MD_BATCH as u8).map(|n| [n; 32]).collect();
+        let mut path = String::with_capacity(14 + MD_BATCH * 44);
+        let capacity = path.capacity();
+        for batch in [&digests[..], &digests[..3], &digests[5..6]] {
+            md_path_into(&mut path, batch.iter());
+            let expected = format!(
+                "/tor/micro/d/{}",
+                batch
+                    .iter()
+                    .map(|d| b64_encode(d, false))
+                    .collect::<Vec<_>>()
+                    .join("-")
+            );
+            assert_eq!(path, expected);
+            assert_eq!(path.capacity(), capacity, "the path grew");
+        }
+        assert_eq!(
+            path,
+            format!("/tor/micro/d/{}", b64_encode(&[5u8; 32], false))
+        );
     }
 
     #[test]

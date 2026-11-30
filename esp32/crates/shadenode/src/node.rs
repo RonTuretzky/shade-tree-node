@@ -14,10 +14,10 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use microtor::cell::end_reason;
-use microtor::circuit::Stream;
+use microtor::circuit::{Stream, StreamStatus};
 use microtor::hs::{Incoming, OnionService};
 use microtor::netdir::now_unix;
-use microtor::rt::{note_progress, spawn, timeout, yield_now};
+use microtor::rt::{note_progress, spawn, timeout, yield_now, PauseStatus};
 use serde_json::Value;
 
 use crate::egress::{parse_target, Dial, DialConfig, Policy, Target};
@@ -956,6 +956,10 @@ impl Node {
         let mut last_activity = Instant::now();
         // When this tunnel last told the runtime it moves data (see `note_tunnel_traffic`).
         let mut traffic_noted: Option<Instant> = None;
+        // Registered while it relays, with its last movement, so a pause knows whether it
+        // still owes this tunnel running time.
+        let open = microtor::rt::tunnel_opened();
+        let mut silence = Silence::default();
 
         loop {
             let mut moved = false;
@@ -1058,12 +1062,151 @@ impl Node {
                     traffic_noted = Some(Instant::now());
                 }
                 last_activity = Instant::now();
+                open.moved(last_activity);
+                silence = Silence::default();
                 note_progress();
-            } else if last_activity.elapsed() > self.config.idle_timeout {
-                return "idle-timeout";
+            } else {
+                let quiet = last_activity.elapsed();
+                if quiet > self.config.idle_timeout {
+                    return "idle-timeout";
+                }
+                if silence.due(quiet) {
+                    let quiet_state = Quiet {
+                        pause: microtor::rt::pause_status(),
+                        stream: stream.status(),
+                        destination: destination_waiting(&upstream),
+                        held_up: up.len() - up_at,
+                        held_down: down_len - down_at,
+                    };
+                    let held = quiet_state.held();
+                    if held {
+                        log::info!("{}", quiet_state.line(quiet));
+                    }
+                    silence.checked(quiet, held);
+                }
             }
             yield_now().await;
         }
+    }
+}
+
+/// A tunnel that has moved nothing either way for this long is looked at, and again every
+/// time this much more passes while nothing holds it.
+const SILENCE_REPORT: Duration = Duration::from_secs(5);
+/// Further lines for a tunnel that stays held: one this long after the first, then one per
+/// [`SILENCE_REPEAT`]. A stall that lasts gets a line now and then, not a stream of them.
+const SILENCE_SECOND: Duration = Duration::from_secs(15);
+const SILENCE_REPEAT: Duration = Duration::from_secs(60);
+
+/// When a quiet tunnel is next looked at (see [`Quiet`]).
+struct Silence {
+    next: Duration,
+    lines: u32,
+}
+
+impl Default for Silence {
+    fn default() -> Self {
+        Self {
+            next: SILENCE_REPORT,
+            lines: 0,
+        }
+    }
+}
+
+impl Silence {
+    /// Whether a tunnel quiet for `quiet` is due a look. One comparison while it is not.
+    fn due(&self, quiet: Duration) -> bool {
+        quiet >= self.next
+    }
+
+    /// It was looked at, and a line was logged or not (nothing held it: idle, not stuck).
+    fn checked(&mut self, quiet: Duration, logged: bool) {
+        self.next = quiet
+            + match (logged, self.lines) {
+                (false, _) => SILENCE_REPORT,
+                (true, 0) => SILENCE_SECOND,
+                (true, _) => SILENCE_REPEAT,
+            };
+        self.lines += u32::from(logged);
+    }
+}
+
+/// Whether the destination has sent bytes this tunnel has not read yet.
+fn destination_waiting(upstream: &TcpStream) -> &'static str {
+    match upstream.peek(&mut [0u8; 1]) {
+        Ok(0) => "closed",
+        Ok(_) => "yes",
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => "no",
+        Err(_) => "error",
+    }
+}
+
+/// What a quiet tunnel looks like: everything that can hold a tunnel up, so a stall in the
+/// log says which. A 10 MB download once moved slowly and then nothing for 15 s with no line
+/// at all. No address, target or key goes in it.
+struct Quiet {
+    pause: Option<PauseStatus>,
+    stream: Option<StreamStatus>,
+    /// See [`destination_waiting`].
+    destination: &'static str,
+    /// Bytes read from the client and not yet taken by the destination, and the other way.
+    held_up: usize,
+    held_down: usize,
+}
+
+impl Quiet {
+    /// Whether something is holding the tunnel. With nothing pending anywhere (a keep-alive
+    /// connection with nothing to say) it is idle, not stuck, and logs nothing.
+    fn held(&self) -> bool {
+        let stream_held = match &self.stream {
+            Some(s) => {
+                s.stream_window <= 0
+                    || s.circ_window <= 0
+                    || s.buffered > 0
+                    || s.link_queued > 0
+                    || s.deferred > 0
+                    || s.reads_blocked_by_other
+            }
+            // Gone underneath the tunnel: worth a line.
+            None => true,
+        };
+        self.pause.is_some()
+            || stream_held
+            || self.destination != "no"
+            || self.held_up > 0
+            || self.held_down > 0
+    }
+
+    fn line(&self, quiet: Duration) -> String {
+        let paused = match self.pause {
+            Some(p) => format!(
+                "paused by {} (waiting for {} bytes free, {} ms left)",
+                p.by,
+                p.need,
+                p.left.as_millis()
+            ),
+            None => "not paused".into(),
+        };
+        let link = match self.stream {
+            Some(s) => format!(
+                "stream window {}, circuit window {}, {} bytes unread from the client; link outbox {} bytes, not emptied for {} ms; {} deferred replies; link reads blocked by another stream: {}",
+                s.stream_window,
+                s.circ_window,
+                s.buffered,
+                s.link_queued,
+                s.link_backed_up.as_millis(),
+                s.deferred,
+                if s.reads_blocked_by_other { "yes" } else { "no" }
+            ),
+            None => "stream gone".into(),
+        };
+        format!(
+            "tunnel quiet for {} ms: {paused}; {link}; held here {} bytes up, {} down; destination data waiting: {}",
+            quiet.as_millis(),
+            self.held_up,
+            self.held_down,
+            self.destination
+        )
     }
 }
 
@@ -1165,6 +1308,158 @@ mod tests {
                 slot_key(n, n)
             );
         }
+    }
+
+    fn idle_stream() -> StreamStatus {
+        StreamStatus {
+            stream_window: 450,
+            circ_window: 900,
+            buffered: 0,
+            link_queued: 0,
+            link_backed_up: Duration::ZERO,
+            deferred: 0,
+            reads_blocked_by_other: false,
+        }
+    }
+
+    fn idle() -> Quiet {
+        Quiet {
+            pause: None,
+            stream: Some(idle_stream()),
+            destination: "no",
+            held_up: 0,
+            held_down: 0,
+        }
+    }
+
+    /// The loop as `relay` runs it while a tunnel stays quiet: when it logs, in ms of
+    /// silence, looking every 2 ms for 300 s (the idle timeout).
+    fn lines_over_300_s(state: &Quiet) -> Vec<u64> {
+        let mut silence = Silence::default();
+        let mut logged = Vec::new();
+        for t in (0..=300_000u64).step_by(2) {
+            let quiet = Duration::from_millis(t);
+            if silence.due(quiet) {
+                let held = state.held();
+                if held {
+                    logged.push(t);
+                }
+                silence.checked(quiet, held);
+            }
+        }
+        logged
+    }
+
+    /// An idle tunnel with nothing pending anywhere logs nothing however long it stays idle;
+    /// a held one logs at 5 s, then 15 s later, then once a minute.
+    #[test]
+    fn only_a_held_tunnel_logs_and_it_backs_off() {
+        assert!(lines_over_300_s(&idle()).is_empty());
+        let held = Quiet {
+            held_down: 498,
+            ..idle()
+        };
+        assert_eq!(
+            lines_over_300_s(&held),
+            vec![5_000, 20_000, 80_000, 140_000, 200_000, 260_000]
+        );
+        // It moved: the schedule starts over.
+        let mut silence = Silence::default();
+        silence.checked(Duration::from_secs(5), true);
+        silence = Silence::default();
+        assert!(!silence.due(Duration::from_millis(4_999)));
+        assert!(silence.due(Duration::from_secs(5)));
+    }
+
+    /// Each thing that can hold a tunnel counts on its own; none of them, nothing.
+    #[test]
+    fn what_counts_as_held() {
+        assert!(!idle().held());
+        let pause = PauseStatus {
+            by: "a helper thread",
+            need: 49_152,
+            left: Duration::from_secs(1),
+        };
+        let with = |f: fn(&mut StreamStatus)| {
+            let mut s = idle_stream();
+            f(&mut s);
+            Quiet {
+                stream: Some(s),
+                ..idle()
+            }
+        };
+        let cases = [
+            Quiet {
+                pause: Some(pause),
+                ..idle()
+            },
+            Quiet {
+                stream: None,
+                ..idle()
+            },
+            Quiet {
+                destination: "yes",
+                ..idle()
+            },
+            Quiet {
+                destination: "closed",
+                ..idle()
+            },
+            Quiet {
+                held_up: 1,
+                ..idle()
+            },
+            Quiet {
+                held_down: 1,
+                ..idle()
+            },
+            with(|s| s.stream_window = 0),
+            with(|s| s.circ_window = 0),
+            with(|s| s.buffered = 1),
+            with(|s| s.link_queued = 4176),
+            with(|s| s.deferred = 1),
+            with(|s| s.reads_blocked_by_other = true),
+        ];
+        for (n, case) in cases.iter().enumerate() {
+            assert!(case.held(), "case {n}");
+        }
+    }
+
+    #[test]
+    fn the_quiet_tunnel_line_says_what_holds_it() {
+        let status = StreamStatus {
+            stream_window: 0,
+            circ_window: 412,
+            buffered: 0,
+            link_queued: 8352,
+            link_backed_up: Duration::from_millis(5300),
+            deferred: 2,
+            reads_blocked_by_other: true,
+        };
+        let pause = PauseStatus {
+            by: "descriptor fetch",
+            need: 36_864,
+            left: Duration::from_millis(2500),
+        };
+        let quiet = Quiet {
+            pause: Some(pause),
+            stream: Some(status),
+            destination: "yes",
+            held_up: 0,
+            held_down: 996,
+        };
+        assert_eq!(
+            quiet.line(Duration::from_millis(5002)),
+            "tunnel quiet for 5002 ms: paused by descriptor fetch (waiting for 36864 bytes free, 2500 ms left); stream window 0, circuit window 412, 0 bytes unread from the client; link outbox 8352 bytes, not emptied for 5300 ms; 2 deferred replies; link reads blocked by another stream: yes; held here 0 bytes up, 996 down; destination data waiting: yes"
+        );
+        let gone = Quiet {
+            stream: None,
+            ..idle()
+        };
+        assert_eq!(
+            gone.line(Duration::from_secs(5)),
+            "tunnel quiet for 5000 ms: not paused; stream gone; held here 0 bytes up, 0 down; destination data waiting: no"
+        );
     }
 
     #[test]

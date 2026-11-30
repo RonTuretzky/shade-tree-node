@@ -20,12 +20,12 @@ use crate::crypto::{
     aes256_ctr_apply, ed_blind_public, hs_mac, hs_service_open_intro_any, hs_service_rendezvous,
     rand_array, rand_u32, x25519_keypair, EdExpanded, HsNtorClient,
 };
-use crate::dir::{dir_get, dir_post, ConsensusMeta};
+use crate::dir::{dir_get_identity, dir_post, ConsensusMeta, Inflater, INFLATER_ROOM};
 use crate::hsdesc::{
-    build_descriptor, descriptor_buffer, onion_address, parse_inner, parse_outer, subcredential,
-    Descriptor, IntroInfo,
+    append_descriptor, build_descriptor, descriptor_buffer, onion_address, parse_inner,
+    parse_outer, subcredential, Descriptor, IntroInfo, DESCRIPTOR_MAX,
 };
-use crate::netdir::{backoff, hs_service_index, now_unix, RingQuery};
+use crate::netdir::{backoff, hs_service_index, now_unix, DirTurn, RingQuery, TUNNELS_BUSY};
 use crate::rt::{sleep, spawn, timeout};
 use crate::tor::Tor;
 use crate::util::b64_encode;
@@ -47,6 +47,27 @@ const SPARE_PAUSE: Duration = Duration::from_secs(20);
 /// Descriptors are valid for three hours on the directories; refresh well inside that.
 const REPUBLISH_EVERY: Duration = Duration::from_secs(75 * 60);
 const INTRO_REPLAY_WINDOW: usize = 64;
+/// The hourly refresh waits until no tunnel has moved data for this long. On the board, an
+/// uncompressed refresh run beside a 10 MB download slowed the download to 8 KB/s (the
+/// client gave up at 180 s), took 214 s, and the free heap fell to 11.5 KB; holding the 43 KB
+/// inflater for the half minute a compressed one takes beside the download's buffers, which
+/// swing by tens of kilobytes, would run the heap out.
+const REFRESH_QUIET: Duration = Duration::from_secs(10);
+/// While tunnels stay busy, how often the waiting refresh looks again.
+const REFRESH_BUSY_RETRY: Duration = Duration::from_secs(5);
+/// How long the refresh waits for quiet tunnels before going ahead uncompressed anyway. The
+/// consensus in hand is valid for three hours from its start and the refresh is first due
+/// an hour and a quarter or more into them, so this still leaves over an hour.
+const REFRESH_PATIENCE: Duration = Duration::from_secs(30 * 60);
+/// Free heap the hourly refresh wants before it fetches compressed. A compressed refresh took
+/// 86 KB at its peak on the board (an uncompressed one 43 KB); a client that arrives meanwhile
+/// needs about 24 KB more (its rendezvous, its envelope, the wait for its proof check), and
+/// 16 KB stay spare. With the 108 KB a serving node has free at idle that is never the case,
+/// so only the boot refresh is compressed: a client that arrived during a compressed refresh
+/// on the board found the heap empty and the node restarted.
+const DEFLATE_FREE: usize = 126 * 1024;
+/// After closing idle circuits for the inflater's block, how long a refresh looks for it.
+const REFRESH_SHED_WAIT: Duration = Duration::from_millis(1500);
 /// Smallest INTRODUCE1 body a client sends (Tor pads to this).
 const INTRODUCE1_MIN: usize = 246;
 
@@ -97,6 +118,109 @@ pub struct ServiceStats {
     pub uploads_ok: u64,
     pub uploads_failed: u64,
     pub refreshes: u64,
+    /// Consensus refreshes that failed and were put off (see [`RefreshSchedule`]).
+    pub refresh_failures: u64,
+}
+
+/// How a consensus refresh fetches its documents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefreshMode {
+    /// Compressed when no tunnel is moving data, [`DEFLATE_FREE`] is free and the
+    /// inflater's 43 KB block can be had (closing the spare and idle rendezvous circuits if
+    /// that is what it takes), else uncompressed. What every refresh does unless told
+    /// otherwise; on the board only the boot refresh finds that much free.
+    Auto,
+    /// Compressed whenever the block can be had, busy tunnels or not: for testing.
+    Deflate,
+    /// Uncompressed: four times the bytes, nothing larger than a few kilobytes in memory.
+    Identity,
+}
+
+impl RefreshMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            RefreshMode::Auto => "auto",
+            RefreshMode::Deflate => "deflate",
+            RefreshMode::Identity => "identity",
+        }
+    }
+}
+
+/// Whether the consensus is due for its regular refresh: it is past `fresh-until`, the
+/// service has published once, and either a publish is due anyway or the consensus in hand
+/// was fetched [`REPUBLISH_EVERY`] ago. The second condition matters: a publish whenever the
+/// introduction points change resets the publish clock, and on the board they changed 54
+/// minutes apart, so a refresh waiting for a due publish could wait for ever while the
+/// consensus, and with it the time periods the descriptors are published under, went stale.
+fn refresh_due(
+    stale: bool,
+    published: bool,
+    publish_due: bool,
+    since_refresh: Option<Duration>,
+) -> bool {
+    stale && published && (publish_due || since_refresh.is_none_or(|t| t > REPUBLISH_EVERY))
+}
+
+/// When the consensus is next refreshed. A failed refresh (no memory, a directory that did
+/// not answer) is retried after [`backoff`] (2 s doubling to 120 s), however the publish
+/// schedule goes meanwhile; the consensus in hand stays in use and descriptors are still
+/// published with it. While tunnels move data the refresh waits for them, looking again
+/// every [`REFRESH_BUSY_RETRY`], for [`REFRESH_PATIENCE`] at most. Pure and clock-injected so
+/// it can be tested.
+#[derive(Debug, Default)]
+struct RefreshSchedule {
+    failures: u32,
+    retry_at: Option<Instant>,
+    /// Since when a due refresh has been waiting for busy tunnels.
+    busy_since: Option<Instant>,
+}
+
+impl RefreshSchedule {
+    /// Whether to refresh now. `regular` is the usual trigger (consensus stale and a
+    /// publish due); after a failure or while waiting for tunnels only the retry time counts.
+    fn due(&self, now: Instant, regular: bool) -> bool {
+        match self.retry_at {
+            Some(at) => now >= at,
+            None => regular,
+        }
+    }
+
+    /// A due refresh finds tunnels moving data at `now`. Returns true to wait for them (and
+    /// look again shortly), false once it has waited [`REFRESH_PATIENCE`] and goes ahead.
+    fn wait_for_quiet(&mut self, now: Instant) -> bool {
+        let since = *self.busy_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= REFRESH_PATIENCE {
+            return false;
+        }
+        self.retry_at = Some(now + REFRESH_BUSY_RETRY);
+        true
+    }
+
+    /// Whether a refresh may still wait for tunnels (it has not waited [`REFRESH_PATIENCE`]).
+    fn patient(&self, now: Instant) -> bool {
+        self.busy_since
+            .is_none_or(|since| now.saturating_duration_since(since) < REFRESH_PATIENCE)
+    }
+
+    /// Whether a wait for quiet tunnels has just begun (for one log line per wait).
+    fn first_wait(&self, now: Instant) -> bool {
+        self.busy_since == Some(now)
+    }
+
+    /// A refresh failed at `now`: returns how long until the next try.
+    fn failed(&mut self, now: Instant) -> Duration {
+        let wait = backoff(self.failures);
+        self.failures += 1;
+        self.retry_at = Some(now + wait);
+        self.busy_since = None;
+        wait
+    }
+
+    fn succeeded(&mut self) {
+        self.failures = 0;
+        self.retry_at = None;
+        self.busy_since = None;
+    }
 }
 
 /// One rendezvous in progress or joined, as the slot accounting sees it.
@@ -125,6 +249,8 @@ struct State {
     stats: ServiceStats,
     /// At least one descriptor upload has succeeded since the last change.
     reachable: bool,
+    /// A refresh asked for from outside (the console), not yet started.
+    refresh_requested: Option<RefreshMode>,
 }
 
 #[derive(Clone)]
@@ -172,6 +298,7 @@ impl OnionService {
                 seen_cookies: VecDeque::new(),
                 stats: ServiceStats::default(),
                 reachable: false,
+                refresh_requested: None,
             })),
         }
     }
@@ -216,6 +343,12 @@ impl OnionService {
             s.stats.rendezvous_evicted += 1;
         }
         quiet.len()
+    }
+
+    /// Refresh the consensus as soon as the service's loop comes round (within a second, or
+    /// after a refresh or publish already running), whatever the schedule says.
+    pub fn request_refresh(&self, mode: RefreshMode) {
+        self.state.borrow_mut().refresh_requested = Some(mode);
     }
 
     pub fn intro_count(&self) -> usize {
@@ -269,12 +402,106 @@ impl OnionService {
         queries
     }
 
-    async fn refresh(&self) -> Result<()> {
-        let _turn = crate::rt::background().await;
+    /// The inflater for a refresh, asked for through the memory policy, or `None` to fetch
+    /// uncompressed. First the heavy-job slot, so a proof check (a 32 KB stack) finishes
+    /// before the block is looked for and none starts while it is held; then the block,
+    /// checked and taken in one step; failing that, the spare circuit and the idle rendezvous
+    /// circuits are closed and the block looked for again for a moment. Tunnels are never
+    /// paused for it: a pause lasts 6 s at most and the inflater is held for half a minute,
+    /// so memory a pause frees would be back in use long before the refresh ended.
+    async fn refresh_inflater(&self, mode: RefreshMode) -> Option<Inflater> {
+        if mode == RefreshMode::Identity || !crate::rt::limits().dir_compression {
+            return None;
+        }
+        if mode == RefreshMode::Auto {
+            if crate::rt::tunnel_traffic_within(REFRESH_QUIET) {
+                log::info!("consensus refresh: tunnels are moving data; fetching uncompressed");
+                return None;
+            }
+            let free = crate::rt::free_heap().unwrap_or(usize::MAX);
+            if free < DEFLATE_FREE {
+                log::info!(
+                    "consensus refresh: {free} bytes free, under the {DEFLATE_FREE} a compressed one wants; fetching uncompressed"
+                );
+                return None;
+            }
+        }
+        let heavy = crate::rt::heavy().await;
+        let mut found = Inflater::try_new();
+        let mut closed = None;
+        if found.is_none() {
+            closed = Some(self.shed_idle());
+            let until = Instant::now() + REFRESH_SHED_WAIT;
+            while found.is_none() && Instant::now() < until {
+                sleep(Duration::from_millis(100)).await;
+                found = Inflater::try_new();
+            }
+        }
+        match (found, closed) {
+            (Some(mut inflater), closed) => {
+                if let Some(closed) = closed {
+                    log::info!(
+                        "consensus refresh: inflater allocated after closing the spare and {closed} idle rendezvous circuits"
+                    );
+                }
+                inflater.hold(heavy);
+                Some(inflater)
+            }
+            (None, closed) => {
+                log::info!(
+                    "consensus refresh: no {INFLATER_ROOM}-byte block (largest {}) after closing the spare and {} idle rendezvous circuits; fetching uncompressed",
+                    crate::rt::largest_free().unwrap_or(0),
+                    closed.unwrap_or(0)
+                );
+                None
+            }
+        }
+    }
+
+    /// Fetch a new consensus. `yield_to_tunnels`: stop for tunnels that start moving data
+    /// (see [`TUNNELS_BUSY`]).
+    async fn refresh(&self, mode: RefreshMode, yield_to_tunnels: bool) -> Result<()> {
+        let background = crate::rt::background().await;
+        let started = Instant::now();
+        let before = (
+            crate::rt::free_heap().unwrap_or(0),
+            crate::rt::largest_free().unwrap_or(0),
+        );
+        crate::rt::heap_low_reset();
+        crate::rt::note_heap();
+        let mut turn = DirTurn {
+            inflater: self.refresh_inflater(mode).await,
+            background: Some(background),
+            yield_to_tunnels,
+        };
+        let deflate = turn.inflater.is_some();
         let svc = self.clone();
-        self.tor
-            .refresh(&mut move |meta| svc.ring_queries(meta))
-            .await?;
+        let result = self
+            .tor
+            .refresh_with(&mut move |meta| svc.ring_queries(meta), &mut turn)
+            .await;
+        let let_go = deflate && turn.inflater.is_none();
+        drop(turn);
+        crate::rt::note_heap();
+        // One line per refresh, with the memory it took.
+        log::info!(
+            "consensus refresh {}: mode={} {}{} in {} ms; heap before free={} largest={}, lowest free={}, after free={} largest={}",
+            match &result {
+                Ok(()) => "done".to_string(),
+                Err(e) if *e == TUNNELS_BUSY => "stopped (a tunnel started moving data)".to_string(),
+                Err(e) => format!("failed ({e})"),
+            },
+            mode.name(),
+            if deflate { "deflate" } else { "uncompressed" },
+            if let_go { " then uncompressed" } else { "" },
+            started.elapsed().as_millis(),
+            before.0,
+            before.1,
+            crate::rt::heap_low().unwrap_or(0),
+            crate::rt::free_heap().unwrap_or(0),
+            crate::rt::largest_free().unwrap_or(0),
+        );
+        result?;
         let netdir = self.tor.netdir()?;
         let periods = netdir.meta.hs_periods();
         let mut state = self.state.borrow_mut();
@@ -305,9 +532,24 @@ impl OnionService {
         Ok(())
     }
 
+    /// How long the consensus in hand stays valid, for the log of a failed refresh.
+    fn consensus_validity(&self) -> String {
+        match self.tor.netdir() {
+            Ok(netdir) => {
+                let left = netdir.meta.valid_until as i64 - now_unix() as i64;
+                if left >= 0 {
+                    format!("the consensus in hand is valid for another {left} s")
+                } else {
+                    format!("the consensus in hand expired {} s ago", -left)
+                }
+            }
+            Err(_) => "no consensus yet".into(),
+        }
+    }
+
     async fn run(self) {
         let mut attempt = 0;
-        while let Err(e) = self.refresh().await {
+        while let Err(e) = self.refresh(RefreshMode::Auto, false).await {
             log::warn!("bootstrap failed: {e}");
             sleep(backoff(attempt)).await;
             attempt += 1;
@@ -319,23 +561,70 @@ impl OnionService {
             spawn(async move { svc.intro_task(slot).await });
         }
         let started = Instant::now();
-        let mut failures = 0u32;
+        let mut schedule = RefreshSchedule::default();
         loop {
             sleep(Duration::from_millis(500)).await;
-            let stale = self.tor.netdir().map(|n| n.is_stale()).unwrap_or(true);
-            let (ready, dirty, last) = {
-                let s = self.state.borrow();
-                (s.intros.iter().flatten().count(), s.dirty, s.last_publish)
+            let (stale, fetched) = match self.tor.netdir() {
+                Ok(n) => (n.is_stale(), Some(n.fetched)),
+                Err(_) => (true, None),
+            };
+            let (ready, dirty, last, asked) = {
+                let mut s = self.state.borrow_mut();
+                (
+                    s.intros.iter().flatten().count(),
+                    s.dirty,
+                    s.last_publish,
+                    s.refresh_requested.take(),
+                )
             };
             let due = last.is_none_or(|t| t.elapsed() > REPUBLISH_EVERY);
-            if due && stale && last.is_some() {
-                if let Err(e) = self.refresh().await {
-                    log::warn!("consensus refresh failed: {e}");
-                    sleep(backoff(failures)).await;
-                    failures += 1;
+            let regular = refresh_due(stale, last.is_some(), due, fetched.map(|t| t.elapsed()));
+            let mode = asked.or_else(|| {
+                schedule
+                    .due(Instant::now(), regular)
+                    .then_some(RefreshMode::Auto)
+            });
+            if let Some(mode) = mode {
+                if asked.is_some() {
+                    log::info!("consensus refresh asked for (mode {})", mode.name());
+                }
+                let now = Instant::now();
+                if mode == RefreshMode::Auto
+                    && crate::rt::tunnel_traffic_within(REFRESH_QUIET)
+                    && schedule.wait_for_quiet(now)
+                {
+                    if schedule.first_wait(now) {
+                        log::info!(
+                            "consensus refresh postponed: tunnels are moving data; waiting for {} s of quiet, {} min at most",
+                            REFRESH_QUIET.as_secs(),
+                            REFRESH_PATIENCE.as_secs() / 60
+                        );
+                    }
+                } else {
+                    // The hourly refresh stops for tunnels that start moving data, for as long
+                    // as it would wait for them before starting.
+                    let yields = mode == RefreshMode::Auto && schedule.patient(Instant::now());
+                    match self.refresh(mode, yields).await {
+                        Ok(()) => schedule.succeeded(),
+                        Err(e) if e == TUNNELS_BUSY && schedule.wait_for_quiet(Instant::now()) => {
+                            log::info!(
+                                "consensus refresh postponed: a tunnel started moving data during the consensus download"
+                            );
+                        }
+                        Err(e) => {
+                            let wait = schedule.failed(Instant::now());
+                            self.state.borrow_mut().stats.refresh_failures += 1;
+                            log::warn!(
+                                "consensus refresh failed: {e}; next try in {} s; {}",
+                                wait.as_secs(),
+                                self.consensus_validity()
+                            );
+                        }
+                    }
+                    // Look at the publish state afresh: a refresh marks the set dirty, and a
+                    // failed one still lets a due publish go out with the consensus in hand.
                     continue;
                 }
-                failures = 0;
             }
             // Publish when every introduction point is up, or after a grace period with at
             // least one, so a single slow relay cannot keep the service dark.
@@ -770,9 +1059,57 @@ pub struct OnionConn {
     _circ: Circuit,
 }
 
-/// Free heap a descriptor fetch waits for: what checking one takes (15.2 KB for a 14 KB
-/// descriptor, measured on a desktop; `tests/descriptor_memory.rs`) and 20 KB to spare.
-const DESCRIPTOR_ROOM: usize = 36 * 1024;
+/// Free heap a descriptor fetch waits for: the download buffer, allocated once at its full
+/// size ([`DESCRIPTOR_MAX`], so a larger descriptor is refused rather than grown into), and
+/// 20 KB to spare, which also covers checking it (839 bytes beyond the buffer for a 14 KB
+/// descriptor, measured on a desktop; `tests/descriptor_memory.rs`).
+const DESCRIPTOR_ROOM: usize = DESCRIPTOR_MAX + 20 * 1024;
+
+/// The block the download buffer needs, and 2 KB to spare (see [`crate::rt::alloc_if_room`]).
+const DESCRIPTOR_BLOCK: usize = DESCRIPTOR_MAX + 2 * 1024;
+
+/// Why a descriptor fetch stopped short, when asking another directory cannot help.
+const SHORT_OF_MEMORY: Error = Error::Unavailable("short of memory for a descriptor");
+
+/// Whether a failed fetch from one directory should end the whole fetch. While memory is
+/// short, trying the next one built another circuit and waited for the same memory again,
+/// holding the background slot all the while; the caller backs off instead. A descriptor
+/// too large for this device does not end it: one directory may serve an oversized body
+/// that is not the service's descriptor at all, and the next one may serve the real one.
+fn ends_the_fetch(e: &Error) -> bool {
+    *e == SHORT_OF_MEMORY
+}
+
+/// Try `count` directories in turn from `start` until one answers, or one fails in a way
+/// the others would too (see [`ends_the_fetch`]).
+async fn each_directory<T, F, Fut>(count: usize, start: usize, mut attempt: F) -> Result<T>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: core::future::Future<Output = Result<T>>,
+{
+    let mut last = Error::Unavailable("descriptor not found");
+    for i in 0..count {
+        match attempt((start + i) % count).await {
+            Ok(found) => return Ok(found),
+            Err(e) if ends_the_fetch(&e) => return Err(e),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// Wait for the memory a descriptor needs (`room`, normally [`crate::rt::make_room_for`]),
+/// then for the heavy-job slot. In that order: a wait for memory can take seconds, and a
+/// proof check needs the slot meanwhile; it frees its own memory before giving the slot back.
+async fn room_then_heavy(
+    room: impl core::future::Future<Output = core::result::Result<(), String>>,
+) -> Result<crate::rt::Heavy> {
+    room.await.map_err(|e| {
+        log::info!("descriptor fetch postponed: {e}");
+        SHORT_OF_MEMORY
+    })?;
+    Ok(crate::rt::heavy().await)
+}
 
 /// Fetch and decrypt the descriptor of `identity` from the directories found at the last
 /// refresh (the service must have been listed in `ServiceConfig::peers`, or the ring queried
@@ -802,49 +1139,47 @@ pub async fn fetch_descriptor(
     // Start at a random directory so load and failures spread.
     let start = rand_u32() as usize % dirs.len();
     let path = format!("/tor/hs/3/{}", b64_encode(&blinded, false));
-    let mut last = Error::Unavailable("descriptor not found");
-    for i in 0..dirs.len() {
-        let dir = &dirs[(start + i) % dirs.len()];
-        let attempt = async {
-            let circ = tor.circuit_to(dir).await?;
-            // Fetching and opening a descriptor takes the downloaded text plus a little
-            // (15 KB in all for a 14 KB descriptor, measured on a desktop), at a moment a
-            // download may be holding most of the heap; it waits for room like an HTTPS
-            // request does, and tunnels pause until it is done.
-            let _heavy = crate::rt::heavy().await;
-            let _resume = crate::rt::ResumeTunnels;
-            crate::rt::make_room(DESCRIPTOR_ROOM).await.map_err(|e| {
-                log::info!("descriptor fetch postponed: {e}");
-                Error::Unavailable("short of memory for a descriptor")
-            })?;
-            let mut text = descriptor_buffer();
-            dir_get(&circ, &path, &mut |chunk| {
-                if text.len() + chunk.len() > 50_000 {
-                    return Err(Error::Parse("descriptor too large"));
-                }
-                // Past the usual size, grow by small steps: doubling would ask for one block
-                // twice the descriptor's size in the middle of the fetch.
-                if text.capacity() - text.len() < chunk.len() {
-                    text.reserve_exact(chunk.len().max(2048));
-                }
-                text.extend_from_slice(chunk);
-                Ok(())
-            })
-            .await?;
-            drop(circ);
-            // The downloaded text becomes the outer layer in place (see `parse_outer`).
-            let outer = parse_outer(text, &blinded, now_unix())?;
-            parse_inner(outer, identity, &blinded, now_unix())
-        };
-        match attempt.await {
-            Ok(intros) => return Ok((intros, subcredential(identity, &blinded))),
-            Err(e) => {
+    let intros = each_directory(dirs.len(), start, |i| {
+        let (dir, path, blinded) = (&dirs[i], &path, &blinded);
+        async move {
+            let attempt = async {
+                let circ = tor.circuit_to(dir).await?;
+                // Fetching and opening a descriptor takes the download buffer plus a little,
+                // at a moment a download may be holding most of the heap; it waits for room
+                // like an HTTPS request does, and tunnels pause until it is done.
+                let _resume = crate::rt::ResumeTunnels;
+                let _heavy = room_then_heavy(crate::rt::make_room_for(
+                    DESCRIPTOR_ROOM,
+                    "descriptor fetch",
+                ))
+                .await?;
+                // The buffer is one 16 KB block. Free heap says nothing about whether one that
+                // large exists on a fragmented heap, so the block is checked for and taken in
+                // one step rather than risked.
+                let Some(mut text) = crate::rt::alloc_if_room(DESCRIPTOR_BLOCK, descriptor_buffer)
+                else {
+                    log::info!(
+                        "descriptor fetch postponed: no {DESCRIPTOR_BLOCK}-byte block (largest {})",
+                        crate::rt::largest_free().unwrap_or(0)
+                    );
+                    return Err(SHORT_OF_MEMORY);
+                };
+                dir_get_identity(&circ, path, &mut |chunk| {
+                    append_descriptor(&mut text, chunk)
+                })
+                .await?;
+                drop(circ);
+                // The downloaded text becomes the outer layer in place (see `parse_outer`).
+                let outer = parse_outer(text, blinded, now_unix())?;
+                parse_inner(outer, identity, blinded, now_unix())
+            };
+            attempt.await.inspect_err(|e| {
                 log::debug!("descriptor fetch from {} failed: {e}", dir.addr);
-                last = e;
-            }
+            })
         }
-    }
-    Err(last)
+    })
+    .await?;
+    Ok((intros, subcredential(identity, &blinded)))
 }
 
 /// Dial `identity` on `port`: descriptor, rendezvous point, introduction, end-to-end keys.
@@ -958,5 +1293,231 @@ impl IntroSlot {
     #[allow(dead_code)]
     fn age(&self) -> Duration {
         self.established.elapsed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hsdesc::DESCRIPTOR_TOO_LARGE;
+    use crate::rt::{heavy, spawn, yield_now, Executor};
+
+    fn run<T: 'static>(fut: impl core::future::Future<Output = T> + 'static) -> T {
+        let out = Rc::new(RefCell::new(None));
+        let o = out.clone();
+        spawn(async move {
+            *o.borrow_mut() = Some(fut.await);
+        });
+        let mut exec = Executor::new();
+        while exec.turn() > 0 {}
+        let value = out.borrow_mut().take();
+        value.expect("finished")
+    }
+
+    /// A fetch that cannot have its memory stops at the first directory instead of building
+    /// a circuit to every one and waiting for the same memory again at each. Any other
+    /// failure, an oversized descriptor included, moves on to the next directory.
+    #[test]
+    fn a_fetch_stops_at_the_first_answer_no_directory_can_change() {
+        let tried = Rc::new(RefCell::new(Vec::new()));
+        let t = tried.clone();
+        let result = run(each_directory::<(), _, _>(6, 4, move |i| {
+            t.borrow_mut().push(i);
+            async move { Err(SHORT_OF_MEMORY) }
+        }));
+        assert_eq!(result, Err(SHORT_OF_MEMORY));
+        assert_eq!(*tried.borrow(), vec![4]);
+        // Ordinary failures: every directory, from the random start, then the last error.
+        for answer in [Error::Http(404), DESCRIPTOR_TOO_LARGE] {
+            let tried = Rc::new(RefCell::new(Vec::new()));
+            let (t, a) = (tried.clone(), answer.clone());
+            let result = run(each_directory::<(), _, _>(3, 2, move |i| {
+                t.borrow_mut().push(i);
+                let a = a.clone();
+                async move { Err(a) }
+            }));
+            assert_eq!(result, Err(answer));
+            assert_eq!(*tried.borrow(), vec![2, 0, 1]);
+        }
+        // The first answer ends it.
+        let result = run(each_directory(3, 0, |i| async move {
+            if i == 1 {
+                Ok(i)
+            } else {
+                Err(Error::Timeout("t"))
+            }
+        }));
+        assert_eq!(result, Ok(1));
+    }
+
+    /// A failed refresh is retried on the back-off schedule whatever the regular trigger
+    /// says, and a success returns to the regular trigger.
+    #[test]
+    fn a_failed_refresh_is_retried_with_back_off() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut schedule = RefreshSchedule::default();
+        assert!(!schedule.due(t0, false));
+        assert!(schedule.due(t0, true), "stale and a publish due");
+
+        // Failures: 2, 4, 8, ... seconds, capped at two minutes.
+        let mut now = t0;
+        let mut waits = Vec::new();
+        for _ in 0..9 {
+            let wait = schedule.failed(now);
+            waits.push(wait.as_secs());
+            // Not before the wait is over, even if the regular trigger fires...
+            assert!(!schedule.due(now + wait - Duration::from_millis(1), true));
+            // ...and at its end even if it does not (a publish went out meanwhile).
+            now += wait;
+            assert!(schedule.due(now, false));
+        }
+        assert_eq!(waits, vec![2, 4, 8, 16, 32, 64, 120, 120, 120]);
+
+        schedule.succeeded();
+        assert!(!schedule.due(at(10_000), false));
+        assert!(schedule.due(at(10_000), true));
+        assert_eq!(schedule.failed(at(10_000)), Duration::from_secs(2));
+    }
+
+    /// The regular refresh comes round once the consensus is stale and either a publish is
+    /// due or the consensus is 75 minutes old, however often descriptors were published in
+    /// between (each change of introduction points publishes and resets the publish clock).
+    #[test]
+    fn the_regular_refresh_does_not_wait_for_a_due_publish_for_ever() {
+        let old = Some(REPUBLISH_EVERY + Duration::from_secs(1));
+        let recent = Some(Duration::from_secs(30 * 60));
+        // Not stale, or never published: never.
+        assert!(!refresh_due(false, true, true, old));
+        assert!(!refresh_due(true, false, true, old));
+        // Stale and a publish due: as before.
+        assert!(refresh_due(true, true, true, recent));
+        // Stale, publishes keep happening, but the consensus is 75 minutes old: due anyway.
+        assert!(refresh_due(true, true, false, old));
+        // Stale, a recent consensus and a recent publish: not yet.
+        assert!(!refresh_due(true, true, false, recent));
+    }
+
+    /// While tunnels move data a due refresh waits, looking again every few seconds without
+    /// counting failures, for half an hour at most; then it goes ahead.
+    #[test]
+    fn a_refresh_waits_for_quiet_tunnels_but_not_forever() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut schedule = RefreshSchedule::default();
+        assert!(schedule.wait_for_quiet(at(0)));
+        assert!(schedule.first_wait(at(0)));
+        assert!(!schedule.due(at(4), true), "looks again after 5 s");
+        assert!(
+            schedule.due(at(5), false),
+            "even if the regular trigger is gone"
+        );
+        assert!(schedule.wait_for_quiet(at(5)));
+        assert!(!schedule.first_wait(at(5)), "one log line per wait");
+        assert!(schedule.wait_for_quiet(at(1799)));
+        assert!(schedule.patient(at(1799)), "still stops for tunnels");
+        assert!(
+            !schedule.wait_for_quiet(at(1800)),
+            "goes ahead after 30 min"
+        );
+        assert!(!schedule.patient(at(1800)), "and no longer stops for them");
+        // It ran and succeeded: the next wait starts afresh.
+        schedule.succeeded();
+        assert!(schedule.wait_for_quiet(at(5000)));
+        assert!(schedule.wait_for_quiet(at(5000 + 1799)));
+        // A failure does not inherit the wait either.
+        schedule.failed(at(7000));
+        assert!(schedule.wait_for_quiet(at(7002)));
+        assert!(schedule.first_wait(at(7002)));
+        assert_eq!(schedule.failures, 1, "waiting is not failing");
+    }
+
+    fn service() -> OnionService {
+        let tor = Tor::new(Box::<crate::netdir::MemScratch>::default(), [3u8; 32]);
+        OnionService::new(tor, &[4u8; 32], ServiceConfig::default())
+    }
+
+    /// The inflater is allocated only once a proof check running at the time has given the
+    /// heavy-job slot back, and the slot stays taken for as long as the inflater lives. An
+    /// uncompressed refresh does not wait for the slot at all.
+    #[test]
+    fn a_refresh_takes_the_heavy_slot_before_its_inflater() {
+        let svc = service();
+        // A proof check holds the slot for a few turns.
+        let checking = Rc::new(Cell::new(true));
+        let c = checking.clone();
+        spawn(async move {
+            let _slot = heavy().await;
+            for _ in 0..5 {
+                yield_now().await;
+            }
+            c.set(false);
+        });
+        let s = svc.clone();
+        let check_done_first = checking.clone();
+        let (got, slot_free_meanwhile) = run(async move {
+            yield_now().await;
+            let inflater = s.refresh_inflater(RefreshMode::Deflate).await;
+            let allocated_after_check = !check_done_first.get();
+            // While it lives, a second heavy job waits.
+            let taken = Rc::new(Cell::new(false));
+            let t = taken.clone();
+            spawn(async move {
+                let _slot = heavy().await;
+                t.set(true);
+            });
+            for _ in 0..3 {
+                yield_now().await;
+            }
+            let free_meanwhile = taken.get();
+            drop(inflater);
+            (allocated_after_check, free_meanwhile)
+        });
+        assert!(got, "the inflater was allocated during the proof check");
+        assert!(
+            !slot_free_meanwhile,
+            "the slot was free while the inflater lived"
+        );
+
+        // Uncompressed: no inflater, and no wait for a slot someone else holds.
+        let svc = service();
+        let none = run(async move {
+            let _held = heavy().await;
+            svc.refresh_inflater(RefreshMode::Identity).await.is_none()
+        });
+        assert!(none);
+    }
+
+    /// The heavy-job slot is taken only once the memory is there: a proof check that needs
+    /// the slot runs while a descriptor fetch waits for memory, and a fetch refused its
+    /// memory never takes the slot at all.
+    #[test]
+    fn a_descriptor_fetch_takes_the_heavy_slot_only_after_its_memory() {
+        let proof_ran_during_wait = Rc::new(Cell::new(false));
+        let waiting = Rc::new(Cell::new(true));
+        let (ran, w) = (proof_ran_during_wait.clone(), waiting.clone());
+        // The proof check arrives while the fetch waits for memory.
+        spawn(async move {
+            yield_now().await;
+            let _slot = heavy().await;
+            ran.set(w.get());
+        });
+        let w = waiting.clone();
+        let result = run(room_then_heavy(async move {
+            for _ in 0..10 {
+                yield_now().await;
+            }
+            w.set(false);
+            Err::<(), _>("short of memory (20000 bytes free)".to_string())
+        }));
+        assert_eq!(result.err(), Some(SHORT_OF_MEMORY));
+        assert!(
+            proof_ran_during_wait.get(),
+            "the fetch held the slot while waiting"
+        );
+
+        // Memory granted: the slot follows.
+        let got = run(async { room_then_heavy(async { Ok(()) }).await.map(drop) });
+        assert_eq!(got, Ok(()));
     }
 }

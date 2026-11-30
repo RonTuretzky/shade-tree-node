@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use microtor::circuit::turn;
-use microtor::hs::{OnionService, ServiceConfig};
+use microtor::hs::{OnionService, RefreshMode, ServiceConfig};
 use microtor::hsdesc::parse_onion;
 use microtor::netdir::now_unix;
 use microtor::rt::{set_limits, Executor, Limits};
@@ -170,6 +170,8 @@ pub fn run(mut platform: Platform) -> Result<()> {
     }
     // Jobs that need a lot of heap at once wait for it (`microtor::rt::make_room`).
     microtor::rt::set_free_heap(platform::heap_free);
+    // Allocations too large to risk (a refresh's inflater) check for a block that large first.
+    microtor::rt::set_largest_free(platform::heap_largest);
     let store = Store::open(&platform.nvs)?;
     set_limits(Limits::SMALL);
 
@@ -340,6 +342,19 @@ pub fn run(mut platform: Platform) -> Result<()> {
     loop {
         turn(tor.core(), &mut exec);
         heap_low = heap_low.min(platform::heap_free());
+        // The same low-water reading for the job reports (a refresh logs the lowest it saw).
+        microtor::rt::note_heap();
+        let asked = platform::REFRESH.swap(
+            platform::REFRESH_NONE,
+            core::sync::atomic::Ordering::Relaxed,
+        );
+        if asked != platform::REFRESH_NONE {
+            service.request_refresh(match asked {
+                platform::REFRESH_DEFLATE => RefreshMode::Deflate,
+                platform::REFRESH_IDENTITY => RefreshMode::Identity,
+                _ => RefreshMode::Auto,
+            });
+        }
         if last_wifi_check.elapsed() >= Duration::from_secs(5) {
             last_wifi_check = Instant::now();
             node.set_draining(platform::DRAIN.load(core::sync::atomic::Ordering::Relaxed));
@@ -364,7 +379,7 @@ pub fn run(mut platform: Platform) -> Result<()> {
             let stats = node.stats();
             let svc = service.stats();
             println!(
-                "STATUS uptime_s={} unix={} wifi={} intro_points={} circuits={} tunnels={} admitted={} refused={} bytes_up={} bytes_down={} verify_ms={} rendezvous={} publishes={} refreshes={} roots={} sessions={} tickets={} draining={} heap_free={} heap_largest={} heap_low={} heap_min={} stack_free_min={}",
+                "STATUS uptime_s={} unix={} wifi={} intro_points={} circuits={} tunnels={} admitted={} refused={} bytes_up={} bytes_down={} verify_ms={} rendezvous={} publishes={} refreshes={} refresh_failed={} consensus_left_s={} roots={} sessions={} tickets={} draining={} heap_free={} heap_largest={} heap_low={} heap_min={} stack_free_min={}",
                 started.elapsed().as_secs(),
                 now_unix(),
                 platform.wifi.is_connected() as u8,
@@ -379,6 +394,9 @@ pub fn run(mut platform: Platform) -> Result<()> {
                 svc.rendezvous_ok,
                 svc.publishes,
                 svc.refreshes,
+                svc.refresh_failures,
+                tor.netdir()
+                    .map_or(0, |n| n.meta.valid_until as i64 - now_unix() as i64),
                 node.roots().len(),
                 stats.sessions_opened,
                 stats.tickets_spent,

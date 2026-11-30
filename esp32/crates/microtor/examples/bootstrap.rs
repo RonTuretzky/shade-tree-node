@@ -2,7 +2,10 @@
 mod common;
 use microtor::bootstrap_data::FALLBACKS;
 use microtor::circuit::{connect_link, turn, Circuit, Core};
-use microtor::netdir::{fetch_certs, fetch_netdir, hs_service_index, MemScratch, RingQuery};
+use microtor::dir::Inflater;
+use microtor::netdir::{
+    fetch_certs, fetch_netdir, hs_service_index, DirTurn, MemScratch, RingQuery,
+};
 use microtor::rt::{spawn, Executor};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
@@ -28,10 +31,20 @@ fn main() {
     spawn(async move {
         let run = async {
             let circ = Circuit::create_fast(&c2, link).await?;
-            let certs = fetch_certs(&circ).await?;
+            // One inflater for every document.
+            let mut turn = DirTurn {
+                inflater: Some(Inflater::new()),
+                background: None,
+                yield_to_tunnels: false,
+            };
+            let certs = fetch_certs(&circ, turn.inflater.as_mut()).await?;
             let mut scratch = MemScratch::default();
-            let (netdir, queries) =
-                fetch_netdir(&circ, &certs, &mut scratch, &[7u8; 32], &mut |meta| {
+            let (netdir, queries) = fetch_netdir(
+                &circ,
+                &certs,
+                &mut scratch,
+                &[7u8; 32],
+                &mut |meta| {
                     let periods = meta.hs_periods();
                     log::info!(
                         "hs periods: {:?} fetch={}",
@@ -43,8 +56,10 @@ fn main() {
                         hs_service_index(&[1u8; 32], 1, periods.pairs[0].0, periods.length),
                         4,
                     )]
-                })
-                .await?;
+                },
+                &mut turn,
+            )
+            .await?;
             for g in &netdir.guards {
                 log::info!("guard candidate {}", g.addr);
             }

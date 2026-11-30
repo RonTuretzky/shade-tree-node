@@ -435,11 +435,24 @@ pub fn sntp_wait_synced(sntp: &EspSntp<'static>, timeout: Duration) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 const CONSOLE_STACK: usize = 6144;
-const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | heap | reboot | help";
+const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | heap-blocks | hog <KB> [<piece KB>] | reboot | help";
 
 /// The operator's drain switch (`drain on` / `drain off`), read by the node loop. Not stored:
 /// a reboot clears it.
 pub static DRAIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// A consensus refresh the operator asked for (`refresh`), taken by the node loop:
+/// [`REFRESH_NONE`] or one of the `REFRESH_*` modes.
+pub static REFRESH: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(REFRESH_NONE);
+pub const REFRESH_NONE: u8 = 0;
+/// As the hourly refresh decides: compressed if the tunnels are quiet and the inflater's
+/// block can be had, else uncompressed.
+pub const REFRESH_AUTO: u8 = 1;
+pub const REFRESH_DEFLATE: u8 = 2;
+pub const REFRESH_IDENTITY: u8 = 3;
+
+/// Heap held by `hog`, to see how the node copes when memory is short; `hog 0` gives it back.
+static HOG: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
 
 /// Node settings the console may store (see `node.rs` for what each means). Values take effect
 /// at the next boot.
@@ -623,6 +636,20 @@ fn console_command(command: &str, nvs: &EspDefaultNvsPartition) -> Result<()> {
             DRAIN.store(on, core::sync::atomic::Ordering::Relaxed);
             println!("CONSOLE ok cmd=drain on={}", on as u8);
         }
+        "refresh" => {
+            let (mode, name) = match words.next() {
+                None => (REFRESH_AUTO, "auto"),
+                Some("deflate") => (REFRESH_DEFLATE, "deflate"),
+                Some("identity") => (REFRESH_IDENTITY, "identity"),
+                _ => bail!("usage: refresh [deflate|identity]"),
+            };
+            REFRESH.store(mode, core::sync::atomic::Ordering::Relaxed);
+            println!(
+                "CONSOLE ok cmd=refresh mode={name} free={} largest={}",
+                heap_free(),
+                heap_largest()
+            );
+        }
         "heap" => {
             println!(
                 "CONSOLE ok cmd=heap free={} largest={} min_free={} console_stack_hwm={}",
@@ -632,6 +659,50 @@ fn console_command(command: &str, nvs: &EspDefaultNvsPartition) -> Result<()> {
                 stack_high_water()
             );
         }
+        "hog" => {
+            let usage = "usage: hog <KB> [<piece KB>] (hog 0 gives it back)";
+            let kb: usize = words
+                .next()
+                .and_then(|w| w.parse().ok())
+                .ok_or_else(|| anyhow!(usage))?;
+            let piece_kb: usize = match words.next() {
+                Some(w) => w.parse().map_err(|_| anyhow!(usage))?,
+                None => kb.max(1),
+            };
+            ensure!(piece_kb > 0, usage);
+            let mut hog = HOG
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if kb == 0 {
+                hog.clear();
+                hog.shrink_to_fit();
+            } else {
+                // Fallible allocations only: a piece that does not fit is skipped, never fatal.
+                let mut left = kb;
+                while left > 0 {
+                    let size = left.min(piece_kb) * 1024;
+                    let mut block: Vec<u8> = Vec::new();
+                    if block.try_reserve_exact(size).is_err() || hog.try_reserve(1).is_err() {
+                        break;
+                    }
+                    hog.push(block);
+                    left -= size / 1024;
+                }
+            }
+            println!(
+                "CONSOLE ok cmd=hog held_kb={} free={} largest={}",
+                hog.iter().map(Vec::capacity).sum::<usize>() / 1024,
+                heap_free(),
+                heap_largest()
+            );
+        }
+        "heap-blocks" => heap_blocks()?,
+        "heap-regions" => {
+            // ESP-IDF's own summary: per region, its size, free bytes, largest free block and
+            // how many blocks are allocated and free (a fragmentation picture).
+            unsafe { sys::heap_caps_print_heap_info(sys::MALLOC_CAP_DEFAULT) };
+            println!("CONSOLE ok cmd=heap-regions");
+        }
         "reboot" => {
             println!("CONSOLE ok cmd=reboot");
             std::thread::sleep(Duration::from_millis(200));
@@ -640,6 +711,84 @@ fn console_command(command: &str, nvs: &EspDefaultNvsPartition) -> Result<()> {
         "help" => println!("CONSOLE ok cmd=help {CONSOLE_HELP}"),
         other => bail!("unknown command {other:?}; {CONSOLE_HELP}"),
     }
+    Ok(())
+}
+
+/// One heap block as `heap-blocks` records it (blocks come in address order).
+#[derive(Clone, Copy)]
+struct Block {
+    region: isize,
+    size: usize,
+    used: bool,
+}
+
+/// Print the block layout of every region that has a free block of 2 KB or more: each block
+/// of 1 KB or more as `u<size>` (in use) or `f<size>` (free), each run of smaller ones as
+/// `u<count>:<bytes>` / `f<count>:<bytes>`, in address order. Shows which allocations split
+/// the free space. The walk holds the heap lock, so it only writes into a buffer reserved
+/// before it starts.
+fn heap_blocks() -> Result<()> {
+    unsafe extern "C" fn record(
+        heap: sys::walker_heap_into_t,
+        block: sys::walker_block_info_t,
+        user: *mut core::ffi::c_void,
+    ) -> bool {
+        let blocks = unsafe { &mut *(user as *mut Vec<Block>) };
+        if blocks.len() < blocks.capacity() {
+            blocks.push(Block {
+                region: heap.start,
+                size: block.size,
+                used: block.used,
+            });
+        }
+        true
+    }
+    let mut blocks: Vec<Block> = Vec::new();
+    blocks
+        .try_reserve_exact(800)
+        .map_err(|_| anyhow!("no memory for the block list"))?;
+    unsafe {
+        sys::heap_caps_walk(
+            sys::MALLOC_CAP_DEFAULT,
+            Some(record),
+            &mut blocks as *mut Vec<Block> as *mut core::ffi::c_void,
+        )
+    };
+    let mut regions: Vec<isize> = blocks.iter().map(|b| b.region).collect();
+    regions.dedup();
+    for region in regions {
+        let these: Vec<&Block> = blocks.iter().filter(|b| b.region == region).collect();
+        if !these.iter().any(|b| !b.used && b.size >= 2048) {
+            continue;
+        }
+        let mut line = format!("HEAPMAP region=0x{region:x} blocks={}", these.len());
+        let mut run: Option<(bool, usize, usize)> = None;
+        let flush = |line: &mut String, run: &mut Option<(bool, usize, usize)>| {
+            if let Some((used, count, bytes)) = run.take() {
+                line.push_str(&format!(" {}{count}:{bytes}", if used { 'u' } else { 'f' }));
+            }
+        };
+        for b in these {
+            if b.size >= 1024 {
+                flush(&mut line, &mut run);
+                line.push_str(&format!(" {}{}", if b.used { 'u' } else { 'f' }, b.size));
+            } else {
+                match run.as_mut() {
+                    Some((used, count, bytes)) if *used == b.used => {
+                        *count += 1;
+                        *bytes += b.size;
+                    }
+                    _ => {
+                        flush(&mut line, &mut run);
+                        run = Some((b.used, 1, b.size));
+                    }
+                }
+            }
+        }
+        flush(&mut line, &mut run);
+        println!("{line}");
+    }
+    println!("CONSOLE ok cmd=heap-blocks recorded={}", blocks.len());
     Ok(())
 }
 

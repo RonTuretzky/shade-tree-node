@@ -142,6 +142,9 @@ pub struct Core {
     graveyard: Graveyard,
     pub cells_in: u64,
     pub cells_out: u64,
+    /// Every relay cell handed to `send_relay`: `(circuit, command, stream)`.
+    #[cfg(test)]
+    relayed: Vec<(u32, u8, u16)>,
 }
 
 pub type Shared = Rc<RefCell<Core>>;
@@ -157,6 +160,8 @@ impl Core {
             graveyard: Rc::new(RefCell::new(Vec::new())),
             cells_in: 0,
             cells_out: 0,
+            #[cfg(test)]
+            relayed: Vec::new(),
         }))
     }
 
@@ -186,6 +191,9 @@ impl Core {
         for c in self.circs.iter_mut().filter(|c| c.link == idx) {
             c.closed.get_or_insert(why.clone());
         }
+        // Their circuits are closed, so these could never be sent; left queued they would
+        // hold back stream data on whatever link takes this slot next (see `deferred_for`).
+        self.deferred.retain(|d| d.link != idx);
         note_progress();
     }
 
@@ -226,6 +234,11 @@ impl Core {
                 break id;
             }
         };
+        self.add_circ(id, link);
+        id
+    }
+
+    fn add_circ(&mut self, id: u32, link: usize) {
         self.circs.push(Circ {
             id,
             link,
@@ -240,13 +253,16 @@ impl Core {
             next_stream_id: 1,
             closed: None,
         });
-        id
     }
 
     /// Remove a circuit, telling the relay if it is still open.
     fn remove_circ(&mut self, id: u32) {
         if let Some(pos) = self.circs.iter().position(|c| c.id == id) {
             let circ = self.circs.swap_remove(pos);
+            // Its replies still waiting go with it. Ids are random and reused once free, so a
+            // circuit built later with the same id would otherwise send this one's END (or
+            // CONNECTED) under its own keys.
+            self.deferred.retain(|d| d.circ != id);
             if circ.closed.is_none() && self.link_alive(circ.link) {
                 let mut cell = Cell::new(id, cmd::DESTROY);
                 cell.payload[0] = 0;
@@ -283,6 +299,8 @@ impl Core {
         build_relay(&mut cell.payload, command, stream_id, data);
         circ.crypto.encrypt_outbound(hop, &mut cell.payload);
         let link = circ.link;
+        #[cfg(test)]
+        self.relayed.push((id, command, stream_id));
         self.send_cell(link, &cell)
     }
 
@@ -525,6 +543,9 @@ pub fn pump(core: &Shared) {
     c.bury();
     c.send_deferred();
     for idx in 0..c.links.len() {
+        if let Some(link) = c.links[idx].as_ref() {
+            link.report_congestion(idx);
+        }
         // While the socket's buffer is full, take in only a few cells a turn: each may be
         // answered at once, and the answers queue in the outbox.
         let congested = c.links[idx].as_ref().is_some_and(Link::congested);
@@ -930,6 +951,25 @@ impl PendingStream {
     }
 }
 
+/// A snapshot of what may be holding a stream up (see [`Stream::status`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamStatus {
+    /// DATA cells this stream may still send before the far end's SENDME.
+    pub stream_window: i32,
+    /// The same for the whole circuit.
+    pub circ_window: i32,
+    /// Bytes received on this stream that its reader has not taken.
+    pub buffered: usize,
+    /// Bytes of finished TLS records waiting for the link's socket.
+    pub link_queued: usize,
+    /// How long the link's outbox has held bytes without emptying (zero when empty).
+    pub link_backed_up: Duration,
+    /// Replies (CONNECTED, END) waiting for the link; stream data waits behind them.
+    pub deferred: usize,
+    /// Another stream holds so much unread data that the link is not being read at all.
+    pub reads_blocked_by_other: bool,
+}
+
 /// One stream on a circuit. Dropping it sends RELAY_END if the stream is still open.
 pub struct Stream {
     core: Shared,
@@ -963,6 +1003,32 @@ impl Stream {
             }
         })
         .await
+    }
+
+    /// Flow control and link state for this stream right now, to explain a stream that has
+    /// stopped moving. `None` once the stream or its circuit is gone. Walks every stream, so
+    /// it is for an occasional log line, not for every turn.
+    pub fn status(&self) -> Option<StreamStatus> {
+        let c = self.core.borrow();
+        let circ = c.circs.iter().find(|c| c.id == self.circ)?;
+        let stream = circ.streams.iter().find(|s| s.id == self.id)?;
+        let link = c.link(circ.link);
+        let high_water = crate::rt::limits().stream_high_water;
+        let others_blocking = c.circs.iter().any(|other| {
+            other
+                .streams
+                .iter()
+                .any(|s| s.inbuf.len() > high_water && (other.id, s.id) != (self.circ, self.id))
+        });
+        Some(StreamStatus {
+            stream_window: stream.package_window,
+            circ_window: circ.package_window,
+            buffered: stream.inbuf.len(),
+            link_queued: link.map_or(0, Link::queued),
+            link_backed_up: link.map_or(Duration::ZERO, Link::backed_up_for),
+            deferred: c.deferred.iter().filter(|d| d.link == circ.link).count(),
+            reads_blocked_by_other: others_blocking,
+        })
     }
 
     /// Bytes waiting to be read.
@@ -1163,4 +1229,88 @@ const BUSY_STRETCH: Duration = Duration::from_millis(100);
 
 thread_local! {
     static LAST_PAUSE: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A circuit with one hop on `link`, under a chosen id (ids are otherwise random).
+    fn circuit_with_id(core: &mut Core, id: u32, link: usize) {
+        core.add_circ(id, link);
+        let circ = core.circ(id).unwrap();
+        circ.crypto
+            .push(HopCrypto::relay_hop(&[7u8; CIRC_KEYS_LEN]));
+        circ.streams.push(StreamState::new(5, 0, true));
+    }
+
+    fn defer(core: &mut Core, circ: u32, cmd: u8, stream: u16, reason: Option<u8>) {
+        // What `send_or_defer` queues while the link is backed up.
+        core.deferred.push_back(Deferred {
+            link: 0,
+            circ,
+            hop: 0,
+            cmd,
+            stream,
+            reason,
+        });
+    }
+
+    /// Replies waiting for a backed-up link leave with their circuit. Before, they stayed
+    /// queued, and a circuit built later under the same id sent the old one's END.
+    #[test]
+    fn a_removed_circuit_takes_its_deferred_replies_with_it() {
+        let shared = Core::new();
+        let mut core = shared.borrow_mut();
+        let id = 0x8000_1234;
+        circuit_with_id(&mut core, id, 0);
+        circuit_with_id(&mut core, 0x8000_9999, 0);
+        defer(&mut core, id, relay::CONNECTED, 5, None);
+        defer(&mut core, id, relay::END, 5, Some(end_reason::DONE));
+        defer(
+            &mut core,
+            0x8000_9999,
+            relay::END,
+            5,
+            Some(end_reason::DONE),
+        );
+
+        core.remove_circ(id);
+        assert_eq!(
+            core.deferred.len(),
+            1,
+            "only the other circuit's reply is left"
+        );
+        assert!(core.deferred.iter().all(|d| d.circ != id));
+
+        // The same id drawn again: none of the old circuit's replies may reach it.
+        circuit_with_id(&mut core, id, 0);
+        core.relayed.clear();
+        core.send_deferred();
+        assert!(
+            core.relayed.iter().all(|(circ, _, _)| *circ != id),
+            "stale replies sent on the new circuit: {:?}",
+            core.relayed
+        );
+        assert!(core.deferred.is_empty());
+    }
+
+    /// A dropped link's replies can never be sent; they must not hold back stream data on a
+    /// link that later takes the same slot.
+    #[test]
+    fn a_dropped_link_takes_its_deferred_replies_with_it() {
+        let shared = Core::new();
+        let mut core = shared.borrow_mut();
+        circuit_with_id(&mut core, 0x8000_0001, 0);
+        defer(
+            &mut core,
+            0x8000_0001,
+            relay::END,
+            5,
+            Some(end_reason::DONE),
+        );
+        assert!(core.deferred_for(0));
+        core.drop_link(0, Error::Io(std::io::ErrorKind::BrokenPipe));
+        assert!(!core.deferred_for(0));
+    }
 }

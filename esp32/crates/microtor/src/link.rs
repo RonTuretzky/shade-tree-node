@@ -24,8 +24,8 @@ use crate::{Error, Result};
 
 /// The largest TLS record a relay may send, plus header and tag.
 const TLS_READ_BUF: usize = 16_640;
-/// One outgoing record. The buffer also holds the record's header and tag, so a record
-/// carries a little under eight cells (7.87).
+/// One outgoing record, 4,176 bytes. The buffer also holds the record's header and tag, so
+/// a record carries a little under eight cells (7.87).
 const TLS_WRITE_BUF: usize = 8 * CELL_LEN + 64;
 /// Variable-length cells after the handshake are padding; nothing legitimate is larger.
 const MAX_VAR_CELL: usize = 8 * 1024;
@@ -63,9 +63,48 @@ struct Outbox {
     bytes: VecDeque<u8>,
     /// When the socket last took bytes while some were waiting.
     progress: Instant,
+    /// Since when bytes have been waiting without the outbox emptying; `None` while empty.
+    backed_up: Option<Instant>,
+    /// This backed-up stretch has been logged (see [`Outbox::congestion_report`]).
+    reported: bool,
 }
 
+/// A link backed up this long, without its outbox emptying once, is logged.
+const CONGESTION_REPORT: Duration = Duration::from_secs(5);
+
 impl Outbox {
+    fn new() -> Self {
+        Self {
+            // Room for the rest of one record, reserved now while the heap is in one piece
+            // rather than on the first backlog in the middle of a transfer.
+            bytes: VecDeque::with_capacity(TLS_WRITE_BUF),
+            progress: Instant::now(),
+            backed_up: None,
+            reported: false,
+        }
+    }
+
+    /// Queue what the socket did not take. Grows one record (4,176 bytes) at a time: left to
+    /// itself the deque doubles, and past four records that is one 33,408-byte block, on a
+    /// device whose largest free block is often 35 to 45 KB. In steps the largest block is
+    /// the cap's 25,056 bytes. Each step can briefly need the old block and the new one: at
+    /// four records that is 12,528 + 16,704 = 29.2 KB, slightly worse than doubling's
+    /// 8,352 + 16,704 = 25 KB there; at five and six records 37.6 and 45.9 KB, against
+    /// doubling's 50.1 KB. All of this happens only while the guard has stopped taking our
+    /// bytes, and the common case (one record waiting) never grows at all. Reserving the cap
+    /// up front would hold 20.9 KB more on every link for good.
+    fn push(&mut self, rest: &[u8]) {
+        let needed = self.bytes.len() + rest.len();
+        if needed > self.bytes.capacity() {
+            let target = needed.div_ceil(TLS_WRITE_BUF) * TLS_WRITE_BUF;
+            self.bytes.reserve_exact(target - self.bytes.len());
+        }
+        if self.bytes.is_empty() && !rest.is_empty() {
+            self.backed_up = Some(Instant::now());
+        }
+        self.bytes.extend(rest);
+    }
+
     /// Move as much as the socket takes right now.
     fn drain(&mut self, stream: &TcpStream) -> std::io::Result<()> {
         while !self.bytes.is_empty() {
@@ -83,6 +122,8 @@ impl Outbox {
             }
         }
         if self.bytes.is_empty() {
+            self.backed_up = None;
+            self.reported = false;
             if self.bytes.capacity() > TLS_WRITE_BUF {
                 // A burst of control cells grew it; do not keep that memory.
                 self.bytes.shrink_to(TLS_WRITE_BUF);
@@ -91,6 +132,22 @@ impl Outbox {
             return Err(std::io::ErrorKind::TimedOut.into());
         }
         Ok(())
+    }
+
+    /// Once per backed-up stretch longer than [`CONGESTION_REPORT`]: the bytes waiting, how
+    /// long the outbox has not emptied and how long since the socket last took any. Costs a
+    /// comparison while the outbox is empty.
+    fn congestion_report(&mut self, now: Instant) -> Option<(usize, Duration, Duration)> {
+        let since = self.backed_up?;
+        if self.reported || now.saturating_duration_since(since) <= CONGESTION_REPORT {
+            return None;
+        }
+        self.reported = true;
+        Some((
+            self.bytes.len(),
+            now.saturating_duration_since(since),
+            now.saturating_duration_since(self.progress),
+        ))
     }
 }
 
@@ -153,7 +210,7 @@ impl embedded_io::Write for Sock {
             log::warn!("link outbox full ({} bytes queued)", outbox.bytes.len());
             return Err(std::io::ErrorKind::OutOfMemory.into());
         }
-        outbox.bytes.extend(rest);
+        outbox.push(rest);
         Ok(buf.len())
     }
 
@@ -273,12 +330,7 @@ impl Link {
                 core::slice::from_raw_parts_mut(write_buf.as_mut_ptr(), write_buf.len()),
             )
         };
-        // Room for the rest of one record, reserved now while the heap is in one piece rather
-        // than on the first backlog in the middle of a transfer.
-        let outbox = Rc::new(RefCell::new(Outbox {
-            bytes: VecDeque::with_capacity(TLS_WRITE_BUF),
-            progress: Instant::now(),
-        }));
+        let outbox = Rc::new(RefCell::new(Outbox::new()));
         let sock = Sock {
             stream: stream.clone(),
             outbox: outbox.clone(),
@@ -420,6 +472,32 @@ impl Link {
         self.outbox.borrow().bytes.len()
     }
 
+    /// How long bytes have been waiting in the outbox without it emptying once (zero while it
+    /// is empty).
+    pub fn backed_up_for(&self) -> Duration {
+        self.outbox
+            .borrow()
+            .backed_up
+            .map_or(Duration::ZERO, |since| since.elapsed())
+    }
+
+    /// Log once when the outbox has stayed non-empty for more than five seconds: the guard
+    /// is taking our bytes slowly or not at all, and every stream on the link waits for it.
+    /// Called every loop turn; while nothing waits it is one comparison.
+    pub(crate) fn report_congestion(&self, idx: usize) {
+        let mut outbox = self.outbox.borrow_mut();
+        if outbox.backed_up.is_none() {
+            return;
+        }
+        if let Some((queued, backed_up, moved)) = outbox.congestion_report(Instant::now()) {
+            log::info!(
+                "link {idx}: congested for {} ms, {queued} bytes queued, socket last took bytes {} ms ago",
+                backed_up.as_millis(),
+                moved.as_millis()
+            );
+        }
+    }
+
     fn readable(&self) -> Result<bool> {
         let mut probe = [0u8; 1];
         match self.stream.peek(&mut probe) {
@@ -481,10 +559,7 @@ mod tests {
         near.set_nonblocking(true).unwrap();
         let sock = Sock {
             stream: Rc::new(near),
-            outbox: Rc::new(RefCell::new(Outbox {
-                bytes: VecDeque::with_capacity(TLS_WRITE_BUF),
-                progress: Instant::now(),
-            })),
+            outbox: Rc::new(RefCell::new(Outbox::new())),
         };
         (sock, far)
     }
@@ -504,9 +579,17 @@ mod tests {
         // rest; every write is taken whole until the cap.
         let mut sent = Vec::new();
         let mut n = 0u32;
+        let mut capacity = sock.outbox.borrow().bytes.capacity();
         let refused = loop {
             let r = record(n);
-            match sock.write(&r) {
+            let result = sock.write(&r);
+            // The outbox grows a record at a time, never by doubling: doubling took it to one
+            // 33,408-byte block past four records.
+            let now = sock.outbox.borrow().bytes.capacity();
+            assert!(now <= capacity + TLS_WRITE_BUF, "grew {capacity} -> {now}");
+            assert!(now <= OUTBOX_MAX + TLS_WRITE_BUF, "capacity {now}");
+            capacity = now;
+            match result {
                 Ok(len) => {
                     assert_eq!(len, r.len(), "writes are taken whole");
                     sent.extend_from_slice(&r);
@@ -547,6 +630,55 @@ mod tests {
         let got = reader.join().unwrap();
         assert_eq!(got.len(), sent.len());
         assert!(got == sent, "bytes reordered or corrupted");
+    }
+
+    /// A link backed up for more than five seconds is reported once per stretch, with what
+    /// is queued and how long the socket has taken nothing; once the outbox empties, the next
+    /// stretch is reported again.
+    #[test]
+    fn a_long_backlog_is_reported_once_per_stretch() {
+        let mut outbox = Outbox::new();
+        let t0 = Instant::now();
+        assert_eq!(outbox.congestion_report(t0), None, "nothing waiting");
+        outbox.push(&[7u8; 100]);
+        let since = outbox.backed_up.expect("backed up from the first byte");
+        outbox.progress = since;
+        assert_eq!(
+            outbox.congestion_report(since + Duration::from_secs(5)),
+            None
+        );
+        let later = since + Duration::from_millis(5200);
+        assert_eq!(
+            outbox.congestion_report(later),
+            Some((
+                100,
+                Duration::from_millis(5200),
+                Duration::from_millis(5200)
+            ))
+        );
+        // More bytes and more time in the same stretch: not again.
+        outbox.push(&[7u8; 100]);
+        assert_eq!(outbox.backed_up, Some(since), "the stretch did not restart");
+        assert_eq!(
+            outbox.congestion_report(since + Duration::from_secs(60)),
+            None
+        );
+
+        // The socket takes everything: the stretch ends, and the next one is reported.
+        let (sock, mut far) = socket_pair();
+        outbox.drain(&sock.stream).unwrap();
+        assert!(outbox.bytes.is_empty());
+        let mut got = [0u8; 200];
+        far.read_exact(&mut got).unwrap();
+        assert_eq!(outbox.backed_up, None);
+        outbox.push(&[1u8; 10]);
+        let since = outbox.backed_up.unwrap();
+        assert_eq!(
+            outbox
+                .congestion_report(since + Duration::from_secs(6))
+                .map(|r| r.0),
+            Some(10)
+        );
     }
 
     #[test]

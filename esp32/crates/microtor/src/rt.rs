@@ -122,8 +122,10 @@ pub struct Limits {
     pub stream_high_water: usize,
     /// Cells handled per link per loop turn.
     pub cells_per_turn: usize,
-    /// Ask directory servers for deflate-compressed documents. Saves two thirds of the
-    /// transfer and costs about 43 KB of heap for the inflater while a fetch runs.
+    /// Ask directory servers for deflate-compressed documents. A quarter of the bytes (1.35
+    /// MB instead of 5.5 MB for a refresh in November 2026), for about 43 KB of heap in one
+    /// block for the inflater while a refresh runs. A refresh fetches uncompressed anyway
+    /// when that much does not fit beside what else is running (`hs::RefreshMode::Auto`).
     pub dir_compression: bool,
     /// Descriptor uploads in flight at once (each is its own three-hop circuit).
     pub upload_concurrency: usize,
@@ -149,6 +151,36 @@ thread_local! {
     static LIMITS: Cell<Limits> = const { Cell::new(Limits::DESKTOP) };
     static HEAVY: Cell<bool> = const { Cell::new(false) };
     static BACKGROUND: Cell<bool> = const { Cell::new(false) };
+    static BACKGROUND_WAITING: Cell<u32> = const { Cell::new(0) };
+    static HEAVY_WAITING: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Whether a job is waiting for the background slot (see [`give_way`]).
+pub fn background_wanted() -> bool {
+    BACKGROUND_WAITING.with(Cell::get) > 0
+}
+
+/// Whether a job is waiting for the heavy-job slot: a proof check, usually, with a client
+/// waiting on it.
+pub fn heavy_wanted() -> bool {
+    HEAVY_WAITING.with(Cell::get) > 0
+}
+
+/// Let a job that is waiting for the background slot have it, then wait for it back. For a
+/// job that holds the slot for minutes but can stop between steps (an uncompressed directory
+/// refresh between two documents): a chain read that waited that long would let the accepted
+/// roots go stale. With nobody waiting the slot is kept.
+pub async fn give_way(turn: Background) -> Background {
+    if !background_wanted() {
+        return turn;
+    }
+    drop(turn);
+    // A waiter takes the slot when the executor next polls it; until then, taking it back
+    // here would only win the race against it.
+    while background_wanted() && !BACKGROUND.with(Cell::get) {
+        yield_now().await;
+    }
+    background().await
 }
 
 pub fn limits() -> Limits {
@@ -172,6 +204,7 @@ impl Drop for Heavy {
 
 /// Wait for the heavy-job slot.
 pub async fn heavy() -> Heavy {
+    let _waiting = Waiting::enter(&HEAVY_WAITING);
     std::future::poll_fn(|_| {
         HEAVY.with(|h| {
             if h.get() {
@@ -201,8 +234,25 @@ impl Drop for Background {
     }
 }
 
+/// Counts a job waiting for a slot while it lives.
+struct Waiting(&'static std::thread::LocalKey<Cell<u32>>);
+
+impl Waiting {
+    fn enter(count: &'static std::thread::LocalKey<Cell<u32>>) -> Self {
+        count.with(|w| w.set(w.get() + 1));
+        Waiting(count)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.with(|w| w.set(w.get() - 1));
+    }
+}
+
 /// Wait for the background-job slot.
 pub async fn background() -> Background {
+    let _waiting = Waiting::enter(&BACKGROUND_WAITING);
     std::future::poll_fn(|_| {
         BACKGROUND.with(|b| {
             if b.get() {
@@ -221,6 +271,12 @@ pub const PAUSE_MAX: Duration = Duration::from_secs(6);
 /// How long tunnels run between two pauses. With [`PAUSE_MAX`] this keeps every tunnel
 /// moving data well inside a `research-v1` book's 15 s idle limit.
 pub const PAUSE_GAP: Duration = Duration::from_secs(4);
+/// A tunnel that moved data this recently counts as active: once a pause has stopped it, no
+/// new pause starts until it has moved data again (see [`Pause::request`]). A tunnel silent
+/// for longer than this is stalled for reasons of its own, past a `research-v1` book's 15 s
+/// idle limit already, and a pause can no longer be what costs it the book; refusing pauses
+/// for its sake would only starve the jobs that asked.
+pub const PAUSE_ACTIVE: Duration = Duration::from_secs(15);
 
 /// Whether tunnels are paused, and since when. Pure and clock-injected so it can be tested;
 /// the node uses the one behind [`pause_tunnels`] with `Instant::now()`.
@@ -232,6 +288,8 @@ struct Pause {
     ended: Option<Instant>,
     max: Duration,
     gap: Duration,
+    /// Who started the running pause and how many bytes it waits for, for the log.
+    owner: (&'static str, usize),
 }
 
 impl Pause {
@@ -241,6 +299,7 @@ impl Pause {
             ended: None,
             max,
             gap,
+            owner: ("", 0),
         }
     }
 
@@ -250,7 +309,19 @@ impl Pause {
 
     /// Pause, or stay paused. Returns how much of the pause is left, or `None` while tunnels
     /// are owed their running time after the last one.
-    fn request(&mut self, now: Instant) -> Option<Duration> {
+    ///
+    /// That running time is counted in progress, not only on the clock: after the gap, a new
+    /// pause still waits until every open tunnel has moved data since the last one ended.
+    /// Otherwise a tunnel that moved nothing during the gap for some other reason (a slow
+    /// guard, a stalled destination) went straight into a second pause, silent for 16 s in
+    /// all, past a `research-v1` book's 15 s idle limit; and counting any tunnel's movement
+    /// let a busy tunnel vouch for a stalled one (15.9 s in a simulation of two). A tunnel
+    /// that has not moved data within [`PAUSE_ACTIVE`] is owed nothing, nor is one that has
+    /// never moved, so jobs do not starve behind tunnels that are idle anyway; with none
+    /// open the gap alone decides.
+    ///
+    /// `tunnels` holds, for each open tunnel, when it last moved data.
+    fn request(&mut self, now: Instant, tunnels: &[Option<Instant>]) -> Option<Duration> {
         if let Some(until) = self.until {
             if now < until {
                 return Some(until - now);
@@ -259,8 +330,17 @@ impl Pause {
             self.until = None;
             self.ended = Some(until);
         }
-        if self.ended.is_some_and(|ended| now < ended + self.gap) {
-            return None;
+        if let Some(ended) = self.ended {
+            if now < ended + self.gap {
+                return None;
+            }
+            let owed = tunnels
+                .iter()
+                .flatten()
+                .any(|&at| at <= ended && now.saturating_duration_since(at) < PAUSE_ACTIVE);
+            if owed {
+                return None;
+            }
         }
         self.until = Some(now + self.max);
         Some(self.max)
@@ -297,13 +377,37 @@ impl SharedPause {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn request(&self) -> Option<Duration> {
+    fn request(
+        &self,
+        owner: (&'static str, usize),
+        tunnels: &[Option<Instant>],
+    ) -> Option<Duration> {
         let mut state = self.lock();
-        let left = state.request(Instant::now());
+        let now = Instant::now();
+        let joining = state.active(now);
+        let left = state.request(now, tunnels);
         if left.is_some() {
+            if !joining {
+                state.owner = owner;
+            }
             self.maybe.store(true, std::sync::atomic::Ordering::Release);
         }
         left
+    }
+
+    /// Who holds the running pause, what it waits for and how long it has left.
+    fn status(&self) -> Option<PauseStatus> {
+        if !self.maybe.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        let state = self.lock();
+        let now = Instant::now();
+        let until = state.until.filter(|until| now < *until)?;
+        Some(PauseStatus {
+            by: state.owner.0,
+            need: state.owner.1,
+            left: until - now,
+        })
     }
 
     fn release(&self) {
@@ -331,6 +435,39 @@ impl SharedPause {
 
 static PAUSE: SharedPause = SharedPause::new(PAUSE_MAX, PAUSE_GAP);
 
+/// A running pause, for a log line that explains a quiet tunnel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PauseStatus {
+    /// What asked for it (see [`make_room_for`]).
+    pub by: &'static str,
+    /// The free heap it waits for, in bytes.
+    pub need: usize,
+    pub left: Duration,
+}
+
+/// The running pause, if any. Takes a lock while one may be running; for log lines.
+pub fn pause_status() -> Option<PauseStatus> {
+    PAUSE.status()
+}
+
+/// When each open tunnel last moved data. Takes the registry's lock; only pause requests,
+/// which are rare, call it.
+fn tunnels_now() -> Vec<Option<Instant>> {
+    let now = Instant::now();
+    let now_ms = clock_ms(now);
+    OPEN_TUNNELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .map(
+            |moved| match moved.load(std::sync::atomic::Ordering::Relaxed) {
+                NEVER => None,
+                at => now.checked_sub(Duration::from_millis(u64::from(now_ms.wrapping_sub(at)))),
+            },
+        )
+        .collect()
+}
+
 /// Ask for memory back: tunnels stop taking new data from either side. What they already
 /// read still goes out, so the socket send buffers and the radio's buffers drain and return
 /// their memory; a bulk transfer holds tens of kilobytes that way. For a job about to need
@@ -340,11 +477,17 @@ static PAUSE: SharedPause = SharedPause::new(PAUSE_MAX, PAUSE_GAP);
 ///
 /// A pause lasts until [`resume_tunnels`] or for [`PAUSE_MAX`], whichever is first; asking
 /// again during a pause joins it rather than extending it, and after one ends tunnels run
-/// for [`PAUSE_GAP`] before the next may start. Returns how long the current pause still
-/// has, or `None` during that gap. Only jobs holding the [`background`] slot ask for pauses,
-/// so one job at a time owns the pause and ends it.
+/// for [`PAUSE_GAP`], and until each of them has moved data, before the next may start (see
+/// [`PAUSE_ACTIVE`]). Returns how long the current pause still has, or `None` meanwhile.
+/// Only jobs holding the [`background`] slot ask for pauses, so one job at a time owns the
+/// pause and ends it.
 pub fn pause_tunnels() -> Option<Duration> {
-    PAUSE.request()
+    pause_tunnels_for("a job", 0)
+}
+
+/// [`pause_tunnels`], naming who asks and for how many bytes, for the log.
+pub fn pause_tunnels_for(by: &'static str, need: usize) -> Option<Duration> {
+    PAUSE.request((by, need), &tunnels_now())
 }
 
 /// End the pause, if one is running: the job that asked is done.
@@ -367,6 +510,55 @@ pub fn tunnels_paused() -> bool {
 }
 
 static TRAFFIC: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// Each open tunnel's last movement, in [`clock_ms`] units; [`NEVER`] before its first.
+/// 32 bits because the device has no 64-bit atomics; the count wraps after 49 days, far
+/// longer than a tunnel stays open without moving (its idle timeout is minutes).
+type Moved = std::sync::Arc<std::sync::atomic::AtomicU32>;
+static OPEN_TUNNELS: std::sync::Mutex<Vec<Moved>> = std::sync::Mutex::new(Vec::new());
+const NEVER: u32 = 0;
+
+/// Milliseconds since the first call, truncated to 32 bits, never [`NEVER`].
+fn clock_ms(at: Instant) -> u32 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(Instant::now);
+    match at.saturating_duration_since(start).as_millis() as u32 {
+        NEVER => 1,
+        ms => ms,
+    }
+}
+
+/// One open tunnel, registered for as long as it is held (see [`tunnel_opened`]).
+pub struct TunnelOpen(Moved);
+
+impl TunnelOpen {
+    /// This tunnel moved data at `at`. One atomic store, no lock: call it whenever it moves.
+    pub fn moved(&self, at: Instant) {
+        self.0
+            .store(clock_ms(at), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for TunnelOpen {
+    fn drop(&mut self) {
+        OPEN_TUNNELS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|t| !std::sync::Arc::ptr_eq(t, &self.0));
+    }
+}
+
+/// A tunnel starts relaying; it is registered until the guard is dropped, and reports its
+/// movement through [`TunnelOpen::moved`] so a pause knows which tunnels it still owes
+/// running time (see [`PAUSE_ACTIVE`]). Takes a lock once.
+pub fn tunnel_opened() -> TunnelOpen {
+    let moved: Moved = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(NEVER));
+    OPEN_TUNNELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(moved.clone());
+    TunnelOpen(moved)
+}
 
 /// A tunnel moved data just now. Tunnels call it at most a few times a second.
 pub fn note_tunnel_traffic() {
@@ -392,6 +584,64 @@ pub fn set_free_heap(gauge: fn() -> usize) {
     let _ = FREE_HEAP.set(gauge);
 }
 
+static LARGEST_FREE: std::sync::OnceLock<fn() -> usize> = std::sync::OnceLock::new();
+
+/// Install the platform's largest-free-block gauge. The device's heap is several regions and
+/// fragments, so the largest block one allocation can get is well below the free total (97 KB
+/// free and a 45 KB largest block, measured on the board an hour after boot).
+pub fn set_largest_free(gauge: fn() -> usize) {
+    let _ = LARGEST_FREE.set(gauge);
+}
+
+/// Free heap in bytes, or `None` without a gauge (a desktop).
+pub fn free_heap() -> Option<usize> {
+    FREE_HEAP.get().map(|gauge| gauge())
+}
+
+/// The largest block one allocation can get right now, or `None` without a gauge.
+pub fn largest_free() -> Option<usize> {
+    LARGEST_FREE.get().map(|gauge| gauge())
+}
+
+/// Run `alloc` only if a block of `need` bytes is free right now; `None` otherwise. For an
+/// allocation large enough that failing it would restart the device: the check and the
+/// allocation run in one go, with no await between them, so no other task on the loop can
+/// take the block in between. (Other FreeRTOS tasks, the Wi-Fi driver's for one, still can;
+/// callers ask for a few kilobytes more than they take.) Without a gauge it always runs.
+pub fn alloc_if_room<T>(need: usize, alloc: impl FnOnce() -> T) -> Option<T> {
+    alloc_if(largest_free(), need, alloc)
+}
+
+fn alloc_if<T>(largest: Option<usize>, need: usize, alloc: impl FnOnce() -> T) -> Option<T> {
+    match largest {
+        Some(largest) if largest < need => None,
+        _ => Some(alloc()),
+    }
+}
+
+thread_local! {
+    static HEAP_LOW: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+/// Start watching for the lowest free heap (see [`note_heap`]).
+pub fn heap_low_reset() {
+    HEAP_LOW.with(|l| l.set(usize::MAX));
+}
+
+/// Read the free-heap gauge and remember the lowest reading since [`heap_low_reset`]. The
+/// platform calls it every loop turn (one gauge read), so a job can report the lowest free
+/// heap seen while it ran.
+pub fn note_heap() {
+    if let Some(free) = free_heap() {
+        HEAP_LOW.with(|l| l.set(l.get().min(free)));
+    }
+}
+
+/// The lowest free heap [`note_heap`] has seen since [`heap_low_reset`], if any.
+pub fn heap_low() -> Option<usize> {
+    HEAP_LOW.with(|l| Some(l.get()).filter(|&low| low != usize::MAX))
+}
+
 /// Tunnels that moved data this recently count as busy.
 const ROOM_BUSY: Duration = Duration::from_secs(2);
 /// A job only starts inside a pause that has at least this long left: back to back on the
@@ -404,15 +654,17 @@ const ROOM_WAIT: Duration = Duration::from_millis(1500);
 /// One job's wait for memory (see [`make_room`]).
 struct RoomWait {
     need: usize,
+    by: &'static str,
     started: Instant,
     paused_at: Option<Instant>,
     first: bool,
 }
 
 impl RoomWait {
-    fn new(need: usize) -> Self {
+    fn new(need: usize, by: &'static str) -> Self {
         Self {
             need,
+            by,
             started: Instant::now(),
             paused_at: None,
             first: true,
@@ -433,7 +685,7 @@ impl RoomWait {
         }
         let paused_at = match self.paused_at {
             Some(at) => at,
-            None => match pause_tunnels() {
+            None => match pause_tunnels_for(self.by, self.need) {
                 Some(left) if left >= ROOM_TIME => *self.paused_at.insert(Instant::now()),
                 _ if self.started.elapsed() >= PAUSE_MAX + PAUSE_GAP + Duration::from_secs(1) => {
                     return Some(Err("short of memory: tunnels cannot pause now".into()));
@@ -463,7 +715,12 @@ impl RoomWait {
 /// with [`resume_tunnels`] when it is done. For jobs on the event loop; helper threads use
 /// [`make_room_blocking`].
 pub async fn make_room(need: usize) -> Result<(), String> {
-    let mut wait = RoomWait::new(need);
+    make_room_for(need, "a job").await
+}
+
+/// [`make_room`], naming the job for the log line of a tunnel it pauses.
+pub async fn make_room_for(need: usize, by: &'static str) -> Result<(), String> {
+    let mut wait = RoomWait::new(need, by);
     loop {
         if let Some(result) = wait.step() {
             return result;
@@ -474,7 +731,8 @@ pub async fn make_room(need: usize) -> Result<(), String> {
 
 /// [`make_room`] for a helper thread.
 pub fn make_room_blocking(need: usize) -> Result<(), String> {
-    let mut wait = RoomWait::new(need);
+    // Its one caller is the platform's HTTPS client.
+    let mut wait = RoomWait::new(need, "a helper thread");
     loop {
         if let Some(result) = wait.step() {
             return result;
@@ -498,30 +756,30 @@ mod tests {
         assert!(!p.active(at(30 * 24 * 3600 * 1000)));
 
         // A pause starts and a second request joins it without extending it.
-        assert_eq!(p.request(at(0)), Some(PAUSE_MAX));
+        assert_eq!(p.request(at(0), &[]), Some(PAUSE_MAX));
         assert!(p.active(at(1)));
         assert_eq!(
-            p.request(at(2000)),
+            p.request(at(2000), &[]),
             Some(PAUSE_MAX - Duration::from_secs(2))
         );
         assert!(p.active(at(5999)));
         assert!(!p.active(at(6000)), "capped at PAUSE_MAX");
 
         // Right after it ran out, tunnels are owed their gap.
-        assert_eq!(p.request(at(6001)), None);
+        assert_eq!(p.request(at(6001), &[]), None);
         assert!(!p.active(at(6001)));
-        assert_eq!(p.request(at(9999)), None);
-        assert_eq!(p.request(at(10_000)), Some(PAUSE_MAX));
+        assert_eq!(p.request(at(9999), &[]), None);
+        assert_eq!(p.request(at(10_000), &[]), Some(PAUSE_MAX));
 
         // Released early, the gap counts from the release.
         p.release(at(11_000));
         assert!(!p.active(at(11_000)));
-        assert_eq!(p.request(at(14_999)), None);
-        assert_eq!(p.request(at(15_000)), Some(PAUSE_MAX));
+        assert_eq!(p.request(at(14_999), &[]), None);
+        assert_eq!(p.request(at(15_000), &[]), Some(PAUSE_MAX));
 
         // A stale pause long past never reads as active, and does not block a new one.
         assert!(!p.active(at(30 * 24 * 3600 * 1000)));
-        assert_eq!(p.request(at(30 * 24 * 3600 * 1000)), Some(PAUSE_MAX));
+        assert_eq!(p.request(at(30 * 24 * 3600 * 1000), &[]), Some(PAUSE_MAX));
     }
 
     /// Two threads asking for, ending and reading pauses as fast as they can, with no gap
@@ -540,7 +798,7 @@ mod tests {
                 std::thread::spawn(move || {
                     let mut i = 0u64;
                     while !stop.load(Ordering::Relaxed) {
-                        SHARED.request();
+                        SHARED.request(("test", 0), &[]);
                         if (i + n).is_multiple_of(3) {
                             SHARED.release();
                         }
@@ -582,7 +840,7 @@ mod tests {
         let step = Duration::from_millis(100);
         for i in 0..1200u32 {
             let now = t0 + step * i;
-            p.request(now);
+            p.request(now, &[]);
             if p.active(now) {
                 paused_run += step;
                 longest = longest.max(paused_run);
@@ -597,6 +855,153 @@ mod tests {
             running_total >= Duration::from_secs(46),
             "{running_total:?}"
         );
+    }
+
+    /// After the gap, a pause that stopped a moving tunnel is not followed by another until
+    /// that tunnel has moved data again, unless none is open or it has not moved for a while.
+    #[test]
+    fn a_second_pause_waits_for_tunnels_to_move() {
+        let t0 = Instant::now() + Duration::from_secs(1);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut p = Pause::new(PAUSE_MAX, PAUSE_GAP);
+        // A tunnel moved data just before the first pause, and nothing since.
+        let before = Some(t0 - Duration::from_millis(500));
+        assert_eq!(p.request(at(0), &[before]), Some(PAUSE_MAX));
+        assert!(!p.active(at(6000)));
+        // The gap has passed on the clock but the tunnel has not moved: refused.
+        assert_eq!(p.request(at(10_000), &[before]), None);
+        assert_eq!(p.request(at(14_000), &[before]), None);
+        // Data moved during the pause does not count; only after it ended.
+        assert_eq!(p.request(at(10_000), &[Some(at(5_000))]), None);
+        assert_eq!(p.request(at(10_100), &[Some(at(6_000))]), None);
+        // It moved again: the next pause may start.
+        assert_eq!(p.request(at(10_600), &[Some(at(10_500))]), Some(PAUSE_MAX));
+
+        // With no tunnel open at all, the gap alone decides.
+        let mut p = Pause::new(PAUSE_MAX, PAUSE_GAP);
+        assert_eq!(p.request(at(0), &[before]), Some(PAUSE_MAX));
+        assert_eq!(p.request(at(9_999), &[]), None, "the gap still holds");
+        assert_eq!(p.request(at(10_000), &[]), Some(PAUSE_MAX));
+
+        // Tunnels open but idle (never moved, or the last move is long past): nothing is
+        // owed, or background jobs would wait for as long as an idle tunnel stays open.
+        let mut p = Pause::new(PAUSE_MAX, PAUSE_GAP);
+        assert_eq!(p.request(at(0), &[None, None]), Some(PAUSE_MAX));
+        assert_eq!(p.request(at(10_000), &[None, None]), Some(PAUSE_MAX));
+        p.release(at(11_000));
+        let long_ago = Some(at(11_000) - PAUSE_ACTIVE);
+        assert_eq!(p.request(at(15_000), &[long_ago, None]), Some(PAUSE_MAX));
+    }
+
+    /// Two tunnels: one keeps moving, the other moved just before a pause and has not since.
+    /// The busy one does not vouch for the stalled one; the next pause waits until the
+    /// stalled one moves or has been silent for [`PAUSE_ACTIVE`].
+    #[test]
+    fn every_open_tunnel_must_move_before_the_next_pause() {
+        let t0 = Instant::now() + Duration::from_secs(1);
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut p = Pause::new(PAUSE_MAX, PAUSE_GAP);
+        let stalled = Some(t0 - Duration::from_millis(200));
+        assert_eq!(p.request(at(0), &[Some(at(0)), stalled]), Some(PAUSE_MAX));
+        // The busy tunnel moved after the pause ended; the stalled one did not.
+        assert_eq!(p.request(at(10_000), &[Some(at(9_900)), stalled]), None);
+        assert_eq!(p.request(at(14_700), &[Some(at(14_650)), stalled]), None);
+        // 15 s since the stalled one last moved: it no longer holds the job back.
+        assert_eq!(
+            p.request(at(14_800), &[Some(at(14_750)), stalled]),
+            Some(PAUSE_MAX)
+        );
+        // Or both moved: granted at once after the gap.
+        let mut p = Pause::new(PAUSE_MAX, PAUSE_GAP);
+        assert_eq!(p.request(at(0), &[Some(at(0)), stalled]), Some(PAUSE_MAX));
+        assert_eq!(
+            p.request(at(10_000), &[Some(at(9_900)), Some(at(9_000))]),
+            Some(PAUSE_MAX)
+        );
+    }
+
+    /// Tunnels that move whenever they may, one of them stalling for reasons of its own just
+    /// after a pause, while a job asks for a pause every 100 ms: no tunnel is ever silent for
+    /// as long as a book's 15 s idle limit. Counting the gap on the clock alone, the stall
+    /// used up the gap and a second pause followed at once (16 s of silence); counting any
+    /// tunnel's movement, the busy tunnel let the stalled one be paused again (15.9 s).
+    #[test]
+    fn a_stall_after_a_pause_does_not_lead_into_another() {
+        for tunnels in [1usize, 2, 3] {
+            let t0 = Instant::now();
+            let mut p = Pause::new(PAUSE_MAX, PAUSE_GAP);
+            let step = Duration::from_millis(100);
+            // Tunnel 0 stalls from 6 s to 10.5 s; the others never stall.
+            let stall = (Duration::from_secs(6), Duration::from_millis(10_500));
+            let mut last_moved = vec![t0; tunnels];
+            let mut longest = Duration::ZERO;
+            let mut pauses = 0;
+            for i in 0..600u32 {
+                let now = t0 + step * i;
+                let seen: Vec<Option<Instant>> = last_moved.iter().map(|&t| Some(t)).collect();
+                let was = p.active(now);
+                p.request(now, &seen);
+                if p.active(now) && !was {
+                    pauses += 1;
+                }
+                for (n, moved) in last_moved.iter_mut().enumerate() {
+                    let stalled = n == 0 && (stall.0..stall.1).contains(&(step * i));
+                    if !p.active(now) && !stalled {
+                        *moved = now;
+                    }
+                    longest = longest.max(now - *moved);
+                }
+            }
+            assert!(
+                longest < Duration::from_secs(15),
+                "{tunnels} tunnels: silent for {longest:?}"
+            );
+            assert!(longest >= Duration::from_secs(10), "{longest:?}");
+            // The job still got its pauses: 60 s of asking, more than a handful granted.
+            assert!(pauses >= 5, "{tunnels} tunnels: {pauses} pauses");
+        }
+    }
+
+    /// The registry the pause reads: a tunnel is listed while its guard lives, with its last
+    /// movement, and gone once dropped.
+    #[test]
+    fn open_tunnels_report_their_own_movement() {
+        let before = tunnels_now().len();
+        let a = tunnel_opened();
+        let b = tunnel_opened();
+        let moved = Instant::now();
+        a.moved(moved);
+        let seen = tunnels_now();
+        assert_eq!(seen.len(), before + 2);
+        // Other tests may run tunnels of their own; ours are the last two.
+        let ours = &seen[seen.len() - 2..];
+        assert_eq!(ours[1], None, "b never moved");
+        let at = ours[0].expect("a moved");
+        let error = if at > moved { at - moved } else { moved - at };
+        assert!(error < Duration::from_millis(2), "{error:?}");
+        drop(a);
+        drop(b);
+        assert_eq!(tunnels_now().len(), before);
+    }
+
+    /// A large allocation runs only when the gauge shows a block that large, and the
+    /// decision and the allocation are one step (nothing to await between them).
+    #[test]
+    fn a_large_allocation_waits_for_a_block_that_large() {
+        let calls = Cell::new(0);
+        let alloc = || {
+            calls.set(calls.get() + 1);
+            vec![0u8; 16]
+        };
+        assert_eq!(alloc_if(Some(45_055), 45_056, alloc), None);
+        assert_eq!(calls.get(), 0, "allocated without the room");
+        assert_eq!(
+            alloc_if(Some(45_056), 45_056, alloc).map(|v| v.len()),
+            Some(16)
+        );
+        // No gauge (a desktop): memory is never short.
+        assert!(alloc_if(None, usize::MAX, alloc).is_some());
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]
@@ -646,6 +1051,94 @@ mod tests {
         assert_eq!(most.get(), 1);
         assert_eq!(checks.get(), 1);
         assert_eq!(running.get(), 0);
+    }
+
+    /// A job that gives way between its steps lets a waiting job run in between, then
+    /// continues; with nobody waiting it keeps the slot without a pause.
+    #[test]
+    fn a_long_job_gives_way_between_its_steps() {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut exec = Executor::new();
+        let l = log.clone();
+        spawn(async move {
+            let mut turn = background().await;
+            for step in 0..3 {
+                l.borrow_mut().push(format!("refresh {step}"));
+                yield_now().await;
+                turn = give_way(turn).await;
+            }
+            drop(turn);
+        });
+        // A chain read waits for the slot from the start.
+        let l = log.clone();
+        spawn(async move {
+            let _turn = background().await;
+            l.borrow_mut().push("chain read".to_string());
+        });
+        while exec.turn() > 0 {}
+        assert_eq!(
+            *log.borrow(),
+            ["refresh 0", "chain read", "refresh 1", "refresh 2"]
+        );
+        assert!(!background_wanted());
+
+        // Nobody waiting: the slot is kept, and stays taken.
+        let kept = Rc::new(Cell::new(false));
+        let k = kept.clone();
+        spawn(async move {
+            let turn = background().await;
+            let turn = give_way(turn).await;
+            k.set(BACKGROUND.with(Cell::get));
+            drop(turn);
+        });
+        while exec.turn() > 0 {}
+        assert!(kept.get());
+    }
+
+    /// A job waiting for the heavy slot is counted while it waits, and not once it has the
+    /// slot or has given up waiting.
+    #[test]
+    fn a_job_waiting_for_the_heavy_slot_is_seen() {
+        let mut exec = Executor::new();
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let s = seen.clone();
+        spawn(async move {
+            let slot = heavy().await;
+            s.borrow_mut().push(heavy_wanted());
+            yield_now().await;
+            s.borrow_mut().push(heavy_wanted());
+            drop(slot);
+            yield_now().await;
+            yield_now().await;
+            s.borrow_mut().push(heavy_wanted());
+        });
+        spawn(async move {
+            let _slot = heavy().await;
+        });
+        while exec.turn() > 0 {}
+        // Alone, then with the second job waiting, then nobody.
+        assert_eq!(*seen.borrow(), [false, true, false]);
+        // A wait abandoned half way (a timeout) stops counting too.
+        let held = Rc::new(Cell::new(false));
+        let h = held.clone();
+        spawn(async move {
+            let _slot = heavy().await;
+            h.set(true);
+            for _ in 0..3 {
+                yield_now().await;
+            }
+        });
+        spawn(async move {
+            yield_now().await;
+            let _ = timeout(Duration::ZERO, "slot", async {
+                let _slot = heavy().await;
+                Ok(())
+            })
+            .await;
+        });
+        while exec.turn() > 0 {}
+        assert!(held.get());
+        assert!(!heavy_wanted());
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use miniz_oxide::inflate::stream::{inflate, InflateState};
+use miniz_oxide::inflate::stream::{inflate, InflateState, MinReset};
 use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -661,27 +661,88 @@ impl MicrodescParser {
 // ---------------------------------------------------------------------------------------------
 // HTTP over a directory stream
 
-enum Body {
+/// Bytes of miniz_oxide's inflate state: the 32 KB window and the Huffman tables, in one
+/// block (43,280 on the ESP32).
+pub const INFLATE_STATE_BYTES: usize = core::mem::size_of::<InflateState>();
+const INFLATE_OUT: usize = 2048;
+/// What [`Inflater::try_new`] wants to see free in one block: the state, and 4 KB to spare
+/// for the Wi-Fi driver and lwIP, which allocate from other tasks whenever they like.
+pub const INFLATER_ROOM: usize = INFLATE_STATE_BYTES + 4 * 1024;
+
+/// A zlib inflater for directory documents, kept for every document of a refresh (the
+/// consensus and the fifty-odd microdescriptor batches after it) rather than made anew for
+/// each. Allocating it per document needed one 43 KB block again and again, and on a node an
+/// hour into serving the block the consensus had used did not survive the small allocations
+/// made between two documents: the first microdescriptor batch's inflater failed to
+/// allocate and the node restarted.
+pub struct Inflater {
+    state: Box<InflateState>,
+    out: Vec<u8>,
+    /// The heavy-job slot, when the owner took it for this memory: it is given back with
+    /// the inflater.
+    heavy: Option<crate::rt::Heavy>,
+}
+
+impl Default for Inflater {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Inflater {
+    /// Allocate one whatever the heap looks like: for a desktop and tests. The device uses
+    /// [`Inflater::try_new`].
+    pub fn new() -> Self {
+        Self {
+            state: InflateState::new_boxed(DataFormat::Zlib),
+            out: vec![0u8; INFLATE_OUT],
+            heavy: None,
+        }
+    }
+
+    /// Allocate one only if a block of [`INFLATER_ROOM`] is free right now (see
+    /// [`crate::rt::alloc_if_room`]); `None` otherwise, never an aborted allocation.
+    pub fn try_new() -> Option<Self> {
+        crate::rt::alloc_if_room(INFLATER_ROOM, Self::new)
+    }
+
+    /// Hold the heavy-job slot until this inflater is dropped.
+    pub fn hold(&mut self, heavy: crate::rt::Heavy) {
+        self.heavy = Some(heavy);
+    }
+
+    /// Ready for the next document. Only the decoder's position is reset; its window keeps
+    /// the last document's bytes, which a valid stream overwrites before it refers to them.
+    /// Every document here is a public directory document, so nothing private can show
+    /// through a malformed one.
+    fn restart(&mut self) {
+        self.state.reset_as(MinReset);
+    }
+}
+
+enum Body<'a> {
     Identity,
-    Deflate(Box<InflateState>),
+    Deflate(&'a mut Inflater),
 }
 
 /// Incremental HTTP/1.0 response reader: status line, headers, then a body that is either
 /// passed through or inflated.
-struct HttpResponse {
+struct HttpResponse<'a> {
     head: Vec<u8>,
-    body: Option<Body>,
+    body: Option<Body<'a>>,
     status: u16,
-    out: Vec<u8>,
+    /// The inflater the request offered deflate with. Without one a compressed answer is
+    /// refused.
+    inflater: Option<&'a mut Inflater>,
 }
 
-impl HttpResponse {
-    fn new() -> Self {
+impl<'a> HttpResponse<'a> {
+    fn new(inflater: Option<&'a mut Inflater>) -> Self {
         Self {
             head: Vec::new(),
             body: None,
             status: 0,
-            out: Vec::new(),
+            inflater,
         }
     }
 
@@ -712,17 +773,25 @@ impl HttpResponse {
                     if name.eq_ignore_ascii_case("content-encoding") {
                         match value.trim() {
                             "identity" => {}
+                            // The server picks this header, whatever was asked. The inflater
+                            // costs about 43 KB, which a caller that asked for identity (a
+                            // descriptor fetch, with 36 KB reserved; a refresh that could not
+                            // have the block) does not have: refuse.
+                            "deflate" | "x-deflate" if self.inflater.is_none() => {
+                                return Err(Error::Parse("compressed answer not asked for"));
+                            }
                             "deflate" | "x-deflate" => deflate = true,
                             _ => return Err(Error::Parse("http content-encoding")),
                         }
                     }
                 }
             }
-            self.body = Some(if deflate {
-                self.out = vec![0u8; 2048];
-                Body::Deflate(InflateState::new_boxed(DataFormat::Zlib))
-            } else {
-                Body::Identity
+            self.body = Some(match self.inflater.take() {
+                Some(inflater) if deflate => {
+                    inflater.restart();
+                    Body::Deflate(inflater)
+                }
+                _ => Body::Identity,
             });
             let rest = head[end + 4..].to_vec();
             return self.feed(&rest, sink);
@@ -733,11 +802,12 @@ impl HttpResponse {
                     sink(data)?;
                 }
             }
-            Body::Deflate(state) => loop {
-                let r = inflate(state, data, &mut self.out, MZFlush::None);
+            Body::Deflate(inflater) => loop {
+                let Inflater { state, out, .. } = &mut **inflater;
+                let r = inflate(state, data, out, MZFlush::None);
                 data = &data[r.bytes_consumed..];
                 if r.bytes_written > 0 {
-                    sink(&self.out[..r.bytes_written])?;
+                    sink(&out[..r.bytes_written])?;
                 }
                 match r.status {
                     Ok(MZStatus::StreamEnd) => break,
@@ -746,7 +816,7 @@ impl HttpResponse {
                     Err(miniz_oxide::MZError::Buf) => break,
                     Err(_) => return Err(Error::Parse("deflate")),
                 }
-                if data.is_empty() && r.bytes_written < self.out.len() {
+                if data.is_empty() && r.bytes_written < out.len() {
                     break;
                 }
             },
@@ -756,21 +826,54 @@ impl HttpResponse {
 }
 
 /// `GET path` over a fresh BEGIN_DIR stream on `circ`, feeding the decoded body to `sink`.
-/// Returns the number of bytes received on the wire.
+/// Offers deflate when [`crate::rt::Limits::dir_compression`] is on and an inflater can be
+/// had for this one document (see [`Inflater::try_new`]); a refresh brings its own instead
+/// (see [`dir_get_with`]). Returns the number of bytes received on the wire.
 pub async fn dir_get(
     circ: &Circuit,
     path: &str,
     sink: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<usize> {
-    let stream = circ.begin_dir().await?;
-    let encoding = if crate::rt::limits().dir_compression {
+    let mut inflater = if crate::rt::limits().dir_compression {
+        Inflater::try_new()
+    } else {
+        None
+    };
+    dir_get_with(circ, path, inflater.as_mut(), sink).await
+}
+
+/// [`dir_get`] that offers no compression and refuses a compressed answer: for a caller
+/// that cannot afford the inflater (a descriptor fetch).
+pub async fn dir_get_identity(
+    circ: &Circuit,
+    path: &str,
+    sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<usize> {
+    dir_get_with(circ, path, None, sink).await
+}
+
+fn get_request(path: &str, deflate: bool) -> String {
+    let encoding = if deflate {
         "deflate, identity"
     } else {
         "identity"
     };
-    let request = format!("GET {path} HTTP/1.0\r\nAccept-Encoding: {encoding}\r\n\r\n");
-    stream.write_all(request.as_bytes()).await?;
-    let mut response = HttpResponse::new();
+    format!("GET {path} HTTP/1.0\r\nAccept-Encoding: {encoding}\r\n\r\n")
+}
+
+/// [`dir_get`] with the caller's inflater: deflate is offered when there is one, and a
+/// compressed answer is refused when there is not. Allocates nothing larger than 2 KB.
+pub async fn dir_get_with(
+    circ: &Circuit,
+    path: &str,
+    inflater: Option<&mut Inflater>,
+    sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+) -> Result<usize> {
+    let stream = circ.begin_dir().await?;
+    stream
+        .write_all(get_request(path, inflater.is_some()).as_bytes())
+        .await?;
+    let mut response = HttpResponse::new(inflater);
     let mut buf = vec![0u8; 2048];
     let mut total = 0;
     loop {
@@ -801,7 +904,8 @@ pub async fn dir_post(circ: &Circuit, path: &str, body: &[u8]) -> Result<()> {
     );
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(body).await?;
-    let mut response = HttpResponse::new();
+    // Nothing offered compression, so a compressed answer is refused like any other.
+    let mut response = HttpResponse::new(None);
     let mut buf = [0u8; 512];
     loop {
         let n = crate::rt::timeout(
@@ -831,6 +935,257 @@ pub fn decode_block(text: &str) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::crypto::sha256;
+
+    fn feed_all(response: &mut HttpResponse, wire: &[u8]) -> Result<Vec<u8>> {
+        let mut body = Vec::new();
+        for piece in wire.chunks(97) {
+            response.feed(piece, &mut |chunk| {
+                body.extend_from_slice(chunk);
+                Ok(())
+            })?;
+        }
+        Ok(body)
+    }
+
+    /// The request a descriptor fetch sends (`dir_get_identity`) offers no compression; the
+    /// consensus path's does, when the limits allow it.
+    #[test]
+    fn an_identity_request_offers_no_deflate() {
+        let plain = get_request("/tor/hs/3/abc", false);
+        assert_eq!(
+            plain,
+            "GET /tor/hs/3/abc HTTP/1.0\r\nAccept-Encoding: identity\r\n\r\n"
+        );
+        assert!(!plain.contains("deflate"));
+        assert!(get_request("/tor/status-vote/current/consensus", true).contains("deflate"));
+    }
+
+    /// A server may answer deflate whatever was asked. To a request that did not offer it,
+    /// that is refused at the header, before the inflater or its output buffer exist; to one
+    /// that did, the body is inflated as before.
+    #[test]
+    fn a_compressed_answer_is_refused_unless_it_was_offered() {
+        let text = b"hs-descriptor 3\ndescriptor-lifetime 180\n".repeat(50);
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&text, 6);
+        let mut wire = b"HTTP/1.0 200 OK\r\nContent-Encoding: deflate\r\n\r\n".to_vec();
+        wire.extend_from_slice(&compressed);
+
+        let mut refused = HttpResponse::new(None);
+        let err = feed_all(&mut refused, &wire).unwrap_err();
+        assert_eq!(err, Error::Parse("compressed answer not asked for"));
+        assert!(refused.body.is_none(), "a body was started");
+
+        let mut inflater = Inflater::new();
+        let mut offered = HttpResponse::new(Some(&mut inflater));
+        assert_eq!(feed_all(&mut offered, &wire).unwrap(), text);
+        assert!(matches!(offered.body, Some(Body::Deflate(_))));
+
+        // An identity answer reads the same either way.
+        let mut wire = b"HTTP/1.0 200 OK\r\n\r\n".to_vec();
+        wire.extend_from_slice(&text);
+        assert_eq!(feed_all(&mut HttpResponse::new(None), &wire).unwrap(), text);
+        assert_eq!(
+            feed_all(&mut HttpResponse::new(Some(&mut inflater)), &wire).unwrap(),
+            text
+        );
+    }
+
+    /// Deterministic bytes for synthetic documents.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 33
+        }
+
+        fn b64(&mut self, n: usize) -> String {
+            let bytes: Vec<u8> = (0..n).map(|_| self.next() as u8).collect();
+            crate::util::b64_encode(&bytes, false)
+        }
+    }
+
+    /// A consensus shaped like the real one: header, `relays` entries, footer, signatures.
+    fn synthetic_consensus(relays: usize, seed: u64) -> String {
+        let mut r = Lcg(seed);
+        let mut text = String::from(
+            "network-status-version 3 microdesc\nvalid-after 2026-11-27 15:00:00\n\
+fresh-until 2026-11-27 16:00:00\nvalid-until 2026-11-27 18:00:00\n\
+params hsdir_interval=1440 hsdir_spread_store=4\n",
+        );
+        text += &format!("shared-rand-current-value 9 {}=\n", r.b64(32));
+        let flags = [
+            "Fast Running Valid",
+            "Fast Guard HSDir Running Stable V2Dir Valid",
+        ];
+        for i in 0..relays {
+            text += &format!(
+                "r relay{i} {} 2026-11-27 01:02:03 10.{}.{}.{} {} 0\nm {}\ns {}\nw Bandwidth={}\n",
+                r.b64(20),
+                r.next() % 256,
+                r.next() % 256,
+                r.next() % 256,
+                9001 + r.next() % 100,
+                r.b64(32),
+                flags[(r.next() % 2) as usize],
+                r.next() % 50_000
+            );
+        }
+        text += "directory-footer\nbandwidth-weights Wbd=0\n";
+        text += "directory-signature sha256 0232AF901C31A04EE9848595AF9BB7620D4C5B2E 1111111111111111111111111111111111111111\n";
+        text += &format!(
+            "-----BEGIN SIGNATURE-----\n{}\n-----END SIGNATURE-----\n",
+            r.b64(96)
+        );
+        text
+    }
+
+    /// A batch of microdescriptors shaped like the real ones.
+    fn synthetic_microdescs(count: usize, seed: u64) -> String {
+        let mut r = Lcg(seed);
+        let mut text = String::new();
+        for _ in 0..count {
+            text += &format!(
+                "onion-key\nntor-onion-key {}\nfamily ${} ${}\nid ed25519 {}\n",
+                r.b64(32),
+                r.b64(20),
+                r.b64(20),
+                r.b64(32)
+            );
+        }
+        text
+    }
+
+    fn deflate_answer(body: &str) -> Vec<u8> {
+        let mut wire = b"HTTP/1.0 200 OK\r\nContent-Encoding: deflate\r\n\r\n".to_vec();
+        wire.extend_from_slice(&miniz_oxide::deflate::compress_to_vec_zlib(
+            body.as_bytes(),
+            6,
+        ));
+        wire
+    }
+
+    fn identity_answer(body: &str) -> Vec<u8> {
+        let mut wire = b"HTTP/1.0 200 OK\r\n\r\n".to_vec();
+        wire.extend_from_slice(body.as_bytes());
+        wire
+    }
+
+    /// What a refresh learns from a consensus and the microdescriptor batches after it.
+    #[derive(Debug, PartialEq)]
+    struct Parsed {
+        routers: Vec<[u8; ROUTER_RECORD_LEN]>,
+        digest: Option<[u8; 32]>,
+        valid_after: u64,
+        microdescs: Vec<Microdesc>,
+    }
+
+    /// How the answers of one refresh are inflated.
+    enum Inflating<'a> {
+        /// A new inflater for every document, as before.
+        PerDocument,
+        /// One for all of them.
+        Shared(&'a mut Inflater),
+        /// None: the answers are uncompressed.
+        Not,
+    }
+
+    /// Run the wire answers of one refresh through the parsers, in pieces of `piece` bytes
+    /// (a link delivers 498 at most at a time).
+    fn parse_refresh(
+        consensus: &[u8],
+        batches: &[Vec<u8>],
+        piece: usize,
+        mut inflating: Inflating,
+    ) -> Parsed {
+        let mut parser = ConsensusParser::new();
+        let mut routers = Vec::new();
+        let mut microdescs = Vec::new();
+        for (n, answer) in core::iter::once(consensus)
+            .chain(batches.iter().map(|b| &b[..]))
+            .enumerate()
+        {
+            let mut own = None;
+            let inflater = match &mut inflating {
+                Inflating::PerDocument => Some(own.insert(Inflater::new())),
+                Inflating::Shared(inflater) => Some(&mut **inflater),
+                Inflating::Not => None,
+            };
+            let mut http = HttpResponse::new(inflater);
+            let mut mds = MicrodescParser::new();
+            for chunk in answer.chunks(piece) {
+                http.feed(chunk, &mut |body| {
+                    if n == 0 {
+                        parser.feed(body, &mut |entry| routers.push(entry.to_record()))
+                    } else {
+                        mds.feed(body, &mut |md| microdescs.push(md));
+                        Ok(())
+                    }
+                })
+                .unwrap();
+            }
+            mds.finish(&mut |md| microdescs.push(md));
+        }
+        Parsed {
+            routers,
+            digest: parser.signed_digest(),
+            valid_after: parser.meta.valid_after,
+            microdescs,
+        }
+    }
+
+    /// One inflater kept for the consensus and every microdescriptor batch after it gives
+    /// exactly what an inflater per document gave, and what the same documents sent
+    /// uncompressed give. A batch cut off mid-stream (a fetch that failed) leaves nothing
+    /// behind for the next document.
+    #[test]
+    fn one_inflater_for_a_whole_refresh_parses_the_same() {
+        let consensus = synthetic_consensus(400, 1);
+        let batches: Vec<String> = (0..6).map(|i| synthetic_microdescs(90, 10 + i)).collect();
+        let deflated: Vec<Vec<u8>> = batches.iter().map(|b| deflate_answer(b)).collect();
+        let plain: Vec<Vec<u8>> = batches.iter().map(|b| identity_answer(b)).collect();
+        let mut shared = Inflater::new();
+        for piece in [97, 498, 2048] {
+            let consensus_z = deflate_answer(&consensus);
+            let per_document =
+                parse_refresh(&consensus_z, &deflated, piece, Inflating::PerDocument);
+            assert_eq!(per_document.routers.len(), 400);
+            assert_eq!(per_document.microdescs.len(), 6 * 90);
+            assert!(per_document.digest.is_some());
+            assert_eq!(per_document.valid_after, 1_795_791_600);
+
+            let reused = parse_refresh(
+                &consensus_z,
+                &deflated,
+                piece,
+                Inflating::Shared(&mut shared),
+            );
+            assert_eq!(reused, per_document, "piece {piece}");
+
+            let identity =
+                parse_refresh(&identity_answer(&consensus), &plain, piece, Inflating::Not);
+            assert_eq!(identity, per_document, "piece {piece}");
+        }
+
+        // A document that stops halfway, then the next one on the same inflater.
+        let cut = &deflated[0][..deflated[0].len() / 2];
+        let mut http = HttpResponse::new(Some(&mut shared));
+        let mut partial = 0;
+        for chunk in cut.chunks(498) {
+            http.feed(chunk, &mut |body| {
+                partial += body.len();
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert!(partial > 0 && partial < batches[0].len());
+        drop(http);
+        let body = feed_all(&mut HttpResponse::new(Some(&mut shared)), &deflated[1]).unwrap();
+        assert_eq!(body, batches[1].as_bytes());
+    }
 
     #[test]
     fn microdescs_split_and_hash_at_any_chunking() {

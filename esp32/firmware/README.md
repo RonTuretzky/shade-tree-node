@@ -165,13 +165,23 @@ UART0, 115200 8N1. ESP-IDF log lines (`I (123) tag: ...`) are interleaved with s
 | `SNTP` | whether the clock was set (only after a successful connect) |
 | `STACK` | never-used stack bytes of the main task and the two idle tasks |
 | `CONSOLE` | console replies |
+| `HEAPMAP` | `heap-blocks`: one region's blocks in address order, `u<bytes>` in use and `f<bytes>` free for blocks of 1 KB or more, `u<count>:<bytes>` / `f<count>:<bytes>` for runs of smaller ones |
 | `FAIL` / `FATAL` | a step failed / start-up aborted |
 | `DONE` | end of the boot sequence |
 
 Console commands (one line each): `wifi <ssid> [password]` stores credentials in NVS namespace
 `shadenet` (keys `ssid`, `pass`) and reboots; `wifi-clear`; `set <key> <value>`, `get <key>`
-and `unset <key>` for the node settings listed in the project README; `drain on|off`; `heap`;
-`reboot`; `help`. The console has its own thread and answers while the main task is busy.
+and `unset <key>` for the node settings listed in the project README; `drain on|off`;
+`refresh [deflate|identity]` fetches a new consensus now (plain `refresh` decides as the
+hourly refresh does and waits while tunnels move data; `deflate` and `identity` start at once,
+compressed if the inflater's 43 KB block can be had or uncompressed; the result is one
+`consensus refresh done` or `failed` log line); `heap`; `heap-regions` prints ESP-IDF's
+per-region summary (size, free, largest free block, allocated and free block counts);
+`heap-blocks` prints `HEAPMAP` lines, the block layout of each region that has a free block of
+2 KB or more; `hog <KB> [<piece KB>]` holds that much heap (in pieces of the given size, else
+one block; fallible allocations, so it takes what it can) to test how the node copes with
+memory short, and `hog 0` gives it back; `reboot`; `help`. The console has its own thread and
+answers while the main task is busy.
 
 ## Results
 

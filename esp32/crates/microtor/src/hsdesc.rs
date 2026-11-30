@@ -322,12 +322,38 @@ impl Descriptor {
     }
 }
 
+/// The largest descriptor this client fetches. The middle layer is padded to a multiple of
+/// 10,000 bytes (rend-spec-v3 2.5.1.1, `SUPERENCRYPTED_PAD` here), so sizes come in steps.
+/// This service's are 14,111 bytes with one to eight introduction points, 27,651 with nine
+/// to eighteen and 41,191 with twenty; C Tor's differ by a few dozen bytes. Tor's own limit
+/// is 50,000. C Tor publishes three introduction points unless told otherwise, and the
+/// Elders run stock C Tor without `HiddenServiceNumIntroductionPoints`, so theirs are on the
+/// first step. The second would need a 28 KB block, often more than the largest free one
+/// during a download, so it is refused instead (see `hs::DESCRIPTOR_ROOM`).
+pub const DESCRIPTOR_MAX: usize = 16 * 1024;
+
 /// An empty buffer to download a descriptor into: it starts with the signature prefix, which
-/// [`parse_outer`] expects in front of the text.
+/// [`parse_outer`] expects in front of the text, and has room for [`DESCRIPTOR_MAX`] bytes in
+/// one block, so filling it never reallocates (see [`append_descriptor`]).
 pub fn descriptor_buffer() -> Vec<u8> {
-    let mut buf = Vec::with_capacity(SIG_PREFIX.len() + 14 * 1024);
+    let mut buf = Vec::with_capacity(SIG_PREFIX.len() + DESCRIPTOR_MAX);
     buf.extend_from_slice(SIG_PREFIX.as_bytes());
     buf
+}
+
+/// The error for a descriptor larger than [`DESCRIPTOR_MAX`].
+pub const DESCRIPTOR_TOO_LARGE: Error = Error::Parse("descriptor larger than this device fetches");
+
+/// Add downloaded text to a buffer from [`descriptor_buffer`], refusing to go past
+/// [`DESCRIPTOR_MAX`]. The buffer never grows: growing it in steps once needed the old block
+/// and the new one at the same moment, about twice the descriptor, which the memory a fetch
+/// waits for did not cover.
+pub fn append_descriptor(buf: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
+    if buf.len() + chunk.len() > SIG_PREFIX.len() + DESCRIPTOR_MAX {
+        return Err(DESCRIPTOR_TOO_LARGE);
+    }
+    buf.extend_from_slice(chunk);
+    Ok(())
 }
 
 /// Where the base64 body of the object after the current line lies in `text`, as byte
@@ -606,5 +632,61 @@ mod tests {
         );
         let tampered = text.replacen("revision-counter 77", "revision-counter 78", 1);
         assert!(parse_descriptor(&tampered, &identity.public, &blinded.public, now).is_err());
+    }
+
+    fn intros(n: u8) -> Vec<IntroInfo> {
+        (1..=n)
+            .map(|n| IntroInfo {
+                relay: RelayInfo {
+                    rsa_id: [n; 20],
+                    ed_id: Some([n + 10; 32]),
+                    ntor_key: [n + 20; 32],
+                    addr: format!("10.0.0.{n}:9001").parse().unwrap(),
+                },
+                auth_key: EdExpanded::from_seed(&[n; 32]).public,
+                enc_key: x25519_keypair().1,
+            })
+            .collect()
+    }
+
+    /// A descriptor of the usual size fills the download buffer without it ever growing;
+    /// one past the next padding step is refused, cleanly, before the buffer grows.
+    #[test]
+    fn descriptors_fit_the_buffer_or_are_refused() {
+        let now = 1_795_791_600;
+        let identity = EdExpanded::from_seed(&[9u8; 32]);
+        let blinded = identity.blind(20_784, 1440).unwrap();
+        let fill = |text: &str| {
+            let mut buf = descriptor_buffer();
+            let capacity = buf.capacity();
+            let mut result = Ok(());
+            for chunk in text.as_bytes().chunks(498) {
+                result = append_descriptor(&mut buf, chunk);
+                assert_eq!(buf.capacity(), capacity, "the buffer reallocated");
+                if result.is_err() {
+                    break;
+                }
+            }
+            result.map(|()| buf)
+        };
+        // Three introduction points (the default) and eight, the most that keep the first
+        // padding step: one block, no growth, and it parses.
+        for n in [3, 8] {
+            let points = intros(n);
+            let built = build_descriptor(&identity.public, &blinded, &points, 1, now).unwrap();
+            let text = built.as_str();
+            assert!(
+                text.len() <= DESCRIPTOR_MAX,
+                "{n} intros: {} bytes",
+                text.len()
+            );
+            let outer = parse_outer(fill(text).unwrap(), &blinded.public, now).unwrap();
+            let parsed = parse_inner(outer, &identity.public, &blinded.public, now).unwrap();
+            assert_eq!(parsed, points);
+        }
+        // Nine: the middle layer takes a second 10,000-byte step, 27,651 bytes.
+        let built = build_descriptor(&identity.public, &blinded, &intros(9), 1, now).unwrap();
+        assert!(built.as_str().len() > 25_000, "{}", built.as_str().len());
+        assert_eq!(fill(built.as_str()).unwrap_err(), DESCRIPTOR_TOO_LARGE);
     }
 }
