@@ -121,6 +121,17 @@ impl Tor {
             .then(|| (guard.link, guard.info.clone()))
     }
 
+    /// Drop the link to the guard, as if it had failed: its circuits close and the next use
+    /// connects again. A diagnostic (the console's `link-drop` in a diagnostics build), to see
+    /// a link rebuilt when memory is short.
+    pub fn drop_guard_link(&self) {
+        if let Some((link, _)) = self.guard_alive() {
+            self.core
+                .borrow_mut()
+                .drop_link(link, Error::Closed(crate::cell::end_reason::DONE));
+        }
+    }
+
     /// Connect to some directory mirror for the very first fetch.
     fn bootstrap_link(&self) -> Result<usize> {
         for attempt in 0..BOOTSTRAP_ATTEMPTS {
@@ -176,6 +187,12 @@ impl Tor {
                     });
                     return Ok((link, info.clone()));
                 }
+                // Short of memory here, not a guard that does not answer: trying the other
+                // candidates would only connect to guards this node does not use.
+                Err(e) if e == crate::util::OUT_OF_MEMORY => {
+                    log::info!("guard link not rebuilt: {e}");
+                    return Err(e);
+                }
                 Err(e) => log::info!("guard {} unreachable: {e}", info.addr),
             }
         }
@@ -191,9 +208,8 @@ impl Tor {
         make_queries: &mut dyn FnMut(&ConsensusMeta) -> Vec<RingQuery>,
     ) -> Result<()> {
         let mut turn = DirTurn {
-            inflater: Inflater::try_new(),
-            background: None,
-            yield_to_tunnels: false,
+            inflater: Inflater::try_new().ok(),
+            ..Default::default()
         };
         self.refresh_with(make_queries, &mut turn).await
     }
@@ -227,7 +243,12 @@ impl Tor {
                 .drop_link(link, Error::Closed(crate::cell::end_reason::DONE));
         }
         result?;
-        self.ensure_guard()?;
+        // The new consensus is installed: the refresh has succeeded. A guard link that cannot
+        // be rebuilt now is the next circuit's problem, which retries it; reporting the
+        // refresh as failed would only have its retries refused as not newer.
+        if let Err(e) = self.ensure_guard() {
+            log::info!("consensus refreshed, but no guard link yet: {e}");
+        }
         Ok(())
     }
 
@@ -238,7 +259,7 @@ impl Tor {
         turn: &mut DirTurn,
     ) -> Result<()> {
         if self.inner.borrow().certs.is_empty() {
-            let certs = fetch_certs(circ, turn.inflater.as_mut()).await?;
+            let certs = fetch_certs(circ, turn).await?;
             self.inner.borrow_mut().certs = Rc::new(certs);
         }
         let mut scratch = self
@@ -256,7 +277,7 @@ impl Tor {
                 // An authority rotated its signing key: fetch certificates again, once.
                 Err(Error::Proto("too few authority signatures on consensus")) if attempt == 0 => {
                     attempt += 1;
-                    match fetch_certs(circ, turn.inflater.as_mut()).await {
+                    match fetch_certs(circ, turn).await {
                         Ok(certs) => self.inner.borrow_mut().certs = Rc::new(certs),
                         Err(e) => break Err(e),
                     }
@@ -406,5 +427,34 @@ impl Tor {
             all.push(g);
         }
         netdir.pick(&all)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Out of memory for a link, the guard candidates are not tried one after another: the
+    /// first refusal ends it, and no other guard is contacted.
+    #[test]
+    fn a_link_without_memory_tries_no_other_guard() {
+        let tor = Tor::new(Box::<crate::netdir::MemScratch>::default(), [1; 32]);
+        let guard = |port: u16| RelayInfo {
+            rsa_id: [port as u8; 20],
+            ed_id: None,
+            ntor_key: [0; 32],
+            addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+        };
+        tor.inner.borrow_mut().netdir = Some(Rc::new(NetDir {
+            meta: ConsensusMeta::default(),
+            guards: vec![guard(1), guard(2), guard(3)],
+            pool: Vec::new(),
+            hsdirs: 0,
+            fetched: Instant::now(),
+            wire_bytes: 0,
+            consensus_bytes: 0,
+        }));
+        let _limit = crate::util::fail_allocations_above(4096);
+        assert_eq!(tor.ensure_guard().err(), Some(crate::util::OUT_OF_MEMORY));
     }
 }

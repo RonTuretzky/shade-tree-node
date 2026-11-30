@@ -435,7 +435,10 @@ pub fn sntp_wait_synced(sntp: &EspSntp<'static>, timeout: Duration) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 const CONSOLE_STACK: usize = 6144;
-const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | heap-blocks | hog <KB> [<piece KB>] | reboot | help";
+#[cfg(not(feature = "diag"))]
+const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | reboot | help";
+#[cfg(feature = "diag")]
+const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | reboot | help | diagnostics: heap-blocks | hog <KB> [<piece KB>] | publish | link-drop";
 
 /// The operator's drain switch (`drain on` / `drain off`), read by the node loop. Not stored:
 /// a reboot clears it.
@@ -452,7 +455,17 @@ pub const REFRESH_DEFLATE: u8 = 2;
 pub const REFRESH_IDENTITY: u8 = 3;
 
 /// Heap held by `hog`, to see how the node copes when memory is short; `hog 0` gives it back.
+#[cfg(feature = "diag")]
 static HOG: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+
+/// Diagnostics for the node loop: publish the descriptor again now (`publish`), drop the
+/// link to the guard so it is rebuilt (`link-drop`).
+#[cfg(feature = "diag")]
+pub static DIAG_PUBLISH: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "diag")]
+pub static DIAG_LINK_DROP: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// Node settings the console may store (see `node.rs` for what each means). Values take effect
 /// at the next boot.
@@ -659,6 +672,25 @@ fn console_command(command: &str, nvs: &EspDefaultNvsPartition) -> Result<()> {
                 stack_high_water()
             );
         }
+        #[cfg(feature = "diag")]
+        "publish" => {
+            DIAG_PUBLISH.store(true, core::sync::atomic::Ordering::Relaxed);
+            println!(
+                "CONSOLE ok cmd=publish free={} largest={}",
+                heap_free(),
+                heap_largest()
+            );
+        }
+        #[cfg(feature = "diag")]
+        "link-drop" => {
+            DIAG_LINK_DROP.store(true, core::sync::atomic::Ordering::Relaxed);
+            println!(
+                "CONSOLE ok cmd=link-drop free={} largest={}",
+                heap_free(),
+                heap_largest()
+            );
+        }
+        #[cfg(feature = "diag")]
         "hog" => {
             let usage = "usage: hog <KB> [<piece KB>] (hog 0 gives it back)";
             let kb: usize = words
@@ -696,6 +728,7 @@ fn console_command(command: &str, nvs: &EspDefaultNvsPartition) -> Result<()> {
                 heap_largest()
             );
         }
+        #[cfg(feature = "diag")]
         "heap-blocks" => heap_blocks()?,
         "heap-regions" => {
             // ESP-IDF's own summary: per region, its size, free bytes, largest free block and
@@ -715,6 +748,7 @@ fn console_command(command: &str, nvs: &EspDefaultNvsPartition) -> Result<()> {
 }
 
 /// One heap block as `heap-blocks` records it (blocks come in address order).
+#[cfg(feature = "diag")]
 #[derive(Clone, Copy)]
 struct Block {
     region: isize,
@@ -727,6 +761,7 @@ struct Block {
 /// `u<count>:<bytes>` / `f<count>:<bytes>`, in address order. Shows which allocations split
 /// the free space. The walk holds the heap lock, so it only writes into a buffer reserved
 /// before it starts.
+#[cfg(feature = "diag")]
 fn heap_blocks() -> Result<()> {
     unsafe extern "C" fn record(
         heap: sys::walker_heap_into_t,

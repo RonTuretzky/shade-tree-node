@@ -74,6 +74,12 @@ pub fn b64_fixed<const N: usize>(input: &str) -> Result<[u8; N], Error> {
 
 pub fn b64_encode(data: &[u8], pad: bool) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    b64_encode_into(data, pad, &mut out);
+    out
+}
+
+/// [`b64_encode`] appending to `out`.
+fn b64_encode_into(data: &[u8], pad: bool, out: &mut String) {
     for chunk in data.chunks(3) {
         let b = [
             chunk[0],
@@ -94,16 +100,23 @@ pub fn b64_encode(data: &[u8], pad: bool) -> String {
             out.push('=');
         }
     }
-    out
 }
 
-/// Base64 broken into 64-character lines, each ending in `\n` (the PEM-like body Tor uses).
-pub fn b64_lines(data: &[u8], out: &mut String) {
-    let encoded = b64_encode(data, true);
-    for line in encoded.as_bytes().chunks(64) {
-        out.push_str(core::str::from_utf8(line).unwrap_or(""));
+/// Base64 broken into 64-character lines, each ending in `\n` (the PEM-like body Tor uses),
+/// appended to `out`. Encoded straight into `out`, 48 bytes to a line, after growing it
+/// fallibly: encoding the whole of a descriptor's 10 KB layer into a string of its own first
+/// was a 13.4 KB allocation that could abort a publish when memory was short.
+pub fn b64_lines(data: &[u8], out: &mut String) -> Result<(), Error> {
+    let lines = data.len().div_ceil(48);
+    let mut bytes = core::mem::take(out).into_bytes();
+    let reserved = try_reserve(&mut bytes, data.len().div_ceil(3) * 4 + lines);
+    *out = String::from_utf8(bytes).unwrap_or_default();
+    reserved?;
+    for line in data.chunks(48) {
+        b64_encode_into(line, true, out);
         out.push('\n');
     }
+    Ok(())
 }
 
 const B32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
@@ -208,6 +221,102 @@ pub fn parse_datetime(date: &str, time: &str) -> Result<u64, Error> {
     u64::try_from(secs).map_err(|_| bad())
 }
 
+// ---------------------------------------------------------------------------------------------
+// Fallible allocation
+
+/// What an allocation that could not be had returns (see [`try_reserve`]).
+pub const OUT_OF_MEMORY: Error = Error::Unavailable("out of memory");
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_ABOVE: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// For tests: allocations through this module larger than `bytes` fail, until the returned
+/// guard is dropped. The host's allocator never says no, so this is how the refusal paths
+/// get exercised.
+#[cfg(test)]
+pub(crate) fn fail_allocations_above(bytes: usize) -> impl Drop {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FAIL_ABOVE.with(|f| f.set(usize::MAX));
+        }
+    }
+    FAIL_ABOVE.with(|f| f.set(bytes));
+    Restore
+}
+
+pub(crate) fn refused(bytes: usize) -> bool {
+    #[cfg(test)]
+    {
+        bytes > FAIL_ABOVE.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        let _ = bytes;
+        false
+    }
+}
+
+/// Make room for `additional` more elements in `v` (exactly that many), or return
+/// [`OUT_OF_MEMORY`] instead of aborting the program. On the device an allocation that fails
+/// restarts the node; every buffer of a few kilobytes or more on the refresh, publish and
+/// link paths goes through here. Unlike a check of the free-heap gauge followed by an
+/// allocation, nothing another task allocates in between can turn this into an abort.
+pub fn try_reserve_exact<T>(v: &mut Vec<T>, additional: usize) -> Result<(), Error> {
+    let wanted = v.len().saturating_add(additional);
+    if wanted > v.capacity() && refused(wanted.saturating_mul(core::mem::size_of::<T>())) {
+        return Err(OUT_OF_MEMORY);
+    }
+    v.try_reserve_exact(additional).map_err(|_| OUT_OF_MEMORY)
+}
+
+/// [`try_reserve_exact`], growing by the usual amortized steps.
+pub fn try_reserve<T>(v: &mut Vec<T>, additional: usize) -> Result<(), Error> {
+    let wanted = v.len().saturating_add(additional);
+    if wanted > v.capacity() && refused(wanted.saturating_mul(core::mem::size_of::<T>())) {
+        return Err(OUT_OF_MEMORY);
+    }
+    v.try_reserve(additional).map_err(|_| OUT_OF_MEMORY)
+}
+
+/// [`try_reserve`] for a deque.
+pub fn try_reserve_deque<T>(
+    v: &mut std::collections::VecDeque<T>,
+    additional: usize,
+) -> Result<(), Error> {
+    let wanted = v.len().saturating_add(additional);
+    if wanted > v.capacity() && refused(wanted.saturating_mul(core::mem::size_of::<T>())) {
+        return Err(OUT_OF_MEMORY);
+    }
+    v.try_reserve(additional).map_err(|_| OUT_OF_MEMORY)
+}
+
+/// [`try_reserve_exact`] for a deque.
+pub fn try_reserve_exact_deque<T>(
+    v: &mut std::collections::VecDeque<T>,
+    additional: usize,
+) -> Result<(), Error> {
+    let wanted = v.len().saturating_add(additional);
+    if wanted > v.capacity() && refused(wanted.saturating_mul(core::mem::size_of::<T>())) {
+        return Err(OUT_OF_MEMORY);
+    }
+    v.try_reserve_exact(additional).map_err(|_| OUT_OF_MEMORY)
+}
+
+/// An empty vector with room for `capacity` elements, or [`OUT_OF_MEMORY`].
+pub fn try_vec<T>(capacity: usize) -> Result<Vec<T>, Error> {
+    let mut v = Vec::new();
+    try_reserve_exact(&mut v, capacity)?;
+    Ok(v)
+}
+
+/// An empty string with room for `capacity` bytes, or [`OUT_OF_MEMORY`].
+pub fn try_string(capacity: usize) -> Result<String, Error> {
+    Ok(String::from_utf8(try_vec(capacity)?).unwrap_or_default())
+}
+
 /// Splits a byte stream into lines without holding more than one line in memory.
 ///
 /// Lines longer than the cap are truncated (the rest of the line is dropped); callers that
@@ -216,15 +325,25 @@ pub struct LineSplitter {
     buf: Vec<u8>,
     cap: usize,
     overflow: bool,
+    /// The line buffer could not grow; the caller fails the document (see
+    /// [`LineSplitter::out_of_memory`]).
+    oom: bool,
 }
 
 impl LineSplitter {
     pub fn new(cap: usize) -> Self {
         Self {
-            buf: Vec::with_capacity(256),
+            buf: Vec::new(),
             cap,
             overflow: false,
+            oom: false,
         }
+    }
+
+    /// Whether the line buffer failed to grow at some point. The lines fed since were cut
+    /// short, so the document cannot be trusted to have parsed.
+    pub fn out_of_memory(&self) -> bool {
+        self.oom
     }
 
     /// Feed bytes; `on_line` gets each complete line without its `\n`.
@@ -267,13 +386,62 @@ impl LineSplitter {
         if data.len() > room {
             self.overflow = true;
         }
-        self.buf.extend_from_slice(&data[..data.len().min(room)]);
+        let take = data.len().min(room);
+        if try_reserve(&mut self.buf, take).is_err() {
+            self.oom = true;
+            return;
+        }
+        self.buf.extend_from_slice(&data[..take]);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An allocation refused on the way is an error, not an abort, and a line buffer that
+    /// cannot grow says so.
+    #[test]
+    fn refused_allocations_are_errors() {
+        let _limit = fail_allocations_above(1024);
+        assert_eq!(try_vec::<u8>(1025).unwrap_err(), OUT_OF_MEMORY);
+        assert_eq!(try_vec::<u8>(1024).unwrap().capacity(), 1024);
+        let mut lines = LineSplitter::new(4096);
+        let mut got = Vec::new();
+        lines
+            .feed::<()>(&[b'x'; 2000], |l| {
+                got.push(l.len());
+                Ok(())
+            })
+            .unwrap();
+        assert!(lines.out_of_memory());
+    }
+
+    /// The room for the lines is taken fallibly before anything is written.
+    #[test]
+    fn base64_lines_without_memory_are_an_error() {
+        let _limit = fail_allocations_above(512);
+        let mut out = String::new();
+        assert_eq!(b64_lines(&[7u8; 1000], &mut out), Err(OUT_OF_MEMORY));
+        assert!(out.is_empty());
+    }
+
+    /// Lines of 64 characters, the same text as the whole encoding cut up.
+    #[test]
+    fn base64_lines_are_the_encoding_cut_into_64s() {
+        for len in [0usize, 1, 47, 48, 49, 96, 1000, 10_048] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
+            let mut out = String::from("x\n");
+            b64_lines(&data, &mut out).unwrap();
+            let whole = b64_encode(&data, true);
+            let mut expected = String::from("x\n");
+            for line in whole.as_bytes().chunks(64) {
+                expected.push_str(core::str::from_utf8(line).unwrap());
+                expected.push('\n');
+            }
+            assert_eq!(out, expected, "len {len}");
+        }
+    }
 
     #[test]
     fn base64_decodes_in_place_like_into_a_new_buffer() {

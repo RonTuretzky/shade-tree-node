@@ -73,15 +73,17 @@ struct Outbox {
 const CONGESTION_REPORT: Duration = Duration::from_secs(5);
 
 impl Outbox {
-    fn new() -> Self {
-        Self {
+    fn new() -> Result<Self> {
+        let mut bytes = VecDeque::new();
+        crate::util::try_reserve_deque(&mut bytes, TLS_WRITE_BUF)?;
+        Ok(Self {
             // Room for the rest of one record, reserved now while the heap is in one piece
             // rather than on the first backlog in the middle of a transfer.
-            bytes: VecDeque::with_capacity(TLS_WRITE_BUF),
+            bytes,
             progress: Instant::now(),
             backed_up: None,
             reported: false,
-        }
+        })
     }
 
     /// Queue what the socket did not take. Grows one record (4,176 bytes) at a time: left to
@@ -93,16 +95,20 @@ impl Outbox {
     /// doubling's 50.1 KB. All of this happens only while the guard has stopped taking our
     /// bytes, and the common case (one record waiting) never grows at all. Reserving the cap
     /// up front would hold 20.9 KB more on every link for good.
-    fn push(&mut self, rest: &[u8]) {
+    fn push(&mut self, rest: &[u8]) -> Result<()> {
         let needed = self.bytes.len() + rest.len();
         if needed > self.bytes.capacity() {
             let target = needed.div_ceil(TLS_WRITE_BUF) * TLS_WRITE_BUF;
-            self.bytes.reserve_exact(target - self.bytes.len());
+            // Up to 25 KB in one block: fallibly, so a heap without one fails the write
+            // (and with it the link) instead of restarting the node.
+            let grow = target - self.bytes.len();
+            crate::util::try_reserve_exact_deque(&mut self.bytes, grow)?;
         }
         if self.bytes.is_empty() && !rest.is_empty() {
             self.backed_up = Some(Instant::now());
         }
         self.bytes.extend(rest);
+        Ok(())
     }
 
     /// Move as much as the socket takes right now.
@@ -210,7 +216,13 @@ impl embedded_io::Write for Sock {
             log::warn!("link outbox full ({} bytes queued)", outbox.bytes.len());
             return Err(std::io::ErrorKind::OutOfMemory.into());
         }
-        outbox.push(rest);
+        if outbox.push(rest).is_err() {
+            log::warn!(
+                "link outbox could not grow ({} bytes queued)",
+                outbox.bytes.len()
+            );
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        }
         Ok(buf.len())
     }
 
@@ -262,19 +274,25 @@ impl CellParser {
         Ok(n + 3 + len - have)
     }
 
-    fn push(&mut self, data: &[u8]) {
+    /// Add bytes to the cell under assembly; a variable cell can reach 8 KB, so its buffer
+    /// grows fallibly.
+    fn push(&mut self, data: &[u8]) -> Result<()> {
+        crate::util::try_reserve(&mut self.carry, data.len())?;
         self.carry.extend_from_slice(data);
+        Ok(())
     }
 
-    /// Take the completed cell out. Only valid when `wanted()` is zero.
-    fn take(&mut self) -> Incoming {
+    /// Take the completed cell out. Only valid when `wanted()` is zero. A variable cell's
+    /// body is the assembly buffer itself, its header removed in place, so no second copy of
+    /// up to 8 KB is made; the next cell gets a new cell-sized buffer.
+    fn take(&mut self) -> Result<Incoming> {
         let n = self.circ_id_len;
         let command = self.carry[n];
         let out = if cmd::is_variable(command) {
-            Incoming::Variable {
-                cmd: command,
-                body: self.carry[n + 3..].to_vec(),
-            }
+            let fresh = crate::util::try_vec(CELL_LEN)?;
+            let mut body = core::mem::replace(&mut self.carry, fresh);
+            body.drain(..n + 3);
+            return Ok(Incoming::Variable { cmd: command, body });
         } else {
             let circ_id = if n == 4 {
                 u32::from_be_bytes(self.carry[..4].try_into().unwrap())
@@ -287,7 +305,7 @@ impl CellParser {
             Incoming::Fixed(cell)
         };
         self.carry.clear();
-        out
+        Ok(out)
     }
 }
 
@@ -315,13 +333,21 @@ impl Link {
     /// Connect, run the TLS handshake and the link handshake. Blocks for up to `timeout`
     /// on the TCP connect and a few seconds on the handshakes.
     pub fn connect(peer: SocketAddrV4, timeout: Duration) -> Result<Self> {
+        // 16.6 KB and 4.2 KB, allocated fallibly and before connecting: a link that cannot
+        // have them is a failed attempt, which every caller already retries, not a restart,
+        // and no relay sees a connection that was never going to be used.
+        let mut read_buf = crate::util::try_vec(TLS_READ_BUF)?;
+        read_buf.resize(TLS_READ_BUF, 0);
+        let mut read_buf = read_buf.into_boxed_slice();
+        let mut write_buf = crate::util::try_vec(TLS_WRITE_BUF)?;
+        write_buf.resize(TLS_WRITE_BUF, 0);
+        let mut write_buf = write_buf.into_boxed_slice();
+        let outbox = Rc::new(RefCell::new(Outbox::new()?));
         let stream = TcpStream::connect_timeout(&SocketAddr::V4(peer), timeout)?;
         stream.set_nodelay(true).ok();
         stream.set_nonblocking(true)?;
         let stream = Rc::new(stream);
 
-        let mut read_buf = vec![0u8; TLS_READ_BUF].into_boxed_slice();
-        let mut write_buf = vec![0u8; TLS_WRITE_BUF].into_boxed_slice();
         // SAFETY: the boxes are owned by the returned `Link`, are never moved out of or
         // reallocated, and outlive `tls`, which is declared first and so dropped first.
         let (read_ref, write_ref): (&'static mut [u8], &'static mut [u8]) = unsafe {
@@ -330,7 +356,6 @@ impl Link {
                 core::slice::from_raw_parts_mut(write_buf.as_mut_ptr(), write_buf.len()),
             )
         };
-        let outbox = Rc::new(RefCell::new(Outbox::new()));
         let sock = Sock {
             stream: stream.clone(),
             outbox: outbox.clone(),
@@ -515,7 +540,7 @@ impl Link {
         loop {
             let wanted = self.parser.wanted()?;
             if wanted == 0 {
-                return Ok(Some(self.parser.take()));
+                return self.parser.take().map(Some);
             }
             if !block && !self.buffered && !self.readable()? {
                 return Ok(None);
@@ -526,7 +551,7 @@ impl Link {
             })?;
             let chunk = buffer.pop(wanted);
             self.buffered = !buffer.is_empty();
-            self.parser.push(chunk);
+            self.parser.push(chunk)?;
             self.last_rx = Instant::now();
         }
     }
@@ -559,7 +584,7 @@ mod tests {
         near.set_nonblocking(true).unwrap();
         let sock = Sock {
             stream: Rc::new(near),
-            outbox: Rc::new(RefCell::new(Outbox::new())),
+            outbox: Rc::new(RefCell::new(Outbox::new().unwrap())),
         };
         (sock, far)
     }
@@ -632,15 +657,31 @@ mod tests {
         assert!(got == sent, "bytes reordered or corrupted");
     }
 
+    /// An outbox or a cell under assembly that cannot grow is an error for the link, which
+    /// is dropped and rebuilt, not an abort.
+    #[test]
+    fn link_buffers_that_cannot_grow_are_errors() {
+        let mut outbox = Outbox::new().unwrap();
+        outbox.push(&[0u8; TLS_WRITE_BUF]).unwrap();
+        {
+            let _limit = crate::util::fail_allocations_above(TLS_WRITE_BUF);
+            assert!(outbox.push(&[0u8; 100]).is_err());
+            assert!(Outbox::new().is_ok(), "one record still fits");
+        }
+        let _limit = crate::util::fail_allocations_above(1024);
+        let mut parser = CellParser::new();
+        assert!(parser.push(&[0u8; 2000]).is_err());
+    }
+
     /// A link backed up for more than five seconds is reported once per stretch, with what
     /// is queued and how long the socket has taken nothing; once the outbox empties, the next
     /// stretch is reported again.
     #[test]
     fn a_long_backlog_is_reported_once_per_stretch() {
-        let mut outbox = Outbox::new();
+        let mut outbox = Outbox::new().unwrap();
         let t0 = Instant::now();
         assert_eq!(outbox.congestion_report(t0), None, "nothing waiting");
-        outbox.push(&[7u8; 100]);
+        outbox.push(&[7u8; 100]).unwrap();
         let since = outbox.backed_up.expect("backed up from the first byte");
         outbox.progress = since;
         assert_eq!(
@@ -657,7 +698,7 @@ mod tests {
             ))
         );
         // More bytes and more time in the same stretch: not again.
-        outbox.push(&[7u8; 100]);
+        outbox.push(&[7u8; 100]).unwrap();
         assert_eq!(outbox.backed_up, Some(since), "the stretch did not restart");
         assert_eq!(
             outbox.congestion_report(since + Duration::from_secs(60)),
@@ -671,7 +712,7 @@ mod tests {
         let mut got = [0u8; 200];
         far.read_exact(&mut got).unwrap();
         assert_eq!(outbox.backed_up, None);
-        outbox.push(&[1u8; 10]);
+        outbox.push(&[1u8; 10]).unwrap();
         let since = outbox.backed_up.unwrap();
         assert_eq!(
             outbox
@@ -727,7 +768,7 @@ mod tests {
                 loop {
                     let wanted = parser.wanted().unwrap();
                     if wanted == 0 {
-                        match parser.take() {
+                        match parser.take().unwrap() {
                             Incoming::Variable {
                                 cmd: cmd::VERSIONS, ..
                             } => {
@@ -746,7 +787,7 @@ mod tests {
                         break;
                     }
                     let take = wanted.min(piece.len());
-                    parser.push(&piece[..take]);
+                    parser.push(&piece[..take]).unwrap();
                     piece = &piece[take..];
                 }
             }

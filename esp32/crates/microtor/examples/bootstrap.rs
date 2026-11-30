@@ -33,11 +33,10 @@ fn main() {
             let circ = Circuit::create_fast(&c2, link).await?;
             // One inflater for every document.
             let mut turn = DirTurn {
-                inflater: Some(Inflater::new()),
-                background: None,
-                yield_to_tunnels: false,
+                inflater: Inflater::try_new().ok(),
+                ..Default::default()
             };
-            let certs = fetch_certs(&circ, turn.inflater.as_mut()).await?;
+            let certs = fetch_certs(&circ, &mut turn).await?;
             let mut scratch = MemScratch::default();
             let (netdir, queries) = fetch_netdir(
                 &circ,

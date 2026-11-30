@@ -26,77 +26,34 @@ use crate::platform;
 /// beacon epoch (6.4 minutes), so this is frequent enough and keeps TLS handshakes rare.
 const ROOT_POLL: Duration = Duration::from_secs(120);
 
-/// Flash sector size: the unit of erase.
-const SECTOR: usize = 4096;
 const STATUS_EVERY: Duration = Duration::from_secs(30);
 
-/// The `scratch` partition as append-only record storage. Sectors are erased one at a time
-/// as the write position reaches them, so a refresh never stalls the event loop on a
-/// megabyte-sized erase.
-struct FlashScratch {
-    partition: platform::Scratch,
-    page: Vec<u8>,
-    flushed: usize,
+/// The `scratch` partition as raw sectors for [`microtor::netdir::SectorScratch`], which
+/// erases a sector only as it reaches it and starts each refresh where the last one stopped,
+/// so the writes spread round the whole partition.
+struct FlashSectors(platform::Scratch);
+
+fn flash_error<E>(_: E) -> microtor::Error {
+    microtor::Error::Io(std::io::ErrorKind::Other)
 }
 
-impl FlashScratch {
-    fn new(partition: platform::Scratch) -> Self {
-        Self {
-            partition,
-            page: Vec::with_capacity(SECTOR),
-            flushed: 0,
-        }
+impl microtor::netdir::Sectors for FlashSectors {
+    fn size(&self) -> usize {
+        self.0.len()
     }
 
-    fn flush(&mut self) -> microtor::Result<()> {
-        if self.page.is_empty() {
-            return Ok(());
-        }
-        let full = microtor::Error::Unavailable("scratch partition is full");
-        if self.flushed + SECTOR > self.partition.len() {
-            return Err(full);
-        }
-        let failed = |_| microtor::Error::Io(std::io::ErrorKind::Other);
-        self.partition
-            .erase_range(self.flushed, SECTOR)
-            .map_err(failed)?;
-        self.partition
-            .write(self.flushed, &self.page)
-            .map_err(failed)?;
-        self.flushed += self.page.len();
-        self.page.clear();
-        Ok(())
-    }
-}
-
-impl microtor::netdir::Scratch for FlashScratch {
-    fn reset(&mut self) -> microtor::Result<()> {
-        self.page.clear();
-        self.flushed = 0;
-        Ok(())
+    fn erase_sector(&mut self, offset: usize) -> microtor::Result<()> {
+        self.0
+            .erase_range(offset, microtor::netdir::SECTOR)
+            .map_err(flash_error)
     }
 
-    fn append(&mut self, record: &[u8]) -> microtor::Result<()> {
-        // Records are 64 bytes, so a sector always fills exactly.
-        self.page.extend_from_slice(record);
-        if self.page.len() >= SECTOR {
-            self.flush()?;
-        }
-        Ok(())
+    fn write(&mut self, offset: usize, data: &[u8]) -> microtor::Result<()> {
+        self.0.write(offset, data).map_err(flash_error)
     }
 
-    fn seal(&mut self) -> microtor::Result<()> {
-        self.flush()
-    }
-
-    fn read(&mut self, offset: usize, buf: &mut [u8]) -> microtor::Result<()> {
-        self.partition
-            .read(offset, buf)
-            .map_err(|_| microtor::Error::Io(std::io::ErrorKind::Other))
-    }
-
-    fn len(&self) -> usize {
-        self.flushed + self.page.len()
+    fn read(&self, offset: usize, buf: &mut [u8]) -> microtor::Result<()> {
+        self.0.read(offset, buf).map_err(flash_error)
     }
 }
 
@@ -223,7 +180,12 @@ pub fn run(mut platform: Platform) -> Result<()> {
     let identity_seed = store.seed("id_seed")?;
     let guard_seed = store.seed("guard_seed")?;
 
-    let tor = Tor::new(Box::new(FlashScratch::new(platform.scratch)), guard_seed);
+    let tor = Tor::new(
+        Box::new(microtor::netdir::SectorScratch::new(FlashSectors(
+            platform.scratch,
+        ))),
+        guard_seed,
+    );
     let service = OnionService::new(
         tor.clone(),
         &identity_seed,
@@ -344,6 +306,16 @@ pub fn run(mut platform: Platform) -> Result<()> {
         heap_low = heap_low.min(platform::heap_free());
         // The same low-water reading for the job reports (a refresh logs the lowest it saw).
         microtor::rt::note_heap();
+        #[cfg(feature = "diag")]
+        {
+            use core::sync::atomic::Ordering::Relaxed;
+            if platform::DIAG_PUBLISH.swap(false, Relaxed) {
+                service.request_publish();
+            }
+            if platform::DIAG_LINK_DROP.swap(false, Relaxed) {
+                tor.drop_guard_link();
+            }
+        }
         let asked = platform::REFRESH.swap(
             platform::REFRESH_NONE,
             core::sync::atomic::Ordering::Relaxed,
@@ -379,7 +351,7 @@ pub fn run(mut platform: Platform) -> Result<()> {
             let stats = node.stats();
             let svc = service.stats();
             println!(
-                "STATUS uptime_s={} unix={} wifi={} intro_points={} circuits={} tunnels={} admitted={} refused={} bytes_up={} bytes_down={} verify_ms={} rendezvous={} publishes={} refreshes={} refresh_failed={} consensus_left_s={} roots={} sessions={} tickets={} draining={} heap_free={} heap_largest={} heap_low={} heap_min={} stack_free_min={}",
+                "STATUS uptime_s={} unix={} wifi={} intro_points={} circuits={} tunnels={} admitted={} refused={} bytes_up={} bytes_down={} verify_ms={} rendezvous={} publishes={} refreshes={} refresh_failed={} consensus_left_s={} consensus_bytes={} roots={} sessions={} tickets={} draining={} heap_free={} heap_largest={} heap_low={} heap_min={} stack_free_min={}",
                 started.elapsed().as_secs(),
                 now_unix(),
                 platform.wifi.is_connected() as u8,
@@ -397,6 +369,7 @@ pub fn run(mut platform: Platform) -> Result<()> {
                 svc.refresh_failures,
                 tor.netdir()
                     .map_or(0, |n| n.meta.valid_until as i64 - now_unix() as i64),
+                tor.netdir().map_or(0, |n| n.consensus_bytes),
                 node.roots().len(),
                 stats.sessions_opened,
                 stats.tickets_spent,

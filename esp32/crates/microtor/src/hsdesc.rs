@@ -7,7 +7,7 @@ use crate::crypto::{
 };
 use crate::util::{
     b32_decode, b32_encode, b64_decode, b64_decode_in_place, b64_decode_into, b64_encode,
-    b64_fixed, b64_lines,
+    b64_fixed, b64_lines, try_reserve_exact, try_string, try_vec,
 };
 use crate::{Error, Result};
 
@@ -122,10 +122,11 @@ pub fn check_cert(
     Ok((certified, signer))
 }
 
-fn push_cert(out: &mut String, cert: &[u8]) {
+fn push_cert(out: &mut String, cert: &[u8]) -> Result<()> {
     out.push_str("-----BEGIN ED25519 CERT-----\n");
-    b64_lines(cert, out);
+    b64_lines(cert, out)?;
     out.push_str("-----END ED25519 CERT-----\n");
+    Ok(())
 }
 
 fn layer_keys(
@@ -165,14 +166,17 @@ fn seal_layer(
     subcred: &[u8; 32],
     revision: u64,
     constant: &[u8],
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
+    // Salt in front and MAC behind, in the same buffer: room for both first, fallibly (the
+    // middle layer is 10 KB).
+    try_reserve_exact(&mut plaintext, 16 + 32)?;
     let salt: [u8; 16] = rand_array();
     let (key, iv, mac_key) = layer_keys(blinded, subcred, revision, &salt, constant);
     aes256_ctr_apply(&key, &iv, &mut plaintext);
     let mac = layer_mac(&mac_key, &salt, &plaintext);
     plaintext.splice(0..0, salt);
     plaintext.extend_from_slice(&mac);
-    plaintext
+    Ok(plaintext)
 }
 
 /// Check and remove one layer, in the blob's own buffer.
@@ -225,7 +229,10 @@ pub fn build_descriptor(
     let signing = EdExpanded::generate();
 
     // Inner layer: what a client needs to introduce itself.
-    let mut inner = String::with_capacity(64 + intros.len() * 720 + 48);
+    // Every buffer of a few kilobytes here is allocated fallibly: a publish that cannot have
+    // its memory is postponed (the set stays dirty and the service tries again), where an
+    // aborted allocation restarted the node.
+    let mut inner = try_string(64 + intros.len() * 720 + 48)?;
     inner.push_str("create2-formats 2\n");
     for intro in intros {
         inner.push_str("introduction-point ");
@@ -236,7 +243,7 @@ pub fn build_descriptor(
         push_cert(
             &mut inner,
             &make_cert(cert_type::HS_IP_AUTH, &intro.auth_key, &signing, now),
-        );
+        )?;
         inner.push_str("enc-key ntor ");
         inner.push_str(&b64_encode(&intro.enc_key, true));
         inner.push_str("\nenc-key-cert\n");
@@ -244,7 +251,7 @@ pub fn build_descriptor(
         push_cert(
             &mut inner,
             &make_cert(cert_type::HS_IP_ENC, &enc_as_ed, &signing, now),
-        );
+        )?;
     }
     let inner_blob = seal_layer(
         inner.into_bytes(),
@@ -252,11 +259,11 @@ pub fn build_descriptor(
         &subcred,
         revision,
         b"hsdir-encrypted-data",
-    );
+    )?;
 
     // Middle layer: client authorization (unused, so sixteen decoy entries) around the inner
     // blob, padded so its size says nothing about the number of introduction points.
-    let mut middle = String::with_capacity(SUPERENCRYPTED_PAD + 48);
+    let mut middle = try_string(SUPERENCRYPTED_PAD + 48)?;
     middle.push_str("desc-auth-type x25519\ndesc-auth-ephemeral-key ");
     middle.push_str(&b64_encode(&rand_array::<32>(), true));
     middle.push('\n');
@@ -270,11 +277,13 @@ pub fn build_descriptor(
         middle.push('\n');
     }
     middle.push_str("encrypted\n-----BEGIN MESSAGE-----\n");
-    b64_lines(&inner_blob, &mut middle);
+    b64_lines(&inner_blob, &mut middle)?;
     drop(inner_blob);
     middle.push_str("-----END MESSAGE-----");
     let mut middle = middle.into_bytes();
     let padded = middle.len().div_ceil(SUPERENCRYPTED_PAD) * SUPERENCRYPTED_PAD;
+    let grow = padded - middle.len();
+    try_reserve_exact(&mut middle, grow)?;
     middle.resize(padded, 0);
     let outer_blob = seal_layer(
         middle,
@@ -282,21 +291,21 @@ pub fn build_descriptor(
         &subcred,
         revision,
         b"hsdir-superencrypted-data",
-    );
+    )?;
 
     // The signed bytes are the prefix followed by the text, so the text is built right after
     // the prefix in one buffer.
-    let mut text = String::with_capacity(SIG_PREFIX.len() + outer_blob.len() * 4 / 3 + 1024);
+    let mut text = try_string(SIG_PREFIX.len() + outer_blob.len() * 4 / 3 + 1024)?;
     text.push_str(SIG_PREFIX);
     text.push_str("hs-descriptor 3\ndescriptor-lifetime 180\ndescriptor-signing-key-cert\n");
     push_cert(
         &mut text,
         &make_cert(cert_type::HS_DESC_SIGNING, &signing.public, blinded, now),
-    );
+    )?;
     text.push_str(&format!(
         "revision-counter {revision}\nsuperencrypted\n-----BEGIN MESSAGE-----\n"
     ));
-    b64_lines(&outer_blob, &mut text);
+    b64_lines(&outer_blob, &mut text)?;
     drop(outer_blob);
     text.push_str("-----END MESSAGE-----\n");
     let signature = signing.sign(text.as_bytes());
@@ -335,10 +344,10 @@ pub const DESCRIPTOR_MAX: usize = 16 * 1024;
 /// An empty buffer to download a descriptor into: it starts with the signature prefix, which
 /// [`parse_outer`] expects in front of the text, and has room for [`DESCRIPTOR_MAX`] bytes in
 /// one block, so filling it never reallocates (see [`append_descriptor`]).
-pub fn descriptor_buffer() -> Vec<u8> {
-    let mut buf = Vec::with_capacity(SIG_PREFIX.len() + DESCRIPTOR_MAX);
+pub fn descriptor_buffer() -> Result<Vec<u8>> {
+    let mut buf = try_vec(SIG_PREFIX.len() + DESCRIPTOR_MAX)?;
     buf.extend_from_slice(SIG_PREFIX.as_bytes());
-    buf
+    Ok(buf)
 }
 
 /// The error for a descriptor larger than [`DESCRIPTOR_MAX`].
@@ -649,6 +658,25 @@ mod tests {
             .collect()
     }
 
+    /// Building a descriptor that cannot have its 10 KB middle layer or 14.5 KB text is an
+    /// error the publish handles by trying again, not an abort; so is a fetch buffer.
+    #[test]
+    fn a_descriptor_without_memory_is_an_error() {
+        let now = 1_795_791_600;
+        let identity = EdExpanded::from_seed(&[9u8; 32]);
+        let blinded = identity.blind(20_784, 1440).unwrap();
+        for limit in [12 * 1024, 9 * 1024] {
+            let _limit = crate::util::fail_allocations_above(limit);
+            assert_eq!(
+                build_descriptor(&identity.public, &blinded, &intros(3), 1, now).err(),
+                Some(crate::util::OUT_OF_MEMORY),
+                "limit {limit}"
+            );
+            assert_eq!(descriptor_buffer().err(), Some(crate::util::OUT_OF_MEMORY));
+        }
+        assert!(build_descriptor(&identity.public, &blinded, &intros(3), 1, now).is_ok());
+    }
+
     /// A descriptor of the usual size fills the download buffer without it ever growing;
     /// one past the next padding step is refused, cleanly, before the buffer grows.
     #[test]
@@ -657,7 +685,7 @@ mod tests {
         let identity = EdExpanded::from_seed(&[9u8; 32]);
         let blinded = identity.blind(20_784, 1440).unwrap();
         let fill = |text: &str| {
-            let mut buf = descriptor_buffer();
+            let mut buf = descriptor_buffer().unwrap();
             let capacity = buf.capacity();
             let mut result = Ok(());
             for chunk in text.as_bytes().chunks(498) {

@@ -29,7 +29,9 @@ const INTRO_CACHE: Duration = Duration::from_secs(40 * 60);
 pub struct ElderRoute {
     known: Option<(Vec<IntroInfo>, [u8; 32], std::time::Instant)>,
 }
-const REPLY_LIMIT: usize = 16 * 1024;
+/// The largest announce reply read: an Elder answers with one small flat object (a few hundred
+/// bytes with its headers), and the buffer grows fallibly up to this.
+const REPLY_LIMIT: usize = 4 * 1024;
 /// Deepest nesting accepted in an Elder's reply (a flat object: `ok`, `staked`, `ttl`, an
 /// error message).
 const MAX_REPLY_DEPTH: usize = 8;
@@ -162,10 +164,11 @@ impl Node {
             if n == 0 {
                 break;
             }
-            reply.extend_from_slice(&buf[..n]);
-            if reply.len() > REPLY_LIMIT {
+            if reply.len() + n > REPLY_LIMIT {
                 return Err(microtor::Error::Parse("announce reply too large"));
             }
+            microtor::util::try_reserve(&mut reply, n)?;
+            reply.extend_from_slice(&buf[..n]);
         }
         let split = reply
             .windows(4)

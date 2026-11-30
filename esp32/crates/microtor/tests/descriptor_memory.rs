@@ -57,7 +57,7 @@ fn checking_a_descriptor_needs_little_beyond_the_download() {
     // What the fetch does: a buffer, filled from the directory, then checked and opened.
     let before = LIVE.load(Relaxed);
     PEAK.store(before, Relaxed);
-    let mut buf = descriptor_buffer();
+    let mut buf = descriptor_buffer().unwrap();
     buf.extend_from_slice(text.as_bytes());
     let downloaded = buf.capacity();
     let outer = parse_outer(buf, &blinded.public, now).unwrap();

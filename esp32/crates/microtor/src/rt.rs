@@ -576,6 +576,159 @@ pub fn tunnel_traffic_within(window: Duration) -> bool {
         .is_some_and(|at| at.elapsed() < window)
 }
 
+/// Tunnels moving at least this much in [`BULK_SECONDS`] carry traffic a refresh gives way
+/// to: 3 KB/s. One rule for waiting before a refresh, waiting between its documents and
+/// stopping its consensus download. A directory download beside a transfer held the transfer
+/// to about 6 KB/s on the board, so a threshold above that (8 KB/s, the first try) never saw a
+/// transfer that started mid-consensus, and the client gave up at 180 s; two thresholds
+/// either side of it made a refresh start and stop at once for traffic between them. A
+/// keep-alive or a small page (a few kilobytes in all) stays below this.
+pub const BULK_BYTES: usize = 12 * 1024;
+pub const BULK_SECONDS: u64 = 4;
+
+/// Bytes tunnels moved per second over the last [`BULK_SECONDS`], and when they last added
+/// up to [`BULK_BYTES`]. Clock-injected (milliseconds) so it can be tested.
+#[derive(Debug, Default)]
+struct Meter {
+    buckets: [(u64, usize); BULK_SECONDS as usize],
+    last_bulk: Option<u64>,
+}
+
+impl Meter {
+    const fn new() -> Self {
+        Self {
+            buckets: [(0, 0); BULK_SECONDS as usize],
+            last_bulk: None,
+        }
+    }
+
+    fn add(&mut self, now_ms: u64, n: usize) {
+        let second = now_ms / 1000;
+        let slot = &mut self.buckets[(second % BULK_SECONDS) as usize];
+        if slot.0 != second {
+            *slot = (second, 0);
+        }
+        slot.1 += n;
+        if self.total(now_ms) >= BULK_BYTES {
+            self.last_bulk = Some(now_ms);
+        }
+    }
+
+    fn total(&self, now_ms: u64) -> usize {
+        let second = now_ms / 1000;
+        self.buckets
+            .iter()
+            .filter(|(s, _)| *s + BULK_SECONDS > second && *s <= second)
+            .map(|(_, n)| n)
+            .sum()
+    }
+
+    fn bulk_within(&self, now_ms: u64, window: Duration) -> bool {
+        self.last_bulk
+            .is_some_and(|at| now_ms.saturating_sub(at) < window.as_millis() as u64)
+    }
+}
+
+static METER: std::sync::Mutex<Meter> = std::sync::Mutex::new(Meter::new());
+
+fn mono_ms() -> u64 {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// A tunnel moved `n` bytes (either way). One lock; tunnels call it per chunk they move.
+pub fn note_tunnel_bytes(n: usize) {
+    METER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .add(mono_ms(), n);
+}
+
+/// How long ago tunnels last carried bulk traffic (see [`BULK_BYTES`]), if they have.
+pub fn tunnels_last_bulk() -> Option<Duration> {
+    #[cfg(test)]
+    if let Some(bulk) = TEST_BULK.with(Cell::get) {
+        return bulk.then_some(Duration::ZERO);
+    }
+    let now = mono_ms();
+    METER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .last_bulk
+        .map(|at| Duration::from_millis(now.saturating_sub(at)))
+}
+
+/// Whether tunnels carried bulk traffic (see [`BULK_BYTES`]) within `window`.
+pub fn tunnels_bulk_within(window: Duration) -> bool {
+    #[cfg(test)]
+    if let Some(bulk) = TEST_BULK.with(Cell::get) {
+        return bulk;
+    }
+    METER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .bulk_within(mono_ms(), window)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BULK: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// For tests: [`tunnels_bulk_within`] answers `bulk` on this thread until the guard drops.
+#[cfg(test)]
+pub(crate) fn set_test_bulk(bulk: bool) -> impl Drop {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_BULK.with(|b| b.set(None));
+        }
+    }
+    TEST_BULK.with(|b| b.set(Some(bulk)));
+    Restore
+}
+
+static MEMORY_WANTED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// A job could not have the memory it needs right now and is trying again (a proof check
+/// whose 32 KB stack would not allocate). Any thread may call it.
+pub fn note_memory_wanted() {
+    *MEMORY_WANTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+}
+
+/// Whether some job said within `window` that it could not have its memory (see
+/// [`note_memory_wanted`]). A refresh lets its inflater go and waits while this holds.
+pub fn memory_wanted_within(window: Duration) -> bool {
+    #[cfg(test)]
+    if let Some(wanted) = TEST_MEMORY_WANTED.with(Cell::get) {
+        return wanted;
+    }
+    MEMORY_WANTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some_and(|at| at.elapsed() < window)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_MEMORY_WANTED: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// For tests: [`memory_wanted_within`] answers `wanted` on this thread until the guard drops.
+#[cfg(test)]
+pub(crate) fn set_test_memory_wanted(wanted: bool) -> impl Drop {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_MEMORY_WANTED.with(|b| b.set(None));
+        }
+    }
+    TEST_MEMORY_WANTED.with(|b| b.set(Some(wanted)));
+    Restore
+}
+
 static FREE_HEAP: std::sync::OnceLock<fn() -> usize> = std::sync::OnceLock::new();
 
 /// Install the platform's free-heap gauge. Without one (a desktop) memory is never short and
@@ -593,30 +746,41 @@ pub fn set_largest_free(gauge: fn() -> usize) {
     let _ = LARGEST_FREE.set(gauge);
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_GAUGES: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+}
+
+/// For tests: the gauges read `free` and `largest` on this thread until the guard is
+/// dropped. A desktop has no gauges, so without this no refusal path would run in a test.
+#[cfg(test)]
+pub(crate) fn set_test_gauges(free: usize, largest: usize) -> impl Drop {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_GAUGES.with(|g| g.set(None));
+        }
+    }
+    TEST_GAUGES.with(|g| g.set(Some((free, largest))));
+    Restore
+}
+
 /// Free heap in bytes, or `None` without a gauge (a desktop).
 pub fn free_heap() -> Option<usize> {
+    #[cfg(test)]
+    if let Some((free, _)) = TEST_GAUGES.with(Cell::get) {
+        return Some(free);
+    }
     FREE_HEAP.get().map(|gauge| gauge())
 }
 
 /// The largest block one allocation can get right now, or `None` without a gauge.
 pub fn largest_free() -> Option<usize> {
-    LARGEST_FREE.get().map(|gauge| gauge())
-}
-
-/// Run `alloc` only if a block of `need` bytes is free right now; `None` otherwise. For an
-/// allocation large enough that failing it would restart the device: the check and the
-/// allocation run in one go, with no await between them, so no other task on the loop can
-/// take the block in between. (Other FreeRTOS tasks, the Wi-Fi driver's for one, still can;
-/// callers ask for a few kilobytes more than they take.) Without a gauge it always runs.
-pub fn alloc_if_room<T>(need: usize, alloc: impl FnOnce() -> T) -> Option<T> {
-    alloc_if(largest_free(), need, alloc)
-}
-
-fn alloc_if<T>(largest: Option<usize>, need: usize, alloc: impl FnOnce() -> T) -> Option<T> {
-    match largest {
-        Some(largest) if largest < need => None,
-        _ => Some(alloc()),
+    #[cfg(test)]
+    if let Some((_, largest)) = TEST_GAUGES.with(Cell::get) {
+        return Some(largest);
     }
+    LARGEST_FREE.get().map(|gauge| gauge())
 }
 
 thread_local! {
@@ -984,24 +1148,37 @@ mod tests {
         assert_eq!(tunnels_now().len(), before);
     }
 
-    /// A large allocation runs only when the gauge shows a block that large, and the
-    /// decision and the allocation are one step (nothing to await between them).
+    /// A transfer counts once 12 KB have moved within 4 s, a download held to 6 KB/s by a
+    /// consensus beside it included; a keep-alive or a small page fetched once a minute does
+    /// not, and neither does traffic long past.
     #[test]
-    fn a_large_allocation_waits_for_a_block_that_large() {
-        let calls = Cell::new(0);
-        let alloc = || {
-            calls.set(calls.get() + 1);
-            vec![0u8; 16]
-        };
-        assert_eq!(alloc_if(Some(45_055), 45_056, alloc), None);
-        assert_eq!(calls.get(), 0, "allocated without the room");
-        assert_eq!(
-            alloc_if(Some(45_056), 45_056, alloc).map(|v| v.len()),
-            Some(16)
-        );
-        // No gauge (a desktop): memory is never short.
-        assert!(alloc_if(None, usize::MAX, alloc).is_some());
-        assert_eq!(calls.get(), 2);
+    fn only_traffic_worth_protecting_counts() {
+        let mut m = Meter::new();
+        let window = Duration::from_secs(10);
+        // A small page (6 KB over two seconds) and keep-alives every few seconds: never.
+        m.add(1_000, 4_000);
+        m.add(2_000, 2_000);
+        for t in (3_000..60_000).step_by(5_000) {
+            m.add(t, 100);
+        }
+        assert!(!m.bulk_within(60_000, window));
+        // A download held to 6 KB/s: 1.5 KB every quarter second, seen within 3 s.
+        let mut t = 61_000;
+        while !m.bulk_within(t, window) {
+            m.add(t, 1_500);
+            t += 250;
+            assert!(t < 64_000, "not seen within 3 s");
+        }
+        // Ten seconds after it stopped, no longer.
+        let last = t - 250;
+        assert!(m.bulk_within(last + 9_999, window));
+        assert!(!m.bulk_within(last + 10_000, window));
+        // Old buckets do not add to new ones: 10 KB at 72 s and 10 KB at 77 s.
+        let mut m = Meter::new();
+        m.add(72_000, 10 * 1024);
+        m.add(77_000, 10 * 1024);
+        assert!(!m.bulk_within(77_000, window));
+        assert_eq!(m.total(77_000), 10 * 1024);
     }
 
     #[test]

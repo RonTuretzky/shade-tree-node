@@ -17,6 +17,10 @@ harness = false # no built-in test harness on the device
 
 [features]
 default = []
+# Test-only console commands for provoking memory shortage and looking at the heap's layout
+# (`hog`, `heap-blocks`, `publish`, `link-drop`). Not for a node left serving: `hog` holds
+# memory until told otherwise, and `heap-blocks` formats with ordinary allocations.
+diag = []
 # On-device platform + Groth16 RLN verifier benchmarks (src/bench.rs), run before the node
 # starts: `cargo build --release --features bench`.
 bench = [

@@ -86,36 +86,46 @@ benchmarks of the verifier.
   included), an announce to an Elder and an HTTPS request each hold tens of kilobytes for
   seconds. One runs at a time; a proof check does not queue behind them. Before this, a
   chain poll that landed in the middle of the uploads ran the heap out during boot.
-- **The hourly consensus refresh fits beside a serving node** (`hs::OnionService::refresh`).
-  A new inflater for every document (43 KB in one block, for the consensus and each of the
-  fifty-odd microdescriptor batches) is what restarted the node at its first hourly refresh,
-  77 minutes into serving. Between the consensus and the first batch, small allocations
-  took the block the consensus's inflater had freed (`memory allocation of 43280 bytes
-  failed`). Now one inflater serves a whole refresh. It is taken only after any proof check
-  has finished, and only if the largest free block holds it with 4 KB to spare, checked and
-  allocated in one step. Even so, a compressed refresh took 86 KB of the 108 KB a serving
-  node has free at idle. A client that arrived during one found the heap empty and the node
-  restarted. So a refresh is compressed only with 126 KB free, which on this board means
-  only the boot refresh. The hourly one fetches uncompressed: 5.5 MB instead of 1.35 MB
-  through a guard whose directory answers arrive at about 26 to 30 KB/s, 200 to 240 s
-  instead of 65 to 85 s, and about 40 KB of heap at its peak (more when a chain read runs
-  in a gap). A 43 KB block is not something a
-  serving node can count on anyway: after a download the largest one stayed at 43 to
-  45 KB for half an hour. Directory cells and a download's cells share the one link to the
-  guard, and the client's SENDMEs wait behind the directory's. A download that started
-  while an uncompressed consensus was arriving moved 6 KB/s until it was in, so the hourly
-  refresh waits until no tunnel has moved data for 10 s. It stops the consensus download
-  when one starts and waits between microdescriptor batches, giving way for half an hour at
-  most before going ahead. Between documents it lets a waiting chain read take the
-  background slot, because the accepted roots go stale after 300 s without one. Every
-  document checks for 24 KB free and a 12 KB block before it allocates. A refresh that
-  cannot have them, or that fails for any other reason, is retried after 2 s, doubling to
-  2 minutes. Meanwhile descriptors are still published with the consensus in hand, which
-  stays valid for three hours from its start. A refresh comes round once the consensus is
-  past `fresh-until` and either a publish is due or the consensus in hand is 75 minutes old.
-  Before, only a due publish triggered it, and every change of introduction points
-  publishes and resets that clock; they changed 54 minutes apart on the board, so the
-  refresh could be put off indefinitely. The console's `refresh` starts one now.
+- **The consensus refresh fits beside a serving node** (`hs::OnionService::refresh`).
+  - *When.* As Tor clients do (dir-spec 5.1): at a random time between 105 and 170 minutes
+    after the consensus's `valid-after`, when the caches have a newer one and well before it
+    expires; about 13.6 refreshes a day. A consensus that is not newer than the one in hand is
+    refused at its header, before the rest is downloaded.
+  - *What it costs.* The consensus comes uncompressed: 3.3 MB, about two minutes through this
+    guard. Inflating it needs a 32 KB window, and that inflater (43 KB in one block) is more
+    than a serving node can count on: a compressed refresh took 86 KB of the 108 KB free at
+    idle, and a client that arrived during one restarted the node. Only the boot refresh,
+    with 126 KB or more free, is compressed. Everything else comes compressed through a
+    12.5 KB inflater with a 2 KB window, the window Tor's caches use for certificates and
+    microdescriptors (49 caches surveyed; an answer with a larger window is fetched again
+    uncompressed): 0.55 MB instead of 2.2 MB. On the board a serving node's refresh is 3.9 MB
+    on the wire and takes 160 to 175 s (5.5 MB and 205 to 260 s with everything
+    uncompressed); the boot refresh, compressed, 1.35 MB in 25 to 61 s.
+  - *Memory.* Every document checks for 24 KB free and a 12 KB block first, and every buffer
+    of a few kilobytes on the refresh, publish and link paths is allocated fallibly
+    (`util::try_reserve`): a refresh, a publish or a link that cannot have its memory fails
+    and is tried again, where an aborted allocation restarted the node. The first hourly
+    refresh used to restart it, 77 minutes into serving, for want of a second 43 KB block.
+  - *Tunnels first.* Directory cells and a download's cells share the one link to the
+    guard, and the client's SENDMEs wait behind the directory's: a download that started
+    while an uncompressed consensus was arriving moved 6 KB/s until it was in. So a refresh
+    gives way to tunnels moving 3 KB/s or more (12 KB in 4 s; a keep-alive or a small page
+    does not count; the rate had to be under that 6 KB/s, or a transfer held back by the
+    consensus would never be seen). It waits for them before it starts, stops the consensus
+    download when one starts, waits between documents, and backs off a minute, doubling,
+    after each stop. After three stops, or 30 minutes after it came due (and at the latest
+    10 minutes before the consensus in hand expires), it goes ahead without stopping. It also
+    lets its inflaters go and waits while a proof check cannot have its 32 KB stack (one
+    waited 8 s on the board). An uncompressed refresh never takes the background slot, so
+    chain reads keep their two-minute cadence (accepted roots go stale after 300 s without
+    one).
+  - *Failures.* A refresh has 15 minutes in all (8 for the consensus). A failure is retried
+    after a minute, doubling to 30; a consensus over the 6 MB this device takes (3.4 MB in
+    November 2026; `consensus_bytes` in the STATUS line, and a warning past 75 %) after six
+    hours, since the next one will not be smaller. Meanwhile descriptors are still published
+    with the consensus in hand. The flash scratch partition is written from where the last
+    refresh stopped, wrapping round, so stopped refreshes do not wear its first sectors. The
+    console's `refresh` starts one now.
 - **Writing to the link never blocks the loop.** When the TCP send buffer to the guard is
   full, finished TLS records wait in a small outbox and stream data waits for room. The loop
   used to wait inside the write instead. Unread segments then held all of the Wi-Fi driver's
@@ -222,11 +232,14 @@ console (`set <key> <value>`, `get`, `unset`), followed by `reboot`:
 | `sessions`, `receipts`, `canary` | `off`/`on` switches (sessions default on, the others off) |
 
 `drain on` / `drain off` asks clients to prefer other nodes without a reboot. `refresh`
-fetches a new consensus now, as the hourly refresh would (it waits while tunnels are moving
-data); `refresh deflate` or `refresh identity` starts one at once, compressed if the
-inflater's block can be had or uncompressed. Each refresh logs one `consensus refresh done`
-line with its encoding, how long it took, and the free heap and largest block before, the
-lowest free heap during and both after.
+fetches a new consensus now, as the scheduled refresh would (it waits while tunnels carry
+bulk traffic and gives way to them); `refresh deflate` or `refresh identity` starts one at
+once, the consensus compressed if the 43 KB inflater can be had or uncompressed. A refresh
+asked for from the console accepts a consensus as old as the one in hand; the scheduled one
+does not. Each refresh logs one `consensus refresh done` (or `stopped`, or `failed`) line
+with how long it took, its bytes on the wire, and the free heap and largest block before,
+the lowest free heap during and both after; `next consensus refresh in N s` says when the
+scheduled one is due.
 
 To be listed, the operator address needs the 0.001 ETH bond in the gateway registry
 (`register()`), and `operator_sig` is its EIP-191 signature over
@@ -296,8 +309,10 @@ Implemented:
   2026-11-30 the loop saw 23 KB when a proof check overlapped a descriptor publish and a
   chain read (ESP-IDF's sum of per-region minimums: 11 KB). An allocation failure restarts
   the node, which costs a few minutes of reachability. Three busy tunnels at once have not
-  been tried. Building a descriptor takes one 14.5 KB block, unchecked. With 58 KB held
-  back on purpose (`hog`, 19.5 KB left free) that allocation failed and the node restarted.
+  been tried. Building a descriptor needs a 10 KB and a 14.5 KB block and a link 16.6 KB;
+  all three are allocated fallibly, and with memory held back on purpose (a diagnostics
+  build's `hog`) a publish and a link rebuild each failed and were retried until it was
+  given back, without a restart.
 - **The heap fragments, then levels off.** All dynamic memory lives in one 111 KB region;
   the 157 KB one is full from boot (`heap-regions`). Free heap at idle comes back to 95 to
   108 KB after every transfer, so nothing leaks. But a few medium blocks (the 14.5 KB
@@ -305,13 +320,11 @@ Implemented:
   receive buffer) land in the middle of the region. The largest block then drops from 78
   to 110 KB after boot to 44 to 57 KB after the first downloads and stays there for hours
   (`heap-blocks` shows the layout). Anything that needs one large block has to expect that.
-- **No long soak.** The longest continuous run so far is about two hours, not days.
-  The hourly refresh has been seen while serving (2026-11-30). It came round 75 minutes
-  after the boot refresh, although an introduction point had changed and the descriptor been
-  republished 28 minutes before. It ran uncompressed in 207 s, with the free heap no lower
-  than 65 KB, and the node carried on serving. The same build had 15 refreshes started from
-  the console beside downloads, four held rendezvous circuits and chain reads, without a
-  restart.
+- **No long soak.** The longest continuous run so far is about three hours, not days. The
+  scheduled refresh has been seen while serving (2026-11-30): due 108 minutes after the
+  boot consensus's `valid-after`, it started on the second, fetched the next hour's
+  consensus uncompressed in 212 s (3.9 MB on the wire, free heap no lower than 22 KB), and
+  the node carried on serving; chain reads kept their two-minute cadence through it.
 - **A fast client can time out before it reaches any node.** The reference client's embedded
   Arti saves a learned circuit-build timeout (`arti/state/circuit_timeouts.json` in its
   state directory). After a few hundred circuits on a fast connection that settled at
@@ -323,8 +336,8 @@ Implemented:
 - **`research-v1` books idle out after 15 s**, and Tor sometimes takes longer than that to
   carry the first ticket; the client then proves again. That is the protocol's timing, but a
   slow node feels it more. An uncompressed consensus download (about two minutes) shares the
-  guard link with everything else. The hourly refresh stops it for tunnels that move data,
-  but not for a session being set up. One client whose ticket arrived 18 s after its book
+  guard link with everything else. The scheduled refresh stops it for bulk traffic, but not
+  for a session being set up. One client whose ticket arrived 18 s after its book
   opened, during such a download, was refused `session-unknown`. The 0.7.5 client then
   reported `session-lost` without proving again; it did the same three times when no
   refresh was running and its ticket connection took 40 s to arrive.

@@ -359,6 +359,15 @@ impl Core {
                 }
                 if let Some(s) = circ.streams.iter_mut().find(|s| s.id == stream_id) {
                     s.deliver_window -= 1;
+                    // The buffer grows by doubling, up to 8 to 16 KB under a fast stream;
+                    // growing it fallibly turns a heap with no such block into a closed
+                    // circuit (every stream on it sees the error, none a cut-short end)
+                    // rather than a restart.
+                    if crate::util::try_reserve_deque(&mut s.inbuf, data.len()).is_err() {
+                        log::warn!("stream receive buffer could not grow; closing the circuit");
+                        circ.closed = Some(Error::Io(std::io::ErrorKind::OutOfMemory));
+                        return;
+                    }
                     s.inbuf.extend(data);
                 }
                 if need_sendme {

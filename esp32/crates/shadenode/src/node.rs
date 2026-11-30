@@ -524,6 +524,8 @@ impl Node {
         // tunnels did not help here: a 32 KB stack fails for want of one free block that
         // large, and each retry stalled the tunnels further.)
         let relieve = || {
+            // A refresh running meanwhile lets its inflater go and waits while this holds.
+            microtor::rt::note_memory_wanted();
             let closed = self.service.shed_idle();
             log::info!("short of memory for a job: closing {closed} idle rendezvous circuits");
         };
@@ -997,6 +999,8 @@ impl Node {
                     Ok(n) => {
                         up_at += n;
                         self.state.borrow_mut().stats.bytes_up += n as u64;
+                        // What a refresh counts to tell bulk traffic from keep-alives.
+                        microtor::rt::note_tunnel_bytes(n);
                         moved = true;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -1036,6 +1040,7 @@ impl Node {
                     Ok(n) => {
                         down_at += n;
                         self.state.borrow_mut().stats.bytes_down += n as u64;
+                        microtor::rt::note_tunnel_bytes(n);
                         moved = true;
                     }
                     Err(e) => {

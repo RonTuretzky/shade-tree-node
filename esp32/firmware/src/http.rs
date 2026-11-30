@@ -10,8 +10,10 @@ use esp_idf_svc::http::client::{Configuration, EspHttpConnection};
 use esp_idf_svc::http::Method;
 use shadenode::chain::Http;
 
-/// The largest response body kept (a JSON-RPC answer is a few hundred bytes).
-const BODY_LIMIT: usize = 8 * 1024;
+/// The largest response body read. Every JSON-RPC answer the node asks for is a few hundred
+/// bytes (`eth_feeHistory` with no percentiles is the largest); the cap also bounds the JSON
+/// tree parsed from it, which is not built fallibly.
+const BODY_LIMIT: usize = 4 * 1024;
 
 pub struct EspHttp;
 
@@ -56,6 +58,10 @@ impl Http for EspHttp {
         conn.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
         conn.initiate_response().map_err(|e| e.to_string())?;
         let status = conn.status();
+        // An error page is not read at all.
+        if status != 200 {
+            return Err(format!("HTTP {status}"));
+        }
         let mut out = Vec::new();
         let mut buf = [0u8; 512];
         loop {
@@ -66,10 +72,8 @@ impl Http for EspHttp {
             if out.len() + n > BODY_LIMIT {
                 return Err("response too large".into());
             }
+            microtor::util::try_reserve(&mut out, n).map_err(|e| e.to_string())?;
             out.extend_from_slice(&buf[..n]);
-        }
-        if status != 200 {
-            return Err(format!("HTTP {status}"));
         }
         String::from_utf8(out).map_err(|_| "response is not UTF-8".to_string())
     }

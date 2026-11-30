@@ -20,12 +20,14 @@ use crate::crypto::{
     aes256_ctr_apply, ed_blind_public, hs_mac, hs_service_open_intro_any, hs_service_rendezvous,
     rand_array, rand_u32, x25519_keypair, EdExpanded, HsNtorClient,
 };
-use crate::dir::{dir_get_identity, dir_post, ConsensusMeta, Inflater, INFLATER_ROOM};
+use crate::dir::{dir_get_identity, dir_post, ConsensusMeta, Inflater};
 use crate::hsdesc::{
     append_descriptor, build_descriptor, descriptor_buffer, onion_address, parse_inner,
     parse_outer, subcredential, Descriptor, IntroInfo, DESCRIPTOR_MAX,
 };
-use crate::netdir::{backoff, hs_service_index, now_unix, DirTurn, RingQuery, TUNNELS_BUSY};
+use crate::netdir::{
+    backoff, hs_service_index, now_unix, DirTurn, RingQuery, CONSENSUS_TOO_LARGE, TUNNELS_BUSY,
+};
 use crate::rt::{sleep, spawn, timeout};
 use crate::tor::Tor;
 use crate::util::b64_encode;
@@ -47,24 +49,31 @@ const SPARE_PAUSE: Duration = Duration::from_secs(20);
 /// Descriptors are valid for three hours on the directories; refresh well inside that.
 const REPUBLISH_EVERY: Duration = Duration::from_secs(75 * 60);
 const INTRO_REPLAY_WINDOW: usize = 64;
-/// The hourly refresh waits until no tunnel has moved data for this long. On the board, an
-/// uncompressed refresh run beside a 10 MB download slowed the download to 8 KB/s (the
-/// client gave up at 180 s), took 214 s, and the free heap fell to 11.5 KB; holding the 43 KB
-/// inflater for the half minute a compressed one takes beside the download's buffers, which
-/// swing by tens of kilobytes, would run the heap out.
+/// A due refresh waits until tunnels have carried no bulk traffic (see
+/// [`crate::rt::BULK_BYTES`]) for this long. On the board an uncompressed refresh beside a 10
+/// MB download slowed the download to 6 to 8 KB/s.
 const REFRESH_QUIET: Duration = Duration::from_secs(10);
-/// While tunnels stay busy, how often the waiting refresh looks again.
+/// Tries a refresh lets tunnels stop before the next one does not yield. Tunnels that keep
+/// stopping it are not one download that will end (that stops it once, and the refresh then
+/// waits for the download), but traffic that comes back every minute or so: one second of
+/// bulk data every 37 to 97 s stopped every try, and a refresh that waited out its patience
+/// threw away five partial consensuses, about 5.5 MB, each time.
+const STOPS_BEFORE_GOING_AHEAD: u32 = 3;
+/// While tunnels stay busy, how often a waiting refresh looks again.
 const REFRESH_BUSY_RETRY: Duration = Duration::from_secs(5);
-/// How long the refresh waits for quiet tunnels before going ahead uncompressed anyway. The
-/// consensus in hand is valid for three hours from its start and the refresh is first due
-/// an hour and a quarter or more into them, so this still leaves over an hour.
+/// How long a due refresh gives way to tunnels, waiting before it starts and stopping when
+/// they start, before it goes ahead regardless. A refresh drawn late in its window (which
+/// closes 15 minutes before the consensus in hand expires) would wait past `valid-until`, so
+/// the patience also ends [`PATIENCE_MARGIN`] before that.
 const REFRESH_PATIENCE: Duration = Duration::from_secs(30 * 60);
-/// Free heap the hourly refresh wants before it fetches compressed. A compressed refresh took
-/// 86 KB at its peak on the board (an uncompressed one 43 KB); a client that arrives meanwhile
-/// needs about 24 KB more (its rendezvous, its envelope, the wait for its proof check), and
-/// 16 KB stay spare. With the 108 KB a serving node has free at idle that is never the case,
-/// so only the boot refresh is compressed: a client that arrived during a compressed refresh
-/// on the board found the heap empty and the node restarted.
+/// The patience ends at the latest this long before the consensus in hand expires.
+const PATIENCE_MARGIN: u64 = 10 * 60;
+/// Free heap a refresh wants before it fetches the consensus compressed. A compressed refresh
+/// took 86 KB at its peak on the board (an uncompressed one about 40 KB); a client that
+/// arrives meanwhile needs about 24 KB more (its rendezvous, its envelope, the wait for its
+/// proof check), and 16 KB stay spare. With the 108 KB a serving node has free at idle that
+/// is never the case, so only the boot refresh is compressed: a client that arrived during a
+/// compressed refresh on the board found the heap empty and the node restarted.
 const DEFLATE_FREE: usize = 126 * 1024;
 /// After closing idle circuits for the inflater's block, how long a refresh looks for it.
 const REFRESH_SHED_WAIT: Duration = Duration::from_millis(1500);
@@ -146,80 +155,255 @@ impl RefreshMode {
     }
 }
 
-/// Whether the consensus is due for its regular refresh: it is past `fresh-until`, the
-/// service has published once, and either a publish is due anyway or the consensus in hand
-/// was fetched [`REPUBLISH_EVERY`] ago. The second condition matters: a publish whenever the
-/// introduction points change resets the publish clock, and on the board they changed 54
-/// minutes apart, so a refresh waiting for a due publish could wait for ever while the
-/// consensus, and with it the time periods the descriptors are published under, went stale.
-fn refresh_due(
-    stale: bool,
-    published: bool,
-    publish_due: bool,
-    since_refresh: Option<Duration>,
-) -> bool {
-    stale && published && (publish_due || since_refresh.is_none_or(|t| t > REPUBLISH_EVERY))
+/// When a newer consensus can be fetched, as Tor clients do it (dir-spec 5.1, quoted from
+/// the specification in this repository's `torspec/dir-spec.txt`): at a time "chosen
+/// uniformly at random from the interval between the time 3/4 into the first interval after
+/// the consensus is no longer fresh, and 7/8 of the time remaining after that before the
+/// consensus is invalid". For the hourly consensuses that is 105 to 170 minutes after
+/// `valid-after`; the caches have the next one by then, and the window closes 15 minutes
+/// before the consensus in hand expires. Unix seconds, `(earliest, latest)`.
+fn refresh_window(valid_after: u64, fresh_until: u64, valid_until: u64) -> (u64, u64) {
+    let fresh = fresh_until.saturating_sub(valid_after);
+    let earliest = fresh_until + fresh * 3 / 4;
+    let latest = earliest + valid_until.saturating_sub(earliest) * 7 / 8;
+    (earliest, latest.max(earliest))
 }
 
-/// When the consensus is next refreshed. A failed refresh (no memory, a directory that did
-/// not answer) is retried after [`backoff`] (2 s doubling to 120 s), however the publish
-/// schedule goes meanwhile; the consensus in hand stays in use and descriptors are still
-/// published with it. While tunnels move data the refresh waits for them, looking again
-/// every [`REFRESH_BUSY_RETRY`], for [`REFRESH_PATIENCE`] at most. Pure and clock-injected so
-/// it can be tested.
+/// Whether a refresh fetches the consensus compressed, and if not why. Only with the 43 KB
+/// inflater (see [`DEFLATE_FREE`]), and never while tunnels carry bulk traffic.
+fn compression(
+    mode: RefreshMode,
+    free: usize,
+    bulk: bool,
+) -> core::result::Result<(), &'static str> {
+    match mode {
+        RefreshMode::Identity => Err("asked for uncompressed"),
+        RefreshMode::Deflate => Ok(()),
+        RefreshMode::Auto if bulk => Err("tunnels are moving data"),
+        RefreshMode::Auto if free < DEFLATE_FREE => {
+            Err("less free heap than a compressed refresh wants")
+        }
+        RefreshMode::Auto => Ok(()),
+    }
+}
+
+/// What the service's loop does about the consensus on one turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Plan {
+    Idle,
+    /// A refresh is due but tunnels are busy: wait (and log, the first time).
+    Wait {
+        first: bool,
+    },
+    /// Refresh now. `yields`: stop for tunnels (see `netdir::TUNNELS_BUSY`). `forced`: asked
+    /// for from the console, so a consensus as old as the one in hand is accepted.
+    Refresh {
+        mode: RefreshMode,
+        yields: bool,
+        forced: bool,
+    },
+}
+
+/// How a refresh ended, for [`RefreshSchedule::outcome`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Done,
+    /// It gave way to tunnels part way.
+    Stopped,
+    Failed,
+    /// The consensus was larger than this device takes (see `netdir::CONSENSUS_MAX`). The next
+    /// one will not be smaller, so every try would download the cap and fail again.
+    TooLarge,
+}
+
+/// How a refresh's result counts for the schedule.
+fn outcome_of(result: &Result<()>) -> Outcome {
+    match result {
+        Ok(()) => Outcome::Done,
+        Err(e) if *e == TUNNELS_BUSY => Outcome::Stopped,
+        Err(e) if *e == CONSENSUS_TOO_LARGE => Outcome::TooLarge,
+        Err(_) => Outcome::Failed,
+    }
+}
+
+/// The wait after a consensus too large for this device: six hours, four tries a day of at
+/// most 6 MB each, until the operator sees the warnings and the STATUS line.
+const TOO_LARGE_BACKOFF: Duration = Duration::from_secs(6 * 3600);
+
+/// Whether tunnels carried traffic worth giving way to within [`REFRESH_QUIET`], from how long
+/// ago they last did (see [`crate::rt::BULK_BYTES`]).
+fn tunnels_busy(last_bulk_age: Option<Duration>) -> bool {
+    last_bulk_age.is_some_and(|age| age < REFRESH_QUIET)
+}
+
+/// The oldest consensus a refresh accepts: newer than the one in hand, or as old when the
+/// refresh was asked for from the console. None without a consensus (the bootstrap).
+fn consensus_floor(in_hand: Option<u64>, forced: bool) -> Option<(u64, bool)> {
+    in_hand.map(|valid_after| (valid_after, forced))
+}
+
+/// The wait after the `n`th refresh in a row that stopped for tunnels (counting from 1): one
+/// minute, doubling to fifteen. Starting again after every ten quiet seconds discarded a
+/// partial consensus each time; on a node with a chatty tunnel that was hundreds a day.
+fn stop_backoff(n: u32) -> Duration {
+    Duration::from_secs((60u64 << n.saturating_sub(1).min(4)).min(15 * 60))
+}
+
+/// The wait after the `n`th failed refresh in a row (counting from 1): one minute, doubling to
+/// thirty. A failure after the consensus has arrived (a clock, certificate or flash problem)
+/// costs its 3.3 MB again at every try, so the tries are spaced far apart.
+fn failure_backoff(n: u32) -> Duration {
+    Duration::from_secs((60u64 << n.saturating_sub(1).min(5)).min(30 * 60))
+}
+
+/// When the consensus is next refreshed. Pure and clock-injected so it can be tested.
+///
+/// The regular refresh is due at a random point of the consensus's own window (see
+/// [`refresh_window`]), drawn once per consensus. A due refresh waits while tunnels carry bulk
+/// traffic, and one that stops part way for them waits [`stop_backoff`] before the next try;
+/// neither counts as a failure. After [`STOPS_BEFORE_GOING_AHEAD`] stops, or once it has
+/// given way to tunnels for [`REFRESH_PATIENCE`], the next try does not stop, and comes at
+/// once if the patience ran out while the last one was running. A failure is
+/// retried after [`failure_backoff`], and descriptors are still published meanwhile with the
+/// consensus in hand.
 #[derive(Debug, Default)]
 struct RefreshSchedule {
+    /// Unix time the regular refresh is due, and the `valid-after` it was drawn for.
+    due_at: Option<(u64, u64)>,
+    /// The consensus in hand's `valid-until`: the patience ends before it.
+    valid_until: Option<u64>,
     failures: u32,
+    stops: u32,
     retry_at: Option<Instant>,
-    /// Since when a due refresh has been waiting for busy tunnels.
-    busy_since: Option<Instant>,
+    /// When the refresh now pending first came due: its patience counts from here.
+    due_since: Option<Instant>,
+    /// The wait for quiet tunnels has been logged.
+    wait_logged: bool,
+    /// A console `refresh` waiting its turn.
+    asked: bool,
 }
 
 impl RefreshSchedule {
-    /// Whether to refresh now. `regular` is the usual trigger (consensus stale and a
-    /// publish due); after a failure or while waiting for tunnels only the retry time counts.
-    fn due(&self, now: Instant, regular: bool) -> bool {
-        match self.retry_at {
+    /// The consensus in hand has these times; `unit` is a uniform draw in [0, 1).
+    fn consensus(&mut self, valid_after: u64, fresh_until: u64, valid_until: u64, unit: f64) {
+        if self
+            .due_at
+            .is_some_and(|(_, drawn_for)| drawn_for == valid_after)
+        {
+            return;
+        }
+        self.valid_until = Some(valid_until);
+        let (earliest, latest) = refresh_window(valid_after, fresh_until, valid_until);
+        let at = earliest + ((latest - earliest) as f64 * unit) as u64;
+        self.due_at = Some((at, valid_after));
+    }
+
+    /// The unix time the regular refresh is due, if a consensus is in hand.
+    fn due_unix(&self) -> Option<u64> {
+        self.due_at.map(|(at, _)| at)
+    }
+
+    /// Whether it may still give way to tunnels: it came due less than [`REFRESH_PATIENCE`]
+    /// ago.
+    fn patient(&self, now: Instant, now_unix: u64) -> bool {
+        self.patience_left(now, now_unix) > Duration::ZERO
+    }
+
+    /// How much of the patience is left: [`REFRESH_PATIENCE`] from when the refresh came due,
+    /// and never past [`PATIENCE_MARGIN`] before the consensus in hand expires.
+    fn patience_left(&self, now: Instant, now_unix: u64) -> Duration {
+        let by_clock = self.due_since.map_or(REFRESH_PATIENCE, |since| {
+            (since + REFRESH_PATIENCE).saturating_duration_since(now)
+        });
+        let by_validity = self.valid_until.map_or(by_clock, |until| {
+            Duration::from_secs(
+                until
+                    .saturating_sub(PATIENCE_MARGIN)
+                    .saturating_sub(now_unix),
+            )
+        });
+        by_clock.min(by_validity)
+    }
+
+    /// One turn of the service's loop. `asked`: a console refresh just arrived. `published`:
+    /// the service has published once (the first refresh is the bootstrap's). `bulk`: tunnels
+    /// carried bulk traffic within [`REFRESH_QUIET`].
+    fn plan(
+        &mut self,
+        now: Instant,
+        now_unix: u64,
+        asked: Option<RefreshMode>,
+        published: bool,
+        bulk: bool,
+    ) -> Plan {
+        match asked {
+            Some(RefreshMode::Auto) => {
+                // As the regular refresh would: now, unless tunnels are busy.
+                self.asked = true;
+                self.retry_at = Some(now);
+            }
+            Some(mode) => {
+                return Plan::Refresh {
+                    mode,
+                    yields: false,
+                    forced: true,
+                }
+            }
+            None => {}
+        }
+        let due = match self.retry_at {
             Some(at) => now >= at,
-            None => regular,
+            None => published && self.due_unix().is_some_and(|at| now_unix >= at),
+        };
+        if !due {
+            return Plan::Idle;
+        }
+        self.due_since.get_or_insert(now);
+        if bulk && self.patient(now, now_unix) {
+            let first = !core::mem::replace(&mut self.wait_logged, true);
+            self.retry_at = Some(now + REFRESH_BUSY_RETRY);
+            return Plan::Wait { first };
+        }
+        Plan::Refresh {
+            mode: RefreshMode::Auto,
+            yields: self.patient(now, now_unix) && self.stops < STOPS_BEFORE_GOING_AHEAD,
+            forced: self.asked,
         }
     }
 
-    /// A due refresh finds tunnels moving data at `now`. Returns true to wait for them (and
-    /// look again shortly), false once it has waited [`REFRESH_PATIENCE`] and goes ahead.
-    fn wait_for_quiet(&mut self, now: Instant) -> bool {
-        let since = *self.busy_since.get_or_insert(now);
-        if now.saturating_duration_since(since) >= REFRESH_PATIENCE {
-            return false;
+    /// How the refresh [`RefreshSchedule::plan`] started ended, at `now`. Returns the wait
+    /// before the next try, if one is scheduled.
+    fn outcome(&mut self, now: Instant, now_unix: u64, outcome: Outcome) -> Option<Duration> {
+        match outcome {
+            Outcome::Done => {
+                *self = Self {
+                    due_at: self.due_at,
+                    valid_until: self.valid_until,
+                    ..Self::default()
+                };
+                None
+            }
+            Outcome::TooLarge => {
+                self.failures += 1;
+                self.retry_at = Some(now + TOO_LARGE_BACKOFF);
+                Some(TOO_LARGE_BACKOFF)
+            }
+            Outcome::Stopped => {
+                self.due_since.get_or_insert(now);
+                self.stops += 1;
+                // Never past the end of the patience: then the next try goes ahead, at once if
+                // the patience ran out while this one was running.
+                let wait = stop_backoff(self.stops).min(self.patience_left(now, now_unix));
+                self.retry_at = Some(now + wait);
+                Some(wait)
+            }
+            Outcome::Failed => {
+                self.failures += 1;
+                let wait = failure_backoff(self.failures);
+                self.retry_at = Some(now + wait);
+                Some(wait)
+            }
         }
-        self.retry_at = Some(now + REFRESH_BUSY_RETRY);
-        true
-    }
-
-    /// Whether a refresh may still wait for tunnels (it has not waited [`REFRESH_PATIENCE`]).
-    fn patient(&self, now: Instant) -> bool {
-        self.busy_since
-            .is_none_or(|since| now.saturating_duration_since(since) < REFRESH_PATIENCE)
-    }
-
-    /// Whether a wait for quiet tunnels has just begun (for one log line per wait).
-    fn first_wait(&self, now: Instant) -> bool {
-        self.busy_since == Some(now)
-    }
-
-    /// A refresh failed at `now`: returns how long until the next try.
-    fn failed(&mut self, now: Instant) -> Duration {
-        let wait = backoff(self.failures);
-        self.failures += 1;
-        self.retry_at = Some(now + wait);
-        self.busy_since = None;
-        wait
-    }
-
-    fn succeeded(&mut self) {
-        self.failures = 0;
-        self.retry_at = None;
-        self.busy_since = None;
     }
 }
 
@@ -345,6 +529,12 @@ impl OnionService {
         quiet.len()
     }
 
+    /// Publish again as soon as the service's loop comes round (a diagnostic: the console's
+    /// `publish` in a diagnostics build).
+    pub fn request_publish(&self) {
+        self.state.borrow_mut().dirty = true;
+    }
+
     /// Refresh the consensus as soon as the service's loop comes round (within a second, or
     /// after a refresh or publish already running), whatever the schedule says.
     pub fn request_refresh(&self, mode: RefreshMode) {
@@ -402,54 +592,50 @@ impl OnionService {
         queries
     }
 
-    /// The inflater for a refresh, asked for through the memory policy, or `None` to fetch
-    /// uncompressed. First the heavy-job slot, so a proof check (a 32 KB stack) finishes
-    /// before the block is looked for and none starts while it is held; then the block,
-    /// checked and taken in one step; failing that, the spare circuit and the idle rendezvous
-    /// circuits are closed and the block looked for again for a moment. Tunnels are never
-    /// paused for it: a pause lasts 6 s at most and the inflater is held for half a minute,
-    /// so memory a pause frees would be back in use long before the refresh ended.
-    async fn refresh_inflater(&self, mode: RefreshMode) -> Option<Inflater> {
-        if mode == RefreshMode::Identity || !crate::rt::limits().dir_compression {
+    /// The 43 KB inflater for a refresh, with the background slot it holds, or `None` to
+    /// fetch the consensus uncompressed (see [`compression`]). First the background slot, then
+    /// the heavy-job slot, so a proof check (a 32 KB stack) finishes before the memory is
+    /// taken and none starts while it is held; then the inflater, allocated fallibly; failing
+    /// that, the spare circuit and the idle rendezvous circuits are closed and it is tried
+    /// again for a moment. Tunnels are never paused for it: a pause lasts 6 s at most and the
+    /// inflater is held for a minute.
+    async fn refresh_inflater(
+        &self,
+        mode: RefreshMode,
+    ) -> Option<(Inflater, crate::rt::Background)> {
+        if !crate::rt::limits().dir_compression {
             return None;
         }
-        if mode == RefreshMode::Auto {
-            if crate::rt::tunnel_traffic_within(REFRESH_QUIET) {
-                log::info!("consensus refresh: tunnels are moving data; fetching uncompressed");
-                return None;
-            }
-            let free = crate::rt::free_heap().unwrap_or(usize::MAX);
-            if free < DEFLATE_FREE {
-                log::info!(
-                    "consensus refresh: {free} bytes free, under the {DEFLATE_FREE} a compressed one wants; fetching uncompressed"
-                );
-                return None;
-            }
+        let free = crate::rt::free_heap().unwrap_or(usize::MAX);
+        if let Err(why) = compression(mode, free, crate::rt::tunnels_bulk_within(REFRESH_QUIET)) {
+            log::info!("consensus refresh: uncompressed ({why}; {free} bytes free)");
+            return None;
         }
+        let background = crate::rt::background().await;
         let heavy = crate::rt::heavy().await;
-        let mut found = Inflater::try_new();
+        let mut found = Inflater::try_new().ok();
         let mut closed = None;
         if found.is_none() {
             closed = Some(self.shed_idle());
             let until = Instant::now() + REFRESH_SHED_WAIT;
             while found.is_none() && Instant::now() < until {
                 sleep(Duration::from_millis(100)).await;
-                found = Inflater::try_new();
+                found = Inflater::try_new().ok();
             }
         }
-        match (found, closed) {
-            (Some(mut inflater), closed) => {
+        match found {
+            Some(mut inflater) => {
                 if let Some(closed) = closed {
                     log::info!(
                         "consensus refresh: inflater allocated after closing the spare and {closed} idle rendezvous circuits"
                     );
                 }
                 inflater.hold(heavy);
-                Some(inflater)
+                Some((inflater, background))
             }
-            (None, closed) => {
+            None => {
                 log::info!(
-                    "consensus refresh: no {INFLATER_ROOM}-byte block (largest {}) after closing the spare and {} idle rendezvous circuits; fetching uncompressed",
+                    "consensus refresh: no memory for the inflater (largest block {}) after closing the spare and {} idle rendezvous circuits; uncompressed",
                     crate::rt::largest_free().unwrap_or(0),
                     closed.unwrap_or(0)
                 );
@@ -458,10 +644,10 @@ impl OnionService {
         }
     }
 
-    /// Fetch a new consensus. `yield_to_tunnels`: stop for tunnels that start moving data
-    /// (see [`TUNNELS_BUSY`]).
-    async fn refresh(&self, mode: RefreshMode, yield_to_tunnels: bool) -> Result<()> {
-        let background = crate::rt::background().await;
+    /// Fetch a new consensus. `yield_to_tunnels`: stop for tunnels that carry bulk traffic
+    /// (see [`TUNNELS_BUSY`]). `forced`: asked for from the console, so a consensus as old as
+    /// the one in hand is accepted (an older one never is).
+    async fn refresh(&self, mode: RefreshMode, yield_to_tunnels: bool, forced: bool) -> Result<()> {
         let started = Instant::now();
         let before = (
             crate::rt::free_heap().unwrap_or(0),
@@ -470,10 +656,14 @@ impl OnionService {
         crate::rt::heap_low_reset();
         crate::rt::note_heap();
         let mut turn = DirTurn {
-            inflater: self.refresh_inflater(mode).await,
-            background: Some(background),
             yield_to_tunnels,
+            floor: consensus_floor(self.tor.netdir().ok().map(|n| n.meta.valid_after), forced),
+            ..Default::default()
         };
+        if let Some((inflater, background)) = self.refresh_inflater(mode).await {
+            turn.inflater = Some(inflater);
+            turn.background = Some(background);
+        }
         let deflate = turn.inflater.is_some();
         let svc = self.clone();
         let result = self
@@ -483,18 +673,22 @@ impl OnionService {
         let let_go = deflate && turn.inflater.is_none();
         drop(turn);
         crate::rt::note_heap();
-        // One line per refresh, with the memory it took.
+        // One line per refresh, with what it cost.
         log::info!(
-            "consensus refresh {}: mode={} {}{} in {} ms; heap before free={} largest={}, lowest free={}, after free={} largest={}",
+            "consensus refresh {}: mode={} {}{} in {} ms{}; heap before free={} largest={}, lowest free={}, after free={} largest={}",
             match &result {
                 Ok(()) => "done".to_string(),
-                Err(e) if *e == TUNNELS_BUSY => "stopped (a tunnel started moving data)".to_string(),
+                Err(e) if *e == TUNNELS_BUSY => "stopped (tunnels carried bulk traffic)".to_string(),
                 Err(e) => format!("failed ({e})"),
             },
             mode.name(),
-            if deflate { "deflate" } else { "uncompressed" },
-            if let_go { " then uncompressed" } else { "" },
+            if deflate { "deflate" } else { "uncompressed consensus" },
+            if let_go { " then the small inflater" } else { "" },
             started.elapsed().as_millis(),
+            match (&result, self.tor.netdir()) {
+                (Ok(()), Ok(n)) => format!(", {} KB on the wire", n.wire_bytes / 1024),
+                _ => String::new(),
+            },
             before.0,
             before.1,
             crate::rt::heap_low().unwrap_or(0),
@@ -549,7 +743,7 @@ impl OnionService {
 
     async fn run(self) {
         let mut attempt = 0;
-        while let Err(e) = self.refresh(RefreshMode::Auto, false).await {
+        while let Err(e) = self.refresh(RefreshMode::Auto, false, true).await {
             log::warn!("bootstrap failed: {e}");
             sleep(backoff(attempt)).await;
             attempt += 1;
@@ -564,10 +758,24 @@ impl OnionService {
         let mut schedule = RefreshSchedule::default();
         loop {
             sleep(Duration::from_millis(500)).await;
-            let (stale, fetched) = match self.tor.netdir() {
-                Ok(n) => (n.is_stale(), Some(n.fetched)),
-                Err(_) => (true, None),
-            };
+            if let Ok(n) = self.tor.netdir() {
+                let before = schedule.due_unix();
+                schedule.consensus(
+                    n.meta.valid_after,
+                    n.meta.fresh_until,
+                    n.meta.valid_until,
+                    crate::crypto::rand_unit(),
+                );
+                if schedule.due_unix() != before {
+                    if let Some(at) = schedule.due_unix() {
+                        log::info!(
+                            "next consensus refresh in {} s (the consensus in hand is valid for another {} s)",
+                            at.saturating_sub(now_unix()),
+                            n.meta.valid_until.saturating_sub(now_unix())
+                        );
+                    }
+                }
+            }
             let (ready, dirty, last, asked) = {
                 let mut s = self.state.borrow_mut();
                 (
@@ -577,42 +785,42 @@ impl OnionService {
                     s.refresh_requested.take(),
                 )
             };
-            let due = last.is_none_or(|t| t.elapsed() > REPUBLISH_EVERY);
-            let regular = refresh_due(stale, last.is_some(), due, fetched.map(|t| t.elapsed()));
-            let mode = asked.or_else(|| {
-                schedule
-                    .due(Instant::now(), regular)
-                    .then_some(RefreshMode::Auto)
-            });
-            if let Some(mode) = mode {
-                if asked.is_some() {
-                    log::info!("consensus refresh asked for (mode {})", mode.name());
-                }
-                let now = Instant::now();
-                if mode == RefreshMode::Auto
-                    && crate::rt::tunnel_traffic_within(REFRESH_QUIET)
-                    && schedule.wait_for_quiet(now)
-                {
-                    if schedule.first_wait(now) {
+            if let Some(mode) = asked {
+                log::info!("consensus refresh asked for (mode {})", mode.name());
+            }
+            let plan = schedule.plan(
+                Instant::now(),
+                now_unix(),
+                asked,
+                last.is_some(),
+                tunnels_busy(crate::rt::tunnels_last_bulk()),
+            );
+            match plan {
+                Plan::Idle => {}
+                Plan::Wait { first } => {
+                    if first {
                         log::info!(
-                            "consensus refresh postponed: tunnels are moving data; waiting for {} s of quiet, {} min at most",
+                            "consensus refresh postponed: tunnels are carrying bulk traffic; waiting for {} s without, {} min at most",
                             REFRESH_QUIET.as_secs(),
                             REFRESH_PATIENCE.as_secs() / 60
                         );
                     }
-                } else {
-                    // The hourly refresh stops for tunnels that start moving data, for as long
-                    // as it would wait for them before starting.
-                    let yields = mode == RefreshMode::Auto && schedule.patient(Instant::now());
-                    match self.refresh(mode, yields).await {
-                        Ok(()) => schedule.succeeded(),
-                        Err(e) if e == TUNNELS_BUSY && schedule.wait_for_quiet(Instant::now()) => {
-                            log::info!(
-                                "consensus refresh postponed: a tunnel started moving data during the consensus download"
-                            );
-                        }
-                        Err(e) => {
-                            let wait = schedule.failed(Instant::now());
+                }
+                Plan::Refresh {
+                    mode,
+                    yields,
+                    forced,
+                } => {
+                    let result = self.refresh(mode, yields, forced).await;
+                    let outcome = outcome_of(&result);
+                    let wait = schedule.outcome(Instant::now(), now_unix(), outcome);
+                    match (result, wait) {
+                        (Err(e), Some(wait)) if outcome == Outcome::Stopped => log::info!(
+                            "consensus refresh postponed ({e}); next try in {} s{}",
+                            wait.as_secs(),
+                            if yields { "" } else { ", not giving way" }
+                        ),
+                        (Err(e), Some(wait)) => {
                             self.state.borrow_mut().stats.refresh_failures += 1;
                             log::warn!(
                                 "consensus refresh failed: {e}; next try in {} s; {}",
@@ -620,6 +828,7 @@ impl OnionService {
                                 self.consensus_validity()
                             );
                         }
+                        _ => {}
                     }
                     // Look at the publish state afresh: a refresh marks the set dirty, and a
                     // failed one still lets a due publish go out with the consensus in hand.
@@ -628,6 +837,7 @@ impl OnionService {
             }
             // Publish when every introduction point is up, or after a grace period with at
             // least one, so a single slow relay cannot keep the service dark.
+            let due = last.is_none_or(|t| t.elapsed() > REPUBLISH_EVERY);
             let enough = ready == self.config.intro_points
                 || (ready > 0 && started.elapsed() > Duration::from_secs(45));
             if enough && (dirty || due) {
@@ -1065,9 +1275,6 @@ pub struct OnionConn {
 /// descriptor, measured on a desktop; `tests/descriptor_memory.rs`).
 const DESCRIPTOR_ROOM: usize = DESCRIPTOR_MAX + 20 * 1024;
 
-/// The block the download buffer needs, and 2 KB to spare (see [`crate::rt::alloc_if_room`]).
-const DESCRIPTOR_BLOCK: usize = DESCRIPTOR_MAX + 2 * 1024;
-
 /// Why a descriptor fetch stopped short, when asking another directory cannot help.
 const SHORT_OF_MEMORY: Error = Error::Unavailable("short of memory for a descriptor");
 
@@ -1156,14 +1363,10 @@ pub async fn fetch_descriptor(
                 // The buffer is one 16 KB block. Free heap says nothing about whether one that
                 // large exists on a fragmented heap, so the block is checked for and taken in
                 // one step rather than risked.
-                let Some(mut text) = crate::rt::alloc_if_room(DESCRIPTOR_BLOCK, descriptor_buffer)
-                else {
-                    log::info!(
-                        "descriptor fetch postponed: no {DESCRIPTOR_BLOCK}-byte block (largest {})",
-                        crate::rt::largest_free().unwrap_or(0)
-                    );
-                    return Err(SHORT_OF_MEMORY);
-                };
+                let mut text = descriptor_buffer().map_err(|e| {
+                    log::info!("descriptor fetch postponed: no memory for the buffer ({e})");
+                    SHORT_OF_MEMORY
+                })?;
                 dir_get_identity(&circ, path, &mut |chunk| {
                     append_descriptor(&mut text, chunk)
                 })
@@ -1350,86 +1553,486 @@ mod tests {
         assert_eq!(result, Ok(1));
     }
 
-    /// A failed refresh is retried on the back-off schedule whatever the regular trigger
-    /// says, and a success returns to the regular trigger.
-    #[test]
-    fn a_failed_refresh_is_retried_with_back_off() {
-        let t0 = Instant::now();
-        let at = |s: u64| t0 + Duration::from_secs(s);
-        let mut schedule = RefreshSchedule::default();
-        assert!(!schedule.due(t0, false));
-        assert!(schedule.due(t0, true), "stale and a publish due");
+    fn at(t0: Instant, s: u64) -> Instant {
+        t0 + Duration::from_secs(s)
+    }
 
-        // Failures: 2, 4, 8, ... seconds, capped at two minutes.
-        let mut now = t0;
-        let mut waits = Vec::new();
-        for _ in 0..9 {
-            let wait = schedule.failed(now);
-            waits.push(wait.as_secs());
-            // Not before the wait is over, even if the regular trigger fires...
-            assert!(!schedule.due(now + wait - Duration::from_millis(1), true));
-            // ...and at its end even if it does not (a publish went out meanwhile).
-            now += wait;
-            assert!(schedule.due(now, false));
+    /// dir-spec 5.1's own example: valid from 1:00, fresh until 2:00, valid until 4:00; a
+    /// new consensus is fetched between 2:45 and 3:50.
+    #[test]
+    fn the_refresh_window_is_the_specifications() {
+        let h = 3600;
+        // 7/8 of the remaining 75 minutes is 65 min 37.5 s; the text rounds it to 3:50.
+        assert_eq!(
+            refresh_window(h, 2 * h, 4 * h),
+            (2 * h + 45 * 60, 3 * h + 50 * 60 + 37)
+        );
+        // Drawn once per consensus: a second look at the same one keeps the draw.
+        let mut s = RefreshSchedule::default();
+        s.consensus(h, 2 * h, 4 * h, 0.5);
+        let first = s.due_unix();
+        s.consensus(h, 2 * h, 4 * h, 0.9);
+        assert_eq!(s.due_unix(), first);
+        s.consensus(2 * h, 3 * h, 5 * h, 0.0);
+        assert_eq!(s.due_unix(), Some(3 * h + 45 * 60));
+    }
+
+    /// With a consensus every hour and each refresh fetching the newest one, refreshes come
+    /// about every 106 minutes: 13.6 a day, against 19 at a fixed 75 minutes.
+    #[test]
+    fn refreshes_a_day_on_the_consensus_schedule() {
+        let mut r = 0x9e37_79b9_7f4a_7c15u64;
+        let mut unit = || {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            (r >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let h = 3600;
+        let (mut valid_after, mut t, mut count) = (0u64, 0u64, 0u32);
+        let days = 200;
+        while t < days * 86_400 {
+            let (lo, hi) = refresh_window(valid_after, valid_after + h, valid_after + 3 * h);
+            t = lo + ((hi - lo) as f64 * unit()) as u64;
+            valid_after = t / h * h;
+            count += 1;
         }
-        assert_eq!(waits, vec![2, 4, 8, 16, 32, 64, 120, 120, 120]);
-
-        schedule.succeeded();
-        assert!(!schedule.due(at(10_000), false));
-        assert!(schedule.due(at(10_000), true));
-        assert_eq!(schedule.failed(at(10_000)), Duration::from_secs(2));
+        let per_day = f64::from(count) / days as f64;
+        assert!((13.0..14.5).contains(&per_day), "{per_day}");
     }
 
-    /// The regular refresh comes round once the consensus is stale and either a publish is
-    /// due or the consensus is 75 minutes old, however often descriptors were published in
-    /// between (each change of introduction points publishes and resets the publish clock).
+    /// Bulk traffic when a refresh comes due: it waits, looking again every 5 s without
+    /// counting a failure, logs once, and starts yielding as soon as the tunnels are quiet.
     #[test]
-    fn the_regular_refresh_does_not_wait_for_a_due_publish_for_ever() {
-        let old = Some(REPUBLISH_EVERY + Duration::from_secs(1));
-        let recent = Some(Duration::from_secs(30 * 60));
-        // Not stale, or never published: never.
-        assert!(!refresh_due(false, true, true, old));
-        assert!(!refresh_due(true, false, true, old));
-        // Stale and a publish due: as before.
-        assert!(refresh_due(true, true, true, recent));
-        // Stale, publishes keep happening, but the consensus is 75 minutes old: due anyway.
-        assert!(refresh_due(true, true, false, old));
-        // Stale, a recent consensus and a recent publish: not yet.
-        assert!(!refresh_due(true, true, false, recent));
-    }
-
-    /// While tunnels move data a due refresh waits, looking again every few seconds without
-    /// counting failures, for half an hour at most; then it goes ahead.
-    #[test]
-    fn a_refresh_waits_for_quiet_tunnels_but_not_forever() {
+    fn a_due_refresh_waits_for_bulk_traffic_to_end() {
         let t0 = Instant::now();
-        let at = |s: u64| t0 + Duration::from_secs(s);
-        let mut schedule = RefreshSchedule::default();
-        assert!(schedule.wait_for_quiet(at(0)));
-        assert!(schedule.first_wait(at(0)));
-        assert!(!schedule.due(at(4), true), "looks again after 5 s");
-        assert!(
-            schedule.due(at(5), false),
-            "even if the regular trigger is gone"
+        let mut s = RefreshSchedule::default();
+        s.consensus(0, 3600, 3 * 3600, 0.0);
+        let due = 3600 + 45 * 60;
+        assert_eq!(s.plan(t0, due - 1, None, true, false), Plan::Idle);
+        assert_eq!(
+            s.plan(t0, due, None, false, false),
+            Plan::Idle,
+            "not published yet"
         );
-        assert!(schedule.wait_for_quiet(at(5)));
-        assert!(!schedule.first_wait(at(5)), "one log line per wait");
-        assert!(schedule.wait_for_quiet(at(1799)));
-        assert!(schedule.patient(at(1799)), "still stops for tunnels");
-        assert!(
-            !schedule.wait_for_quiet(at(1800)),
-            "goes ahead after 30 min"
+        assert_eq!(
+            s.plan(t0, due, None, true, true),
+            Plan::Wait { first: true }
         );
-        assert!(!schedule.patient(at(1800)), "and no longer stops for them");
-        // It ran and succeeded: the next wait starts afresh.
-        schedule.succeeded();
-        assert!(schedule.wait_for_quiet(at(5000)));
-        assert!(schedule.wait_for_quiet(at(5000 + 1799)));
-        // A failure does not inherit the wait either.
-        schedule.failed(at(7000));
-        assert!(schedule.wait_for_quiet(at(7002)));
-        assert!(schedule.first_wait(at(7002)));
-        assert_eq!(schedule.failures, 1, "waiting is not failing");
+        assert_eq!(s.plan(at(t0, 4), due + 4, None, true, true), Plan::Idle);
+        assert_eq!(
+            s.plan(at(t0, 5), due + 5, None, true, true),
+            Plan::Wait { first: false }
+        );
+        assert_eq!(
+            s.plan(at(t0, 10), due + 10, None, true, false),
+            Plan::Refresh {
+                mode: RefreshMode::Auto,
+                yields: true,
+                forced: false
+            }
+        );
+        assert_eq!(s.failures, 0);
+    }
+
+    /// A refresh stopped for tunnels is not a failure: it backs off a minute, doubling to
+    /// fifteen, and the failure count stays where it was.
+    #[test]
+    fn a_stopped_refresh_backs_off_without_failing() {
+        let t0 = Instant::now();
+        let mut s = RefreshSchedule::default();
+        let mut waits = Vec::new();
+        for n in 0..6 {
+            waits.push(
+                s.outcome(at(t0, n * 60), n * 60, Outcome::Stopped)
+                    .unwrap()
+                    .as_secs(),
+            );
+        }
+        assert_eq!(waits, [60, 120, 240, 480, 900, 900]);
+        assert_eq!(s.failures, 0);
+    }
+
+    /// A failure is retried after a minute, doubling to thirty, and until then the loop is
+    /// idle about the consensus, so a due publish goes out with the consensus in hand.
+    #[test]
+    fn a_failed_refresh_backs_off_and_leaves_publishing_alone() {
+        let t0 = Instant::now();
+        let mut s = RefreshSchedule::default();
+        s.consensus(0, 3600, 3 * 3600, 0.0);
+        let due = 3600 + 45 * 60;
+        let mut waits = Vec::new();
+        for n in 0..7 {
+            waits.push(
+                s.outcome(at(t0, n), due + n, Outcome::Failed)
+                    .unwrap()
+                    .as_secs(),
+            );
+        }
+        assert_eq!(waits, [60, 120, 240, 480, 960, 1800, 1800]);
+        // The regular trigger is due, but the retry time rules: idle, so the loop publishes.
+        assert_eq!(s.plan(at(t0, 7), due + 7, None, true, false), Plan::Idle);
+        assert!(matches!(
+            s.plan(at(t0, 6 + 1800), due + 1806, None, true, false),
+            Plan::Refresh { .. }
+        ));
+        // A success resets the counts and keeps the draw.
+        s.outcome(at(t0, 2000), due + 2000, Outcome::Done);
+        assert_eq!((s.failures, s.stops, s.retry_at), (0, 0, None));
+        assert_eq!(s.due_unix(), Some(due));
+    }
+
+    /// Once the refresh has given way for 30 minutes, a try that is stopped leads straight
+    /// to one that does not yield; a try planned after that does not yield either.
+    #[test]
+    fn past_patience_the_next_try_goes_ahead_at_once() {
+        let t0 = Instant::now();
+        let mut s = RefreshSchedule::default();
+        s.consensus(0, 3600, 3 * 3600, 0.0);
+        let due = 3600 + 45 * 60;
+        assert!(matches!(
+            s.plan(t0, due, None, true, true),
+            Plan::Wait { .. }
+        ));
+        // A yielding try that was stopped as the patience ran out.
+        let late = at(t0, 30 * 60 + 1);
+        assert_eq!(
+            s.outcome(late, due + 1801, Outcome::Stopped),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            s.plan(late, due + 1801, None, true, true),
+            Plan::Refresh {
+                mode: RefreshMode::Auto,
+                yields: false,
+                forced: false
+            },
+            "busy or not, it goes ahead"
+        );
+    }
+
+    /// A console refresh: `identity` and `deflate` start at once and accept a consensus as
+    /// old as the one in hand; a plain `refresh` waits for busy tunnels like the regular one.
+    #[test]
+    fn console_refreshes() {
+        let t0 = Instant::now();
+        let mut s = RefreshSchedule::default();
+        s.consensus(0, 3600, 3 * 3600, 0.5);
+        assert_eq!(
+            s.plan(t0, 100, Some(RefreshMode::Identity), true, true),
+            Plan::Refresh {
+                mode: RefreshMode::Identity,
+                yields: false,
+                forced: true
+            }
+        );
+        assert_eq!(
+            s.plan(t0, 100, Some(RefreshMode::Auto), true, true),
+            Plan::Wait { first: true }
+        );
+        assert_eq!(
+            s.plan(at(t0, 5), 105, None, true, false),
+            Plan::Refresh {
+                mode: RefreshMode::Auto,
+                yields: true,
+                forced: true
+            }
+        );
+        s.outcome(at(t0, 200), 200, Outcome::Done);
+        assert!(!s.asked);
+    }
+
+    /// What a refresh's result counts as: a stop for tunnels is not a failure, and a
+    /// consensus too large for the device is a failure of its own.
+    #[test]
+    fn a_result_counts_as_the_right_outcome() {
+        assert_eq!(outcome_of(&Ok(())), Outcome::Done);
+        assert_eq!(outcome_of(&Err(TUNNELS_BUSY)), Outcome::Stopped);
+        assert_eq!(outcome_of(&Err(CONSENSUS_TOO_LARGE)), Outcome::TooLarge);
+        assert_eq!(outcome_of(&Err(Error::Timeout("x"))), Outcome::Failed);
+        assert_eq!(
+            outcome_of(&Err(crate::dir::NOT_NEWER)),
+            Outcome::Failed,
+            "a directory without the newer consensus yet: try again in a minute"
+        );
+    }
+
+    /// Tunnels count as busy for ten seconds after their last bulk traffic, no longer.
+    #[test]
+    fn the_quiet_window_is_ten_seconds() {
+        assert!(!tunnels_busy(None));
+        assert!(tunnels_busy(Some(Duration::ZERO)));
+        assert!(tunnels_busy(Some(Duration::from_millis(9_999))));
+        assert!(!tunnels_busy(Some(Duration::from_secs(10))));
+    }
+
+    /// A scheduled refresh wants a newer consensus; one from the console accepts one as old;
+    /// the bootstrap has none to compare with.
+    #[test]
+    fn the_floor_a_refresh_sets() {
+        assert_eq!(consensus_floor(Some(7), false), Some((7, false)));
+        assert_eq!(consensus_floor(Some(7), true), Some((7, true)));
+        assert_eq!(consensus_floor(None, true), None);
+    }
+
+    /// A refresh that completes after three stops leaves the stop count at zero: the next one
+    /// yields to tunnels again.
+    #[test]
+    fn a_success_clears_the_stops() {
+        let t0 = Instant::now();
+        let mut s = RefreshSchedule::default();
+        s.consensus(0, 3600, 3 * 3600, 0.0);
+        let due = 3600 + 45 * 60;
+        for n in 0..3 {
+            s.outcome(at(t0, n), due + n, Outcome::Stopped);
+        }
+        let later = at(t0, 900);
+        assert!(matches!(
+            s.plan(later, due + 900, None, true, false),
+            Plan::Refresh { yields: false, .. }
+        ));
+        s.outcome(later, due + 900, Outcome::Done);
+        assert_eq!(s.stops, 0);
+        s.consensus(3600, 7200, 4 * 3600, 0.0);
+        assert!(matches!(
+            s.plan(at(t0, 5000), 7200 + 45 * 60, None, true, false),
+            Plan::Refresh { yields: true, .. }
+        ));
+    }
+
+    /// A consensus over the cap is tried again after six hours, not every few minutes.
+    #[test]
+    fn a_consensus_too_large_waits_six_hours() {
+        let t0 = Instant::now();
+        let mut s = RefreshSchedule::default();
+        s.consensus(0, 3600, 3 * 3600, 0.0);
+        let due = 3600 + 45 * 60;
+        assert_eq!(
+            s.outcome(t0, due, Outcome::TooLarge),
+            Some(Duration::from_secs(6 * 3600))
+        );
+        assert_eq!(
+            s.plan(at(t0, 6 * 3600 - 1), due, None, true, false),
+            Plan::Idle
+        );
+        assert!(matches!(
+            s.plan(at(t0, 6 * 3600), due, None, true, false),
+            Plan::Refresh { .. }
+        ));
+    }
+
+    /// The patience ends ten minutes before the consensus in hand expires, however late in
+    /// its window the refresh was drawn: drawn at the very end, it does not wait at all.
+    #[test]
+    fn patience_ends_before_the_consensus_does() {
+        let t0 = Instant::now();
+        let (va, fu, vu) = (0, 3600, 3 * 3600);
+        let mut s = RefreshSchedule::default();
+        s.consensus(va, fu, vu, 1.0);
+        let due = s.due_unix().unwrap();
+        assert!(due + PATIENCE_MARGIN > vu, "a late draw: {due}");
+        assert!(matches!(
+            s.plan(t0, due, None, true, true),
+            Plan::Refresh { yields: false, .. }
+        ));
+        // Drawn at 9,000 s: 30 minutes would run to 10,800, so it ends at 10,200.
+        let mut s = RefreshSchedule::default();
+        s.consensus(va, fu, vu, (9000.0 - 6300.0) / (10237.0 - 6300.0));
+        let due = s.due_unix().unwrap();
+        assert!((8999..=9001).contains(&due), "{due}");
+        assert!(matches!(
+            s.plan(t0, due, None, true, true),
+            Plan::Wait { .. }
+        ));
+        let late = vu - PATIENCE_MARGIN;
+        assert!(matches!(
+            s.plan(at(t0, late - due - 1), late - 1, None, true, true),
+            Plan::Wait { .. } | Plan::Idle
+        ));
+        assert!(matches!(
+            s.plan(at(t0, late - due + 5), late + 5, None, true, true),
+            Plan::Refresh { yields: false, .. }
+        ));
+        // And a stop near the end waits no longer than what is left.
+        let mut s = RefreshSchedule::default();
+        s.consensus(va, fu, vu, 0.0);
+        s.plan(t0, 6300, None, true, false);
+        assert_eq!(
+            s.outcome(at(t0, 100), late - 30, Outcome::Stopped),
+            Some(Duration::from_secs(30))
+        );
+    }
+
+    /// Compressed only with the memory for it and no bulk traffic, unless asked for.
+    #[test]
+    fn when_the_consensus_comes_compressed() {
+        assert!(compression(RefreshMode::Auto, DEFLATE_FREE, false).is_ok());
+        assert!(compression(RefreshMode::Auto, DEFLATE_FREE - 1, false).is_err());
+        assert!(compression(RefreshMode::Auto, usize::MAX, true).is_err());
+        assert!(compression(RefreshMode::Deflate, 0, true).is_ok());
+        assert!(compression(RefreshMode::Identity, usize::MAX, false).is_err());
+    }
+
+    /// Flash for the wear count in the simulation below.
+    struct CountingSectors {
+        bytes: Vec<u8>,
+        erases: Vec<u32>,
+    }
+
+    impl crate::netdir::Sectors for CountingSectors {
+        fn size(&self) -> usize {
+            self.bytes.len()
+        }
+        fn erase_sector(&mut self, offset: usize) -> Result<()> {
+            self.erases[offset / crate::netdir::SECTOR] += 1;
+            Ok(())
+        }
+        fn write(&mut self, offset: usize, data: &[u8]) -> Result<()> {
+            self.bytes[offset..offset + data.len()].copy_from_slice(data);
+            Ok(())
+        }
+        fn read(&self, offset: usize, buf: &mut [u8]) -> Result<()> {
+            buf.copy_from_slice(&self.bytes[offset..offset + buf.len()]);
+            Ok(())
+        }
+    }
+
+    /// What six simulated hours of a trickle pattern did.
+    struct Trickle {
+        /// Seconds from each regular refresh coming due to its completion.
+        completions: Vec<u64>,
+        stopped: u32,
+        discarded_bytes: u64,
+        /// The most erases of any one sector, per day.
+        worst_sector_erases_a_day: f64,
+    }
+
+    /// Six hours of a tunnel that moves one second of bulk data every `gaps` seconds (a
+    /// random pick each time), and the refresh schedule driving refreshes against it: a
+    /// consensus download takes 110 s (3.3 MB) and is stopped by bulk traffic while the
+    /// refresh yields, the microdescriptors 40 s more; records go to a 1.5 MB scratch
+    /// partition as the consensus arrives, 4,745 of them in a full one.
+    fn trickle(gaps: core::ops::RangeInclusive<u64>, seed: u64) -> Trickle {
+        let t0 = Instant::now();
+        let mut rng = seed;
+        let mut next = |range: &core::ops::RangeInclusive<u64>| {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            range.start() + (rng >> 33) % (range.end() - range.start() + 1)
+        };
+        let horizon = 6 * 3600u64;
+        let mut bursts = Vec::new();
+        let mut b = next(&gaps);
+        while b < horizon {
+            bursts.push(b);
+            b += next(&gaps);
+        }
+        let bulk_within = |t: u64, window: u64| bursts.iter().any(|&b| b <= t && t - b < window);
+        let mut scratch = crate::netdir::SectorScratch::new(CountingSectors {
+            bytes: vec![0; 0x170000],
+            erases: vec![0; 0x170000 / crate::netdir::SECTOR],
+        });
+        let mut s = RefreshSchedule::default();
+        // A consensus that came out an hour before the simulation; its refresh is due at once.
+        let mut valid_after = 1_800_000_000u64 - 105 * 60;
+        s.consensus(valid_after, valid_after + 3600, valid_after + 3 * 3600, 0.0);
+        let mut due_since = Some(0u64);
+        let mut out = Trickle {
+            completions: Vec::new(),
+            stopped: 0,
+            discarded_bytes: 0,
+            worst_sector_erases_a_day: 0.0,
+        };
+        let mut running: Option<(u64, bool)> = None;
+        for t in 0..horizon {
+            let now = at(t0, t);
+            let unix = 1_800_000_000 + t;
+            if let Some((start, yields)) = running {
+                let elapsed = t - start;
+                let records = (4745 * elapsed.min(110) / 110) as usize;
+                use crate::netdir::Scratch;
+                while scratch.len() / 64 < records {
+                    scratch.append(&[0u8; 64]).unwrap();
+                }
+                if elapsed < 110 && yields && bulk_within(t, 2) {
+                    out.stopped += 1;
+                    out.discarded_bytes += 3_300_000 * elapsed / 110;
+                    s.outcome(now, unix, Outcome::Stopped);
+                    running = None;
+                } else if elapsed >= 150 {
+                    s.outcome(now, unix, Outcome::Done);
+                    out.completions.push(t - due_since.take().unwrap());
+                    // The newest consensus came out at the last full hour.
+                    valid_after = unix / 3600 * 3600;
+                    s.consensus(valid_after, valid_after + 3600, valid_after + 3 * 3600, 0.5);
+                    running = None;
+                }
+                continue;
+            }
+            if due_since.is_none() && s.due_unix().is_some_and(|at| unix >= at) {
+                due_since = Some(t);
+            }
+            if let Plan::Refresh { yields, .. } = s.plan(now, unix, None, true, bulk_within(t, 10))
+            {
+                use crate::netdir::Scratch;
+                scratch.reset().unwrap();
+                running = Some((t, yields));
+            }
+        }
+        let worst = scratch
+            .flash_mut()
+            .erases
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0);
+        out.worst_sector_erases_a_day = f64::from(worst) * 86_400.0 / horizon as f64;
+        out
+    }
+
+    /// The reviewer's pattern: one second of bulk data every 37 to 97 s. Before, the refresh
+    /// never completed in six hours: every download was stopped part way, and the next began
+    /// after ten quiet seconds. Now each regular refresh completes within its 30 minutes of
+    /// patience plus one try, a few partial downloads are thrown away instead of hundreds,
+    /// and no flash sector is erased more than a few times a day.
+    #[test]
+    fn a_chatty_tunnel_cannot_stop_the_consensus_refreshing() {
+        for seed in [1, 2, 3, 4, 5] {
+            let r = trickle(37..=97, seed);
+            assert!(
+                r.completions.len() >= 2,
+                "seed {seed}: {} refreshes",
+                r.completions.len()
+            );
+            for &took in &r.completions {
+                // Patience, one yielding try stopped as it ran out, one try that goes ahead.
+                assert!(took <= 30 * 60 + 110 + 150 + 10, "seed {seed}: {took} s");
+            }
+            // Three stopped tries, a few minutes apart, then one that goes ahead.
+            assert!(
+                r.stopped <= 3 * r.completions.len() as u32,
+                "seed {seed}: {} stops",
+                r.stopped
+            );
+            for &took in &r.completions {
+                assert!(took <= 15 * 60, "seed {seed}: {took} s");
+            }
+            assert!(
+                r.discarded_bytes < 5_000_000 * r.completions.len() as u64,
+                "seed {seed}: {} bytes",
+                r.discarded_bytes
+            );
+            assert!(
+                r.worst_sector_erases_a_day < 30.0,
+                "seed {seed}: {}",
+                r.worst_sector_erases_a_day
+            );
+        }
+        // Tunnels busy without a break: the refresh waits out its patience and then goes.
+        let r = trickle(1..=1, 9);
+        assert!(!r.completions.is_empty());
+        for &took in &r.completions {
+            assert!((30 * 60..=30 * 60 + 160).contains(&took), "{took} s");
+        }
     }
 
     fn service() -> OnionService {
@@ -1479,11 +2082,14 @@ mod tests {
             "the slot was free while the inflater lived"
         );
 
-        // Uncompressed: no inflater, and no wait for a slot someone else holds.
+        // Uncompressed: no inflater, and no wait for either slot someone else holds; the
+        // same when the gauge says the heap is short of what a compressed refresh wants.
         let svc = service();
         let none = run(async move {
-            let _held = heavy().await;
-            svc.refresh_inflater(RefreshMode::Identity).await.is_none()
+            let _held = (crate::rt::background().await, heavy().await);
+            let identity = svc.refresh_inflater(RefreshMode::Identity).await.is_none();
+            let _gauges = crate::rt::set_test_gauges(DEFLATE_FREE - 1, DEFLATE_FREE);
+            identity && svc.refresh_inflater(RefreshMode::Auto).await.is_none()
         });
         assert!(none);
     }

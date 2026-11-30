@@ -41,7 +41,7 @@ fastest and (bar `"z"`) the smallest build.
 ## Layout
 
 ```
-Cargo.toml            standalone project (own empty [workspace]); feature: bench (off by default)
+Cargo.toml            standalone project (own empty [workspace]); features: bench, diag (both off)
 .cargo/config.toml    target xtensa-esp32-espidf, build-std, ESP-IDF version, cargo runner
 rust-toolchain.toml   channel = "esp"
 build.rs              embuild glue; exports the cargo profile name to the firmware
@@ -165,7 +165,7 @@ UART0, 115200 8N1. ESP-IDF log lines (`I (123) tag: ...`) are interleaved with s
 | `SNTP` | whether the clock was set (only after a successful connect) |
 | `STACK` | never-used stack bytes of the main task and the two idle tasks |
 | `CONSOLE` | console replies |
-| `HEAPMAP` | `heap-blocks`: one region's blocks in address order, `u<bytes>` in use and `f<bytes>` free for blocks of 1 KB or more, `u<count>:<bytes>` / `f<count>:<bytes>` for runs of smaller ones |
+| `HEAPMAP` | `heap-blocks` (diagnostics build): one region's blocks in address order, `u<bytes>` in use and `f<bytes>` free for blocks of 1 KB or more, `u<count>:<bytes>` / `f<count>:<bytes>` for runs of smaller ones |
 | `FAIL` / `FATAL` | a step failed / start-up aborted |
 | `DONE` | end of the boot sequence |
 
@@ -173,15 +173,18 @@ Console commands (one line each): `wifi <ssid> [password]` stores credentials in
 `shadenet` (keys `ssid`, `pass`) and reboots; `wifi-clear`; `set <key> <value>`, `get <key>`
 and `unset <key>` for the node settings listed in the project README; `drain on|off`;
 `refresh [deflate|identity]` fetches a new consensus now (plain `refresh` decides as the
-hourly refresh does and waits while tunnels move data; `deflate` and `identity` start at once,
-compressed if the inflater's 43 KB block can be had or uncompressed; the result is one
-`consensus refresh done` or `failed` log line); `heap`; `heap-regions` prints ESP-IDF's
-per-region summary (size, free, largest free block, allocated and free block counts);
-`heap-blocks` prints `HEAPMAP` lines, the block layout of each region that has a free block of
-2 KB or more; `hog <KB> [<piece KB>]` holds that much heap (in pieces of the given size, else
-one block; fallible allocations, so it takes what it can) to test how the node copes with
-memory short, and `hog 0` gives it back; `reboot`; `help`. The console has its own thread and
-answers while the main task is busy.
+scheduled refresh does and waits while tunnels carry bulk traffic; `deflate` and `identity`
+start at once, the consensus compressed if the 43 KB inflater can be had or uncompressed;
+the result is one `consensus refresh done`, `stopped` or `failed` log line); `heap`;
+`heap-regions` prints ESP-IDF's per-region summary (size, free, largest free block,
+allocated and free block counts); `reboot`; `help`. Built with `--features diag` (a test
+image, not one to leave serving) the console also has `heap-blocks`, which prints `HEAPMAP`
+lines, the block layout of each region that has a free block of 2 KB or more; `hog <KB>
+[<piece KB>]`, which holds that much heap (in pieces of the given size, else one block;
+fallible allocations, so it takes what it can) until `hog 0`; `publish`, which publishes the
+descriptor again now; and `link-drop`, which drops the link to the guard so it is rebuilt.
+With those, a publish and a link rebuild were shown to fail cleanly and recover when memory
+was held back. The console has its own thread and answers while the main task is busy.
 
 ## Results
 
