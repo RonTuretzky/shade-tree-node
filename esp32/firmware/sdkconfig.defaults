@@ -68,9 +68,12 @@ CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=8
 # frame waiting for reordering.
 CONFIG_ESP_WIFI_RX_BA_WIN=4
 
-# Station only: no soft-AP and no WPA2/3-Enterprise (802.1X) code. Measured: 53 KB less
-# flash, 0.8 KB more free heap.
-CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
+# Soft-AP support is compiled in for setup mode (the hotspot, `src/setup.rs`), which is a
+# separate boot: node mode keeps the radio in station mode and never starts the access point,
+# its DHCP server, DNS, HTTP or mDNS. What it costs node mode is esp-idf-svc's idle AP netif
+# (EspWifi always makes one when soft-AP is compiled in). No WPA2/3-Enterprise (802.1X) code.
+# Measured before setup mode existed: soft-AP and Enterprise off together saved 53 KB of
+# flash and 0.8 KB of heap.
 CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n
 
 # --- Console / logs ----------------------------------------------------------------------

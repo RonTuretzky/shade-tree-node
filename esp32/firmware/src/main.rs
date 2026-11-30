@@ -1,19 +1,24 @@
 //! ShadeNet Shade Tree node firmware for the ESP32 (ESP-IDF, Rust `std`).
 //!
 //! Boot sequence:
-//!   1. chip + heap report, NVS, serial console;
-//!   2. `bench` feature: scratch-partition self-test, verifier benchmark without the radio;
-//!   3. Wi-Fi driver up in station mode (not connected);
-//!   4. `bench` feature: one scan, verifier benchmark beside the running radio;
-//!   5. connect with the credentials stored in NVS, if any, and start SNTP;
-//!   6. `DONE` marker, then the node (`node::run`), which runs until power-off.
+//!   1. chip + heap report, NVS, serial console, the BOOT button watch;
+//!   2. setup mode instead of the rest, when asked for or when the settings are not complete
+//!      (`mode.rs`; `setup::run`, which ends with a restart);
+//!   3. `bench` feature: scratch-partition self-test, verifier benchmark without the radio;
+//!   4. Wi-Fi driver up in station mode (not connected);
+//!   5. `bench` feature: one scan, verifier benchmark beside the running radio;
+//!   6. connect with the credentials stored in NVS and start SNTP (setup mode after
+//!      `mode::UNREACHABLE` without a connection);
+//!   7. `DONE` marker, then the node (`node::run`), which runs until power-off.
 //!
 //! Every machine-readable line starts with an upper-case marker followed by `key=value`
 //! pairs; see README.md for the list.
 
 mod http;
+mod mode;
 mod node;
 mod platform;
+mod setup;
 
 #[cfg(feature = "bench")]
 mod bench;
@@ -60,6 +65,7 @@ fn run() -> Result<()> {
     );
     platform::log_chip_info();
     platform::log_heap("boot");
+    let crashes = mode::setup_crash_count();
 
     let peripherals = Peripherals::take()?;
     let sysloop = EspSystemEventLoop::take()?;
@@ -68,6 +74,59 @@ fn run() -> Result<()> {
     platform::log_heap("after_nvs");
     platform::console_start(nvs.clone())?;
     platform::log_heap("after_console");
+
+    let unserved = mode::unserved(&nvs);
+    let (marker, set_up, boot) = boot_mode(&nvs, crashes, unserved);
+    if let mode::BootMode::Setup { reason, pressed } = boot {
+        mode::note_boot(true, crashes);
+        if set_up {
+            // Only a set-up board can give up on setup mode, so only its starts are counted.
+            mode::starting(&nvs, unserved);
+        }
+        if pressed {
+            // The hold that asked for this boot is proof of presence, like a press now.
+            mode::note_press_now();
+        }
+        if let Err(error) = mode::watch_button(true) {
+            println!("MODE warning=\"BOOT button not watched: {error:#}\"");
+        }
+        println!("MODE mode=setup reason={reason:?}");
+        // Does not return unless setup mode cannot serve.
+        let result = setup::run(peripherals.modem, sysloop, nvs.clone(), reason);
+        println!(
+            "FATAL msg=\"setup mode cannot serve: {:#}\"",
+            result.err().unwrap_or_else(|| anyhow::anyhow!("?"))
+        );
+        if shadenode_setup::setup_needed_by(|key| setting(&nvs, key)).is_none() {
+            // Set up already: run as a node rather than sit deaf.
+            let _ = mode::clear(&nvs);
+            println!("MODE next=node reason=setup_failed rebooting=1");
+            std::thread::sleep(Duration::from_secs(5));
+            platform::reboot();
+        }
+        // Not set up: it cannot be a node. Try again in a minute (the console works
+        // meanwhile, for repair).
+        println!("MODE next=setup reason=retry rebooting_in_s=60");
+        std::thread::sleep(Duration::from_secs(60));
+        platform::reboot();
+    }
+    mode::note_boot(false, 0);
+    if marker || unserved > 0 {
+        // Setup mode gave up on itself (crashes, or starts that never served), or was left
+        // by hand: run as a node from now on.
+        match mode::clear(&nvs) {
+            Ok(()) if marker => println!(
+                "MODE setup_marker=cleared setup_crashes={crashes} setup_unserved={unserved}"
+            ),
+            Ok(()) => {}
+            Err(error) => println!("MODE warning=\"setup marker not cleared: {error:#}\""),
+        }
+    }
+    // The node must not depend on the button.
+    if let Err(error) = mode::watch_button(false) {
+        println!("MODE warning=\"BOOT button not watched: {error:#}\"");
+    }
+    println!("MODE mode=node");
 
     #[cfg(feature = "bench")]
     {
@@ -116,10 +175,16 @@ fn run() -> Result<()> {
             // An association attempt can time out for no better reason than a busy channel;
             // a node with credentials keeps trying instead of sitting dark.
             let mut attempt = 0u32;
+            let mut offline = shadenode_setup::device::Offline::default();
             let mut result = wifi.connect(&credentials);
             while let Err(error) = &result {
                 attempt += 1;
                 println!("WIFI state=connect_failed attempt={attempt} msg=\"{error:#}\"");
+                let now = Duration::from_micros(platform::now_us() as u64);
+                if offline.check(false, now) {
+                    mode::reboot_into_setup(&nvs, mode::Entry::Unreachable);
+                }
+                mode::button_service(&nvs);
                 std::thread::sleep(Duration::from_secs(u64::from(attempt.min(6)) * 5));
                 result = wifi.reconnect();
             }
@@ -146,7 +211,7 @@ fn run() -> Result<()> {
     platform::thread_leak_report();
     if !wifi.is_connected() {
         println!("NODE state=waiting reason=no_network hint=\"send: wifi <ssid> <password>\"");
-        idle_forever(wifi);
+        idle_forever(wifi, &nvs);
     }
     // Does not return while the node is up: `wifi` and `_sntp` stop when dropped.
     node::run(node::Platform {
@@ -156,10 +221,51 @@ fn run() -> Result<()> {
     })
 }
 
+/// This boot's mode: a stored request for setup mode (`mode.rs`), settings that are not
+/// complete enough for a node (`shadenode_setup::setup_needed_by`), and setup-mode crashes in a
+/// row and setup-mode starts that never served; the decision itself is
+/// `shadenode_setup::device::boot_mode`. Also says whether a marker is stored and whether the
+/// board is set up.
+fn boot_mode(
+    nvs: &EspDefaultNvsPartition,
+    crashes: u32,
+    unserved: u32,
+) -> (bool, bool, mode::BootMode) {
+    let marker = mode::marker(nvs);
+    if let Err(error) = &marker {
+        println!("MODE warning=\"setup marker unreadable: {error}\"");
+    }
+    let needed = shadenode_setup::setup_needed_by(|key| setting(nvs, key));
+    if let Some(needed) = &needed {
+        println!("MODE setup_needed={needed:?}");
+    }
+    let stored = !matches!(marker, Ok(None));
+    let set_up = needed.is_none();
+    let marker = marker.as_ref().map(|m| m.as_deref()).map_err(Clone::clone);
+    let mode = shadenode_setup::device::boot_mode(marker, needed, crashes, unserved);
+    (stored, set_up, mode)
+}
+
+/// One setting as `Platform::get` reads it: absent and empty are both `None`.
+fn setting(nvs: &EspDefaultNvsPartition, key: &str) -> Result<Option<String>, String> {
+    let store = esp_idf_svc::nvs::EspNvs::new(nvs.clone(), platform::NVS_NAMESPACE, true)
+        .map_err(|e| e.to_string())?;
+    let Some(len) = store.str_len(key).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let mut buf = vec![0u8; len + 1];
+    Ok(store
+        .get_str(key, &mut buf)
+        .map_err(|e| e.to_string())?
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned))
+}
+
 /// No network: keep the radio and the console alive so credentials can be entered.
-fn idle_forever(_wifi: WifiStation) -> ! {
+fn idle_forever(_wifi: WifiStation, nvs: &EspDefaultNvsPartition) -> ! {
     loop {
-        std::thread::sleep(Duration::from_secs(60));
+        mode::button_service(nvs);
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 

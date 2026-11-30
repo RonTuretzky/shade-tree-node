@@ -40,8 +40,8 @@ crates/microtor    Tor client + v3 onion-service host and client, no async runti
 crates/shadenode   the Shade Tree node: envelope checks, RLN verifier, sessions, spent set,
                    egress, heartbeat, chain roots, slashing, canary
 crates/host        the same stack as a desktop process (development and interop tests)
-crates/setup       phone setup (hotspot, captive page, wallet and bond), host-tested; not yet
-                   wired into the firmware. `cargo run -p shadenode-setup --example simulator`
+crates/setup       phone setup (hotspot, captive page, wallet and bond, mDNS name), host-tested;
+                   the firmware's setup mode runs it. `cargo run -p shadenode-setup --example simulator`
 firmware/          ESP-IDF std firmware: Wi-Fi, NVS keys and settings, flash scratch, console
 tools/             generator for the directory-authority table
 firmware/tools/    flash, provision, capture, and sticker.py (the setup sticker)

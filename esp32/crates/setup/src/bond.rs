@@ -342,6 +342,14 @@ impl Chain {
         let age = |at: Option<Duration>| Self::age(at, now);
         let active = now.saturating_sub(s.page_seen) < PAGE_ACTIVE;
         let fees_age = age(self.fees.as_ref().map(|f| f.1));
+        if s.saved.operator_done() || s.authorized.is_some() {
+            // Bonded: only the wallet's balance, for the page (the owner tops it up for the
+            // gas of slash transactions). Once, then every few seconds while the page is used.
+            let ready = matches!(s.wallet, WalletState::Ready { .. });
+            let balance_age = age(self.balance.as_ref().map(|b| b.1));
+            let due = self.balance.is_none() || active && balance_age >= BALANCE_ACTIVE;
+            return (ready && due).then_some(Call::Balance);
+        }
         // Needs no wallet: the owner sees real numbers before agreeing.
         if self.bond_wei.is_none() {
             return Some(Call::Bond);
@@ -501,8 +509,8 @@ impl<P: Platform> Setup<P> {
 
     /// Whether the worker has chain work to do now (only asked while on Wi-Fi).
     pub(crate) fn chain_due(&self, s: &State, now: Duration) -> bool {
-        let eligible = s.fault.is_none() && !s.saved.operator_done() && s.authorized.is_none();
-        eligible
+        // A bonded board still reads its balance ([`Chain::plan`] asks for nothing else then).
+        s.fault.is_none()
             && (s.chain.retry
                 || now >= s.chain.next_at
                     && (self.authorize_due(s) || s.chain.plan(s, now).is_some()))

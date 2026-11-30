@@ -1787,6 +1787,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2059,6 +2065,7 @@ dependencies = [
  "num-bigint",
  "serde_json",
  "shadenode",
+ "shadenode-setup",
  "thiserror 2.0.21",
 ]
 
@@ -2077,6 +2084,20 @@ dependencies = [
  "serde_json",
  "sha2",
  "sha3",
+]
+
+[[package]]
+name = "shadenode-setup"
+version = "0.1.0"
+dependencies = [
+ "k256",
+ "log",
+ "microtor",
+ "num-bigint",
+ "qrcodegen",
+ "serde_json",
+ "sha2",
+ "shadenode",
 ]
 
 [[package]]

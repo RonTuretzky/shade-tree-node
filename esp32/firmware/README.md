@@ -47,7 +47,9 @@ rust-toolchain.toml   channel = "esp"
 build.rs              embuild glue; exports the cargo profile name to the firmware
 sdkconfig.defaults    every non-default ESP-IDF option, with the reason for each
 partitions.csv        4 MB partition table
-src/main.rs           boot sequence, then node::run()
+src/main.rs           boot sequence: setup mode (setup::run) or the node (node::run)
+src/mode.rs           which mode a boot is, the setup_boot marker, the BOOT button watch
+src/setup.rs          setup mode: the setup core on ESP-IDF (AP+STA Wi-Fi, HTTP, DNS, mDNS)
 src/node.rs           the node on the device: NVS keys and settings, flash scratch, status line
 src/http.rs           HTTPS for chain reads and the canary (ESP-IDF client, certificate bundle)
 src/platform.rs       heap/stack helpers, chip info, Wi-Fi STA, NVS credentials, SNTP,
@@ -59,6 +61,8 @@ fixtures/             proof.json, envelope.json, gen/ (host generator)
 tools/flash.sh        flash a build (also the cargo runner)
 tools/capture.py      reset the board and capture UART0 to a file
 tools/provision.py    store Wi-Fi credentials and node settings over the serial console
+tools/sticker.py      the setup sticker; with --port it first writes its password to the board
+tools/setup_client.py drive the setup page over the home network (login, state), for tests
 ```
 
 ## Toolchain
@@ -166,25 +170,319 @@ UART0, 115200 8N1. ESP-IDF log lines (`I (123) tag: ...`) are interleaved with s
 | `STACK` | never-used stack bytes of the main task and the two idle tasks |
 | `CONSOLE` | console replies |
 | `HEAPMAP` | `heap-blocks` (diagnostics build): one region's blocks in address order, `u<bytes>` in use and `f<bytes>` free for blocks of 1 KB or more, `u<count>:<bytes>` / `f<count>:<bytes>` for runs of smaller ones |
+| `MODE` | which mode this boot is (`mode=node`, `mode=setup reason=...`), BOOT button presses and holds, a restart into setup mode (`next=setup reason=...`) |
+| `SETUP` | setup mode: the hotspot's name and address, listeners, joins, scans, JSON-RPC requests (with the lowest free heap during each) |
+| `SETUP_STATUS` | setup mode, every 30 s: the two interface names, heap, and the never-used stack of the worker, each server thread and the system event and timer tasks |
 | `FAIL` / `FATAL` | a step failed / start-up aborted |
 | `DONE` | end of the boot sequence |
 
 Console commands (one line each): `wifi <ssid> [password]` stores credentials in NVS namespace
 `shadenet` (keys `ssid`, `pass`) and reboots; `wifi-clear`; `set <key> <value>`, `get <key>`
-and `unset <key>` for the node settings listed in the project README; `drain on|off`;
+and `unset <key>` for the node settings listed in the project README and the setup keys
+(`ap_pass`, secret like `slash_key`: `get` prints only its length; `bond_ok`, `bond_tx`,
+`setup_wip`, `setup_boot`, `setup_try`); `drain on|off`;
 `refresh [deflate|identity]` fetches a new consensus now (plain `refresh` decides as the
 scheduled refresh does and waits while tunnels carry bulk traffic; `deflate` and `identity`
 start at once, the consensus compressed if the 43 KB inflater can be had or uncompressed;
 the result is one `consensus refresh done`, `stopped` or `failed` log line); `heap`;
 `heap-regions` prints ESP-IDF's per-region summary (size, free, largest free block,
-allocated and free block counts); `reboot`; `help`. Built with `--features diag` (a test
+allocated and free block counts); `setup [unreachable]` restarts into setup mode (see "Setup
+mode"); `reboot`; `help`. Built with `--features diag` (a test
 image, not one to leave serving) the console also has `heap-blocks`, which prints `HEAPMAP`
 lines, the block layout of each region that has a free block of 2 KB or more; `hog <KB>
 [<piece KB>]`, which holds that much heap (in pieces of the given size, else one block;
 fallible allocations, so it takes what it can) until `hog 0`; `publish`, which publishes the
 descriptor again now; and `link-drop`, which drops the link to the guard so it is rebuilt.
 With those, a publish and a link rebuild were shown to fail cleanly and recover when memory
-was held back. The console has its own thread and answers while the main task is busy.
+was held back. The console has its own thread and answers while the main task is busy, in
+both modes; `refresh`, `publish` and `link-drop` act on the node and do nothing in setup mode.
+
+A board with Wi-Fi credentials but none of `operator_sig`, `contract` and `members` boots into
+setup mode, every time, until one of them is set: there is nothing for a node to admit. (Before
+setup mode existed it ran as a node that refused every proof.) When provisioning by hand over
+the console, set those first, or expect `MODE mode=setup reason=NotConfigured` at the next boot.
+
+Opening a serial monitor can look like a BOOT hold. On the usual auto-reset circuit an adapter
+that asserts DTR (without RTS) pulls GPIO0 low; a monitor that opens the port that way and closes
+it 3 to 10 s later looks exactly like a hold and restarts the board into setup mode.
+`tools/capture.py` and `tools/provision.py` release DTR before opening the port and do not. A
+hold longer than 10 s counts for nothing, so a monitor left open for longer does not either.
+
+## Setup mode
+
+A separate boot (`src/mode.rs`): it never starts Tor or the node, and node mode never starts
+the access point, its DHCP and DNS servers, the web server or mDNS. A boot is setup mode when
+
+| Why | `setup_reason()` | How a set-up board ends it by itself |
+|---|---|---|
+| no Wi-Fi credentials | `NoCredentials` | (not set up: only the owner, on the page) |
+| the settings are not complete (`setup_needed_by`) | `NotConfigured` | (not set up: only the owner) |
+| BOOT held for 3 to 10 s and released, at boot or while the node runs | `Button` | 15 minutes without use of the page |
+| console `setup` | `Console` (not counted as a press for the backup key) | 15 minutes without use |
+| node mode could not join the saved network for 10 minutes (at boot or later), console `setup unreachable`, or a marker that cannot be read or is unknown | `NetworkUnreachable` | 2 minutes without use once it is back on its network; 15 minutes otherwise |
+
+"Use" is an authenticated request from the page (any over the hotspot, or one with a session on
+the home network). A board that is not set up cannot run as a node and stays in setup mode.
+
+The last three rows are kept in the `setup_boot` NVS marker, which setup mode removes when it
+restarts the board as a node: a reset in the middle of setup mode comes back to setup mode with
+the same reason. To leave by hand: `unset setup_boot`, then `reboot` (the node starts if the
+settings are complete).
+
+Ways out if setup mode misbehaves, for a set-up board:
+
+* It cannot serve (the access point does not start, the two interfaces do not come up with
+  the names `ap<n>` and `st<n>` within 10 s, a listener cannot be bound, the home-network
+  listener cannot be bound for 10 s, the access point stops, or an interface's name changes
+  under its sockets later, which is what an interface that stopped and started again looks
+  like): `FATAL msg="setup mode cannot serve: ..."`, the marker is removed and the board
+  restarts as a node. A board that is not set up restarts into setup mode a minute later
+  instead, and keeps trying.
+* It never reaches `SETUP state=serving`, three setup-mode boots in a row, whatever ended
+  them: the next boot is a node. This catches what the crash count cannot, a reset that reads
+  as power-on (a supply that collapses when the access point starts; on the ESP32 the EN pin
+  reads as power-on too). It costs two NVS writes per setup-mode boot of a set-up board and
+  none in node mode: `setup_try` is written (the count plus one) when setup mode starts and
+  removed when it serves.
+* The worker stops returning from `Setup::poll` for 3 minutes (the longest a poll blocks is
+  one 15 s HTTPS request): the BOOT button's timer, outside the worker, aborts, which resets
+  the board as a panic, so the crash count sees it.
+* It crashes (panic or abort, a watchdog, a brownout) three setup-mode boots in a row: the next
+  boot is a node and the marker is removed (`MODE setup_marker=cleared reason=setup_crashes`).
+  The count lives in RTC slow memory (`.rtc_noinit`, 12 bytes: a magic word, the last boot's
+  mode, the count), written once per boot and never to flash; a power-on clears it, and so
+  does any boot that is not a crashed setup mode. Every boot logs
+  `MODE reset=<reason> setup_crashes=<n>`; a node boot that gives up on setup mode logs
+  `MODE setup_marker=cleared setup_crashes=<n> setup_unserved=<n>`.
+* The 15-minute return above.
+
+The BOOT button (GPIO0) is sampled every 50 ms by an `esp_timer` whose callback only updates
+atomics; the main loop of either mode logs and acts (within a few seconds in node mode, up to
+about half a minute while it is still trying to join its network at boot). GPIO0 held during a
+reset starts the ROM bootloader, so the restart comes after the release.
+
+What `src/setup.rs` runs, against one `shadenode_setup::Setup` (see
+`crates/setup/src/platform.rs` for the contract):
+
+* Wi-Fi in AP+STA mode. The radio starts in station mode first and only then is `Setup::new`
+  called, because it draws the login secret (and a missing hotspot password) from
+  `esp_fill_random`, and ESP-IDF documents the ESP32's generator as a true random source only
+  while Wi-Fi or Bluetooth is enabled (or the bootloader's entropy source is), and as
+  pseudo-random otherwise. Then the driver is stopped, the hotspot is configured, and the
+  driver started again: esp-idf-svc sets the AP+STA mode before the access point's
+  configuration, so on a running driver the access point could come up for a moment with
+  the driver's previous (possibly open) configuration; stopped, it transmits nothing until
+  WPA2 is in place. The hotspot is (WPA2, `ShadeNode-XXXX` from `ap_pass`,
+  channel 6 until the station joins a network, 4 clients) at 10.231.83.1/24, whose DHCP
+  server names the board as the DNS server. Joins set only the station's configuration, so
+  the hotspot stays up; each join makes three association attempts and turns the driver's
+  reason codes into the page's explanations; no DHCP lease within 20 s is `NoAddress`.
+* HTTP on port 80, one listener per interface, each bound to its interface's address **and**
+  to the interface itself with `SO_BINDTODEVICE` (lwIP checks the receiving netif for
+  listening and connected PCBs, `tcp_in.c`, and UDP ones, `udp.c`), so a packet for the
+  hotspot address that arrives over the home network finds no listener. ESP-IDF only adds an
+  interface to lwIP when the interface starts; before that a name lookup gives the loopback's
+  name (`lo0`) or none, and an empty name unbinds. So the names are read only after the access
+  point has started, and setup mode does not serve unless they are `ap<n>` and `st<n>`
+  (`device::check_interface_names`). The home-network listener is bound while the station
+  holds a lease and rebound when the address changes. One request at a time per listener,
+  2 s read timeout, 5 s per request.
+* DNS on UDP 53 of the hotspot interface (`dns::reply`, 3 KB stack), mDNS on UDP 5353 of the
+  station interface (`mdns::reply`, 6 KB stack; implemented in the setup crate: only the
+  board's own name, `A` answered, `AAAA` answered with an `NSEC`; announced twice when the
+  address is new). ESP-IDF's mDNS component is a managed component that this build does not
+  fetch, and the responder needed is under 200 lines.
+* The worker: `Setup::poll` on the main task (32 KB stack, so no extra heap). It also logs
+  what the Wi-Fi event handler noted: the handler runs on the 4 KB system event task and only
+  moves the join along and counts.
+
+The decisions that need no hardware (boot mode from the marker, the settings and the crash
+count; what BOOT samples mean; which interface names may be bound to; how a join's attempts
+end; the 10-minute offline timer) are in `crates/setup/src/device.rs` and tested on a desktop;
+`src/mode.rs` and `src/setup.rs` only feed them the hardware's answers.
+
+Cost to node mode (measured on the board, same NVS, before and after): about 0.9 KB of heap.
+That is 200 bytes of static RAM, plus 668 bytes for the AP netif that esp-idf-svc's `EspWifi`
+always makes once soft-AP is compiled in; it stays idle in node mode. Free heap at
+`node_ready` went from 179,748 to 178,832. That was measured on an earlier base and before the
+review fixes (the button's atomics and the RTC count since add a few dozen bytes of static
+memory); it is to be measured again on this base. The image is 2,220,592 bytes (85 % of the
+app partition; 2,224,368 with `--features diag`); setup mode (the setup core, its page and
+soft-AP) accounts for about 250 KB of it.
+
+### Testing setup mode on the hardware
+
+Not yet done on the board: setup mode has been built and linked, never run. Node mode with
+setup mode's changes was seen to publish, announce (both Elders `staked=true`) and serve a
+fetch on an earlier base; on this base, which changed the node's consensus refresh (a refresh
+due 105 to 170 minutes after the consensus's valid-after, uncompressed while serving, about
+4 MB and up to 15 minutes, and giving way to busy tunnels), node mode with setup mode's
+changes has not run on the board either. Each step says what to look for; `SETUP`, `MODE` and `SETUP_STATUS` are the serial
+markers above. Never send the board's wallet any ETH during these tests. Keep
+`tools/capture.py --until ZZZ_NEVER --timeout 3000` running in a second terminal for the
+serial log, and stop it before any `espflash`, `provision.py` or `sticker.py --port` command
+(one program at a time on the port; opening it resets the board).
+
+Before you start:
+
+1. Back up NVS: `espflash read-flash --chip esp32 0x9000 0x6000 nvs-backup.bin`, then read it
+   again into a second file with `--after no-reset --before no-reset` on both reads (so the
+   board does not boot, and rewrite its NVS, in between) and compare the two with `cmp`. They
+   must be identical, 24,576 bytes and not all `0xFF`. Only then check that you can write it
+   back (`espflash write-bin --chip esp32 0x9000 nvs-backup.bin`) and that the node comes back
+   with the same onion. Keep it private (Wi-Fi password, keys). A restore brings back whatever
+   hotspot password the board had when the backup was made: write the sticker's again
+   afterwards (step 34).
+2. Make the sticker and give the board its password before the first setup-mode boot (a board
+   without `ap_pass` makes up one that nobody knows):
+   `uv run --with segno --with pyserial tools/sticker.py --random-password --save-password ap_pass.txt --port /dev/cu.usbserial-0001 --out sticker.png --svg sticker.svg`.
+   Expect "stored on the board as ap_pass".
+
+The first five checks; do them before anything else:
+
+3. From the serial log only, enter setup mode (console `setup`) and watch the first minute.
+   `SETUP state=hotspot ... ap_netif=ap<n> sta_netif=st<n>` must name two different interfaces
+   (never `lo0`, never empty), and there must be no panic, `Guru Meditation`, `Brownout
+   detector` or reset. The first `SETUP state=hotspot` is the first time the access point
+   transmits; a reset right there points at the supply. Also expect `MODE mode=setup
+   reason=Console`, `SETUP state=serving`, `SETUP wifi=joining`, `SETUP http=listening
+   side=lan ip=<LAN IP>` and `SETUP mdns=up`, and no `NODE` line: Tor must not start.
+4. The way out: console `unset setup_boot`, then `reboot`. Expect `MODE mode=node`, the same
+   `NODE onion=...`, `NODE state=published`, both Elders `staked=true`, a fetch through the
+   node, and `STATUS` lines with `refresh_failed=0` and a `consensus_left_s` counting down.
+   Then `setup` again for the next steps.
+5. Each listener answers on its own side: from a computer on the home network,
+   `curl -s http://<LAN IP>/api/state` gives `{"login":true,...}` (401); from a phone joined
+   to the hotspot, `http://10.231.83.1/api/state` gives the state without a login.
+6. The hotspot listener does not answer from the home network (step 7 is the full test with
+   a forged address).
+7. The listener rule, with a second computer on the home network that can take an address
+   inside the hotspot's subnet (Linux, for example):
+   `sudo ip addr add 10.231.83.77/24 dev wlan0; sudo ip route replace 10.231.83.1/32 via <board LAN IP>`,
+   then `curl -m5 http://10.231.83.1/api/state`. It must fail (connection refused or a
+   timeout), never return JSON, and the serial log must not show `SETUP http=dropped`: that
+   line would mean the listener accepted the connection and only the address check stopped
+   it. `dig @10.231.83.1 example.com +time=2` must time out as well. Undo it with
+   `sudo ip addr del 10.231.83.77/24 dev wlan0`.
+8. The idle return, timed: take every phone off the hotspot and close the page everywhere
+   first (an open page asks for the state every 2 s, and each request over the hotspot counts
+   as use), then leave it unused after step 3 and note the time from
+   `SETUP state=serving` to `SETUP state=restarting next=node`. Expect 15 minutes (console
+   reason). Then `setup unreachable`: expect about 2 minutes from `SETUP http=listening
+   side=lan`. After each, `get setup_boot` says `unset=1` and the node publishes.
+
+Setup mode from the home network (a computer on the same Wi-Fi; `setup_client.py` drives the
+API the way the page's JS does, and refuses to talk to the hotspot side):
+
+9. The hotspot shows in a Wi-Fi scan with the sticker's name, as a secured (WPA2) network from
+   its very first appearance: watch the phone's list while setup mode starts; it must never
+   show as open, even for a few seconds (a phone's Wi-Fi list; on macOS a CoreWLAN
+   `scanForNetworks` script; `system_profiler` hides names).
+10. `dns-sd -G v4 shadenode-xxxx.local` (macOS) or `avahi-resolve -n4 shadenode-xxxx.local`
+   gives the LAN IP; `dns-sd -G v6` gets no address (the board says there is none).
+11. `python3 tools/setup_client.py --host <LAN IP> --password-file ap_pass.txt anon`: `/` 200
+    (the page); `/api/state`, `/wallet.svg`, `scan`, `start`, `backup` and `finish` 401;
+    challenge 200; a foreign `Host` 421; a POST without `X-Shade-Setup` 403. Repeat with
+    `--host shadenode-xxxx.local`.
+12. `... badlogin login`: a wrong password gives 401 ("4 tries left"), then the sticker password
+    gives 200 with a session cookie; replaying the same proof gives 401.
+13. `... login state`: `"via": "lan"`, `"step": "configured"`, the wallet `ready` with its
+    address, `chain.balance` read from Sepolia within a few seconds, and `restart_in` counting
+    down from 900. In a browser, the page at the LAN IP and at `.local`: log in, "already set
+    up", the wallet address with QR and its balance, and Finish says to take the backup key
+    first.
+14. `... login backup`: 403 ("only shown on the board's own Wi-Fi network").
+15. DNS is not on the home side: `dig @<LAN IP> example.com +time=2 +tries=1` times out.
+16. Hold a connection open on the home network while a phone uses the hotspot:
+    `nc <LAN IP> 80` (send nothing), and at once load the page on the phone over the
+    hotspot. The phone's page must load (the listeners are separate), and the idle
+    connection must be closed by the board within about 5 s. The other way round needs a
+    second device on the hotspot running `nc 10.231.83.1 80` while the computer loads the
+    page at the LAN IP.
+17. From the serial log: `SETUP rpc ... heap_low=` (the lowest free heap during each Sepolia
+    request) and `SETUP scan ... heap_low=`; each `SETUP_STATUS` line's `heap_free` at idle,
+    `worker_stack_free` (of 32 KB), `http_ap_stack_free` and `http_lan_stack_free` (of 8 KB),
+    `dns_stack_free` (of 3 KB), `mdns_stack_free` (of 6 KB), `event_stack_free` (the 4 KB
+    system event task) and `timer_stack_free` (the 3.5 KB timer task). Record them in
+    `crates/setup/src/platform.rs` ("Memory", "Threads and stacks"). Under 1 KB free means
+    that thread needs more. `ap_netif=` and `sta_netif=` in every `SETUP_STATUS` line must be
+    the names step 3 showed (setup mode stops if they change, so a change shows as a
+    `FATAL ... changed under its sockets`).
+18. Reset in the middle (replug without touching BOOT): it must come back as setup mode with
+    the same reason and the same hotspot, and `MODE reset=poweron setup_crashes=0`.
+
+The BOOT button and the serial port (a person at the board):
+
+19. Node mode: hold BOOT for 3 to 10 s. Expect `MODE button=held ...`, then after the release
+    `MODE next=setup reason=button` and a normal boot into setup mode. The boot log must say
+    `boot:0x13 (SPI_FAST_FLASH_BOOT)`, never `DOWNLOAD_BOOT`. Then `button_recent: true` in
+    `/api/state` for 3 minutes.
+20. A short press in node mode does nothing; a hold of over 10 s prints
+    `MODE button=held_too_long action=none` and does nothing on release.
+21. At power-up: power the board, then press and hold BOOT (pressing it before power-up starts
+    the ROM bootloader instead; that is the chip, not the firmware) for 3 to 10 s and release.
+    Expect setup mode as in 19.
+22. In setup mode, a press prints `MODE button=pressed`.
+23. Open and close a serial monitor in node mode the way you normally do (`espflash monitor`,
+    `screen`, the IDE's): no `MODE button=held` and no restart into setup mode. If it does
+    restart, that monitor asserts DTR: see the note under "Serial output".
+
+The hotspot side (a phone; a computer that joins the hotspot loses its own network):
+
+24. Scan the sticker's QR code with the phone camera and join. The captive-portal sheet should
+    open by itself within about 10 s (iOS: a "Log In" sheet; Android: a "Sign in to Wi-Fi
+    network" notification). Note what happened, and on which phone. If nothing opens, open
+    `http://10.231.83.1/` by hand; that working without the sheet means the DNS or redirect
+    part failed.
+25. The page needs no login on the hotspot and lists the networks the board can see. After the
+    board has joined the home network (`SETUP http=listening side=lan`), the page must still
+    load over the hotspot.
+26. Wrong home-network password: within about 30 s the page says the network refused the
+    password (three attempts); a name that does not exist says it cannot see it. The hotspot
+    stays up throughout (the phone may drop for a moment when the board changes channel).
+27. Backup key: tap Show backup key without pressing BOOT (it is refused: "Press the BOOT
+    button"). Then press BOOT, tick the box and tap again: the key is shown. Hide it, and do
+    not photograph it.
+28. Before Finish, switch the phone to the home Wi-Fi and open `http://shadenode-xxxx.local/`
+    (some Android versions cannot resolve `.local`) and the IP the page showed, logging in
+    with the sticker password. Then Finish ("Restart the board as a node") from either side:
+    the hotspot disappears and the node publishes within about a minute.
+
+A fresh board, up to "waiting for funds". **Spare board only**: these steps remove a wallet
+key, and on the live node that key holds the bonded operator identity. Do them on a second
+board (flashed with this firmware, any Wi-Fi), never on a bonded node. Never fund it.
+
+29. Spare board: `erase-parts` its `nvs` partition or start from a new one. Its first boot is
+    setup mode with a hotspot password it made up and nobody knows, so at once give it the
+    sticker's: step 2's command (with its own `--save-password` file), then
+    `wifi <ssid> <password>`, which reboots. Expect `MODE mode=setup reason=NotConfigured` and
+    the hotspot under the sticker's name.
+30. On the home network, logged in: the page shows the bond amount and the fee read from
+    Sepolia, and "Set this board up as a node".
+31. Tap it (or `setup_client.py ... --allow-changes login start`). Expect `setup: wallet 0x...`
+    in the log; the page shows the new address with its QR, "Send at least ...", and a balance
+    of 0 read from Sepolia every 10 s. Note the `SETUP rpc` heap figures.
+32. Reset now (the consent step): it comes back in setup mode with the same wallet address and
+    still waiting for funds (`bond_ok` keeps it there), and does not leave by itself (it is not
+    set up).
+33. Crash loop (spare board, set up as a node by hand with `members`): `setup`, then make it
+    crash three times in setup mode (a firmware built with a deliberate panic after
+    `SETUP state=serving`, for example). The fourth boot must be a node with
+    `MODE setup_marker=cleared reason=setup_crashes`.
+
+Finally, on the live board:
+
+34. Write the sticker's password back after any restore:
+    `uv run --with segno --with pyserial tools/sticker.py --password-file ap_pass.txt --port /dev/cu.usbserial-0001 --out sticker.png`
+    (the same password gives the same label). Check the node: the same onion, both Elders
+    `staked=true`, a fetch through it, and the `STATUS` lines. Compare idle `heap_free`,
+    `heap_largest` and `heap_min` with the same base's node without setup mode (setup mode
+    should cost it about 1 KB; figures on an earlier base were about 105 KB and 33 KB), and
+    leave it running through one scheduled consensus refresh: expect `consensus refresh
+    done`, `refreshes` up by one, `refresh_failed=0` and `consensus_bytes` near 4 MB, with no
+    restart and no `MODE next=setup`. A refresh that fails is the node's own business, not
+    setup mode's; it must not restart the board into setup mode (only a network that cannot
+    be joined for 10 minutes does).
 
 ## Results
 
@@ -323,6 +621,9 @@ initial 32 KB main stack was enough. The adjustments were about tooling and meas
 
 ## Not verified
 
+* Setup mode on the board: built and linked, never run (the review fixes included). See "Testing setup mode on the
+  hardware" for what remains (hotspot, DHCP and captive sheet, joins, both listeners and their
+  per-interface binding, DNS, mDNS, the BOOT button, its heap and stacks).
 * A successful Wi-Fi connection, DHCP and SNTP: no credentials were available. That code is
   compiled and the connect path ran up to a timeout against a non-existent SSID.
 * Heap with an associated station and traffic. All "Wi-Fi" figures are for a started,

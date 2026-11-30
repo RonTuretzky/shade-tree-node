@@ -67,6 +67,13 @@ impl HeapDipWatch {
         unsafe { sys::heap_caps_monitor_local_minimum_free_size_stop() };
         self.free_at_start.saturating_sub(low)
     }
+
+    /// The lowest free heap since `start` (the same upper bound as [`Self::finish`]).
+    pub fn finish_low(self) -> usize {
+        let low = heap_min_free();
+        unsafe { sys::heap_caps_monitor_local_minimum_free_size_stop() };
+        low
+    }
 }
 
 /// Print one `HEAP` line.
@@ -436,9 +443,9 @@ pub fn sntp_wait_synced(sntp: &EspSntp<'static>, timeout: Duration) -> bool {
 
 const CONSOLE_STACK: usize = 6144;
 #[cfg(not(feature = "diag"))]
-const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | reboot | help";
+const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | setup [unreachable] | reboot | help";
 #[cfg(feature = "diag")]
-const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | reboot | help | diagnostics: heap-blocks | hog <KB> [<piece KB>] | publish | link-drop";
+const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | setup [unreachable] | reboot | help | diagnostics: heap-blocks | hog <KB> [<piece KB>] | publish | link-drop";
 
 /// The operator's drain switch (`drain on` / `drain off`), read by the node loop. Not stored:
 /// a reboot clears it.
@@ -467,9 +474,10 @@ pub static DIAG_PUBLISH: core::sync::atomic::AtomicBool =
 pub static DIAG_LINK_DROP: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// Node settings the console may store (see `node.rs` for what each means). Values take effect
-/// at the next boot.
-const SETTING_KEYS: [&str; 19] = [
+/// Node settings the console may store (see `node.rs` for what each means), and the keys of
+/// setup mode (`crates/setup/src/platform.rs`), so the setup page's repair instructions
+/// (`unset bond_tx` and so on) work. Values take effect at the next boot.
+const SETTING_KEYS: [&str; 25] = [
     "members",
     "roots",
     "epoch",
@@ -489,9 +497,18 @@ const SETTING_KEYS: [&str; 19] = [
     "sessions",
     "receipts",
     "conns",
+    // Setup mode: the hotspot password (on the sticker), the owner's consent, the bond in
+    // flight, a half-written set of settings, why the next boot is setup mode, and how many
+    // setup-mode starts never served.
+    "ap_pass",
+    "bond_ok",
+    "bond_tx",
+    "setup_wip",
+    crate::mode::KEY_SETUP_BOOT,
+    crate::mode::KEY_SETUP_TRY,
 ];
 /// Settings that are secrets: `get` says whether they are set, never what they are.
-const SECRET_KEYS: [&str; 1] = ["slash_key"];
+const SECRET_KEYS: [&str; 2] = ["slash_key", "ap_pass"];
 
 /// Start the line-based command console on UART0 in its own small thread.
 ///
@@ -605,6 +622,12 @@ fn console_command(command: &str, nvs: &EspDefaultNvsPartition) -> Result<()> {
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .ok_or_else(|| anyhow!("usage: set <key> <value>"))?;
+            // A hotspot password the access point would refuse would leave setup mode with
+            // no way in.
+            ensure!(
+                key != "ap_pass" || shadenode_setup::valid_wpa_password(value),
+                "ap_pass must be 8 to 63 printable ASCII characters"
+            );
             open_nvs(nvs)?.set_str(key, value)?;
             println!(
                 "CONSOLE ok cmd=set key={key} len={} applies=next_boot",
@@ -735,6 +758,17 @@ fn console_command(command: &str, nvs: &EspDefaultNvsPartition) -> Result<()> {
             // how many blocks are allocated and free (a fragmentation picture).
             unsafe { sys::heap_caps_print_heap_info(sys::MALLOC_CAP_DEFAULT) };
             println!("CONSOLE ok cmd=heap-regions");
+        }
+        "setup" => {
+            // Setup mode, for the console's own reason (it does not count as a BOOT press for
+            // the backup key), or as if the saved network had not answered.
+            let entry = match words.next() {
+                None => crate::mode::Entry::Console,
+                Some("unreachable") => crate::mode::Entry::Unreachable,
+                _ => bail!("usage: setup [unreachable]"),
+            };
+            println!("CONSOLE ok cmd=setup");
+            crate::mode::reboot_into_setup(nvs, entry);
         }
         "reboot" => {
             println!("CONSOLE ok cmd=reboot");
