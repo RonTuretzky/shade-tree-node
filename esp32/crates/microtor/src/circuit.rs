@@ -121,8 +121,54 @@ struct Circ {
     closed: Option<Error>,
 }
 
+// IDs can outlive a TCP connection in pending circuit builds. Give each new link a
+// distinct ID, even after its predecessor has been removed from this small table.
+struct Links<T> {
+    entries: Vec<(usize, T)>,
+    next_id: usize,
+}
+
+impl<T> Links<T> {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            next_id: 0,
+        }
+    }
+
+    fn insert(&mut self, value: T) -> usize {
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).expect("Tor link IDs exhausted");
+        self.entries.push((id, value));
+        id
+    }
+
+    fn get(&self, id: usize) -> Option<&T> {
+        self.entries
+            .iter()
+            .find(|entry| entry.0 == id)
+            .map(|entry| &entry.1)
+    }
+
+    fn get_mut(&mut self, id: usize) -> Option<&mut T> {
+        self.entries
+            .iter_mut()
+            .find(|entry| entry.0 == id)
+            .map(|entry| &mut entry.1)
+    }
+
+    fn remove(&mut self, id: usize) -> bool {
+        if let Some(pos) = self.entries.iter().position(|entry| entry.0 == id) {
+            self.entries.swap_remove(pos);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub struct Core {
-    links: Vec<Option<Link>>,
+    links: Links<Link>,
     circs: Vec<Circ>,
     /// Circuits and streams whose handles were dropped; torn down on the next pump.
     graveyard: Graveyard,
@@ -137,7 +183,7 @@ type Graveyard = Rc<RefCell<Vec<(u32, u16)>>>;
 impl Core {
     pub fn new() -> Shared {
         Rc::new(RefCell::new(Self {
-            links: Vec::new(),
+            links: Links::new(),
             circs: Vec::new(),
             graveyard: Rc::new(RefCell::new(Vec::new())),
             cells_in: 0,
@@ -146,17 +192,11 @@ impl Core {
     }
 
     pub fn add_link(&mut self, link: Link) -> usize {
-        if let Some(i) = self.links.iter().position(Option::is_none) {
-            self.links[i] = Some(link);
-            i
-        } else {
-            self.links.push(Some(link));
-            self.links.len() - 1
-        }
+        self.links.insert(link)
     }
 
-    pub fn link(&self, idx: usize) -> Option<&Link> {
-        self.links.get(idx).and_then(Option::as_ref)
+    pub fn link(&self, id: usize) -> Option<&Link> {
+        self.links.get(id)
     }
 
     pub fn link_alive(&self, idx: usize) -> bool {
@@ -165,13 +205,19 @@ impl Core {
 
     /// Drop a link and fail every circuit on it.
     pub fn drop_link(&mut self, idx: usize, why: Error) {
-        if let Some(slot) = self.links.get_mut(idx) {
-            *slot = None;
+        if !self.links.remove(idx) {
+            return;
         }
         for c in self.circs.iter_mut().filter(|c| c.link == idx) {
             c.closed.get_or_insert(why.clone());
         }
         note_progress();
+    }
+
+    pub(crate) fn close_links(&mut self) {
+        while let Some(&(link, _)) = self.links.entries.last() {
+            self.drop_link(link, Error::Io(std::io::ErrorKind::NotConnected));
+        }
     }
 
     pub fn circuit_count(&self) -> usize {
@@ -191,7 +237,7 @@ impl Core {
     }
 
     fn send_cell(&mut self, link: usize, cell: &Cell) -> Result<()> {
-        let result = match self.links.get_mut(link).and_then(Option::as_mut) {
+        let result = match self.links.get_mut(link) {
             Some(l) => l.send_cell(cell),
             None => Err(Error::Io(std::io::ErrorKind::NotConnected)),
         };
@@ -279,6 +325,16 @@ impl Core {
         else {
             return;
         };
+        if self.circs[pos].closed.is_none()
+            && matches!(
+                cell.cmd,
+                cmd::RELAY | cmd::RELAY_EARLY | cmd::CREATED_FAST | cmd::CREATED2 | cmd::DESTROY
+            )
+        {
+            if let Some(transport) = self.links.get_mut(link) {
+                transport.circuit_cells_in = transport.circuit_cells_in.wrapping_add(1);
+            }
+        }
         match cell.cmd {
             cmd::RELAY | cmd::RELAY_EARLY => {
                 let circ = &mut self.circs[pos];
@@ -405,6 +461,7 @@ impl Core {
         let high_water = crate::rt::limits().stream_high_water;
         self.circs
             .iter()
+            .filter(|c| c.closed.is_none())
             .flat_map(|c| c.streams.iter())
             .any(|s| s.inbuf.len() > high_water)
     }
@@ -450,12 +507,13 @@ pub fn pump(core: &Shared) {
     let cells_per_turn = crate::rt::limits().cells_per_turn;
     let mut c = core.borrow_mut();
     c.bury();
-    for idx in 0..c.links.len() {
+    for pos in (0..c.links.entries.len()).rev() {
+        let idx = c.links.entries[pos].0;
         for _ in 0..cells_per_turn {
             if c.rx_blocked() {
                 break;
             }
-            let next = match c.links[idx].as_mut() {
+            let next = match c.links.get_mut(idx) {
                 Some(link) => link.next_cell(),
                 None => break,
             };
@@ -474,8 +532,9 @@ pub fn pump(core: &Shared) {
 }
 
 fn flush_locked(c: &mut Core) {
-    for idx in 0..c.links.len() {
-        let result = match c.links[idx].as_mut() {
+    for pos in (0..c.links.entries.len()).rev() {
+        let idx = c.links.entries[pos].0;
+        let result = match c.links.get_mut(idx) {
             Some(link) => link.flush(),
             None => continue,
         };
@@ -500,6 +559,10 @@ impl Drop for Circuit {
     fn drop(&mut self) {
         self.graveyard.borrow_mut().push((self.id, 0));
     }
+}
+
+fn first_hop_silent(before: Option<u64>, after: Option<u64>) -> bool {
+    before.is_some() && before == after
 }
 
 impl Circuit {
@@ -583,7 +646,19 @@ impl Circuit {
         body[4..].copy_from_slice(&skin);
         let cell = Cell::with_payload(circ.id, cmd::CREATE2, &body);
         core.borrow_mut().send_cell(link, &cell)?;
-        let reply = circ.recv_ctrl(relay::X_CREATED, "CREATED2").await?;
+        let last_rx = core.borrow().link(link).map(|l| l.circuit_cells_in);
+        let reply = circ.recv_ctrl(relay::X_CREATED, "CREATED2").await;
+        if matches!(reply, Err(Error::Timeout(_))) {
+            // A failed extension may be another relay's fault. Only the first hop
+            // answers CREATE2, so a silent first hop here warrants reconnecting.
+            let mut core = core.borrow_mut();
+            let current_rx = core.link(link).map(|l| l.circuit_cells_in);
+            if !core.rx_blocked() && first_hop_silent(last_rx, current_rx) {
+                log::warn!("guard did not reply to CREATE2; reconnecting");
+                core.drop_link(link, Error::Timeout("silent guard"));
+            }
+        }
+        let reply = reply?;
         let keys = ntor.finish(&reply.data[2..66])?;
         core.borrow_mut()
             .circ(circ.id)?
@@ -1056,4 +1131,83 @@ pub fn turn(core: &Shared, exec: &mut crate::rt::Executor) -> usize {
         std::thread::sleep(Duration::from_millis(2));
     }
     alive
+}
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+
+    #[test]
+    fn late_close_cannot_touch_a_replacement_link() {
+        let mut links = Links::new();
+        let old = links.insert("old guard");
+        let other = links.insert("bootstrap mirror");
+        assert!(links.remove(old));
+        let replacement = links.insert("new guard");
+        assert_ne!(replacement, old);
+        assert!(!links.remove(old));
+        assert_eq!(links.get(other), Some(&"bootstrap mirror"));
+        assert_eq!(links.get(replacement), Some(&"new guard"));
+    }
+
+    #[test]
+    fn network_loss_fails_existing_circuits_and_leaves_replacement_usable() {
+        use crate::{link::loopback_test_link, netdir::MemScratch, tor::Tor};
+        let tor = Tor::new(Box::new(MemScratch::default()), [0; 32]);
+        let old_guard = tor.core().borrow_mut().add_link(loopback_test_link());
+        let old_mirror = tor.core().borrow_mut().add_link(loopback_test_link());
+        let intro = Circuit::new_on(tor.core(), old_guard);
+        let directory = Circuit::new_on(tor.core(), old_mirror);
+        tor.reset_transport();
+        assert!(intro.check().is_err());
+        assert!(directory.check().is_err());
+        assert!(!tor.core().borrow().link_alive(old_mirror));
+        let new_guard = tor.core().borrow_mut().add_link(loopback_test_link());
+        let replacement = Circuit::new_on(tor.core(), new_guard);
+        tor.core()
+            .borrow_mut()
+            .drop_link(old_guard, Error::Timeout("old circuit"));
+        assert!(replacement.check().is_ok());
+        assert!(tor.core().borrow().link_alive(new_guard));
+    }
+
+    #[test]
+    fn a_closed_circuits_queued_data_does_not_block_its_replacement() {
+        let core = Core::new();
+        let mut c = core.borrow_mut();
+        let old = c.add_link(crate::link::loopback_test_link());
+        let id = c.new_circ(old);
+        let mut stream = StreamState::new(1, 0, true);
+        stream
+            .inbuf
+            .resize(crate::rt::limits().stream_high_water + 1, 0);
+        c.circ(id).unwrap().streams.push(stream);
+        assert!(c.rx_blocked());
+        c.drop_link(old, Error::Timeout("test"));
+        c.add_link(crate::link::loopback_test_link());
+        assert!(!c.rx_blocked());
+        assert!(!c.circs[0].streams[0].inbuf.is_empty());
+    }
+
+    #[test]
+    fn padding_does_not_count_as_a_working_circuit() {
+        let core = Core::new();
+        let mut c = core.borrow_mut();
+        let link = c.add_link(crate::link::loopback_test_link());
+        let circ = c.new_circ(link);
+        c.on_cell(link, Cell::new(0, cmd::PADDING));
+        c.on_cell(link, Cell::new(circ, cmd::PADDING));
+        assert_eq!(c.link(link).unwrap().circuit_cells_in, 0);
+        c.on_cell(link, Cell::new(circ, cmd::CREATED_FAST));
+        assert_eq!(c.link(link).unwrap().circuit_cells_in, 1);
+    }
+
+    #[test]
+    fn first_hop_timeout_requires_a_live_link_without_receive_progress() {
+        let at = 10;
+        assert!(first_hop_silent(Some(at), Some(at)));
+        assert!(!first_hop_silent(Some(at), Some(at + 1)));
+        assert!(!first_hop_silent(Some(at), None));
+        assert!(!first_hop_silent(None, None));
+    }
 }

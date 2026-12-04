@@ -318,20 +318,42 @@ pub fn run(mut platform: Platform) -> Result<()> {
 
     let mut exec = Executor::new();
     let mut last_status = Instant::now();
-    let mut last_wifi_check = Instant::now();
+    let mut next_wifi_check = Instant::now();
+    let mut wifi_up = true;
     let mut announced = false;
     loop {
-        turn(tor.core(), &mut exec);
-        if last_wifi_check.elapsed() >= Duration::from_secs(5) {
-            last_wifi_check = Instant::now();
+        if Instant::now() >= next_wifi_check {
             node.set_draining(platform::DRAIN.load(core::sync::atomic::Ordering::Relaxed));
-            if !platform.wifi.is_connected() {
-                // The Tor link notices on its own and reconnects once the network is back.
-                match platform.wifi.reconnect() {
-                    Ok(_) => println!("WIFI state=reconnected"),
-                    Err(error) => println!("WIFI state=reconnect_failed msg=\"{error:#}\""),
+            if platform::WIFI_RECONNECT.swap(false, core::sync::atomic::Ordering::Relaxed) {
+                if let Err(error) = platform.wifi.disconnect() {
+                    println!("WIFI state=disconnect_failed msg=\"{error:#}\"");
                 }
             }
+            if platform.wifi.is_up() {
+                wifi_up = true;
+            } else {
+                if wifi_up {
+                    tor.reset_transport();
+                    println!("WIFI state=lost tor_transport=reset");
+                }
+                wifi_up = match platform.wifi.reconnect() {
+                    Ok(_) => {
+                        println!("WIFI state=reconnected");
+                        true
+                    }
+                    Err(error) => {
+                        println!("WIFI state=reconnect_failed msg=\"{error:#}\"");
+                        false
+                    }
+                };
+            }
+            next_wifi_check = Instant::now() + Duration::from_secs(5);
+        }
+        if wifi_up {
+            turn(tor.core(), &mut exec);
+        } else {
+            // Even a single synchronous guard connect can block retries on a dead interface.
+            std::thread::sleep(Duration::from_millis(100));
         }
         if !announced && service.is_published() {
             announced = true;
@@ -349,7 +371,7 @@ pub fn run(mut platform: Platform) -> Result<()> {
                 "STATUS uptime_s={} unix={} wifi={} intro_points={} circuits={} tunnels={} admitted={} refused={} bytes_up={} bytes_down={} verify_ms={} rendezvous={} publishes={} refreshes={} roots={} sessions={} tickets={} draining={} heap_free={} heap_largest={} heap_min={} stack_free_min={}",
                 started.elapsed().as_secs(),
                 now_unix(),
-                platform.wifi.is_connected() as u8,
+                platform.wifi.is_up() as u8,
                 service.intro_count(),
                 tor.core().borrow().circuit_count(),
                 stats.tunnels_open,

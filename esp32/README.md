@@ -116,6 +116,8 @@ console (`set <key> <value>`, `get`, `unset`), followed by `reboot`:
 
 `drain on` / `drain off` asks clients to prefer other nodes without a reboot.
 
+To test recovery on a provisioned board, send `wifi-reconnect` on the USB console. This briefly interrupts active tunnels and reconnects using the saved Wi-Fi settings. Look for `WIFI state=reconnected`, then a fresh Elder announcement and a response at the same onion address. The uptime in `STATUS` should continue increasing throughout the test.
+
 To be listed, the operator address needs the 0.001 ETH bond in the gateway registry
 (`register()`), and `operator_sig` is its EIP-191 signature over
 `Shade Tree gateway operator authorization\nonion=<onion>\noperator=<address>`.

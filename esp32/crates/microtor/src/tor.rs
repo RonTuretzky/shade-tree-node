@@ -24,6 +24,21 @@ struct Guard {
     info: RelayInfo,
 }
 
+/// A bootstrap mirror is used for one refresh. Release it on early handshake
+/// failure and on cancellation as well as on normal completion.
+struct MirrorLink<'a> {
+    core: &'a Shared,
+    id: usize,
+}
+
+impl Drop for MirrorLink<'_> {
+    fn drop(&mut self) {
+        self.core
+            .borrow_mut()
+            .drop_link(self.id, Error::Closed(crate::cell::end_reason::DONE));
+    }
+}
+
 struct Inner {
     netdir: Option<Rc<NetDir>>,
     certs: Rc<Vec<AuthCert>>,
@@ -63,6 +78,13 @@ impl Tor {
 
     pub fn core(&self) -> &Shared {
         &self.core
+    }
+
+    /// Fail circuits on sockets that belonged to a lost network. Keep the signed
+    /// consensus and preferred guard so clients can reconnect to the same guard.
+    pub fn reset_transport(&self) {
+        self.core.borrow_mut().close_links();
+        self.inner.borrow_mut().observed_addr = None;
     }
 
     pub fn netdir(&self) -> Result<Rc<NetDir>> {
@@ -168,26 +190,28 @@ impl Tor {
         &self,
         make_queries: &mut dyn FnMut(&ConsensusMeta) -> Vec<RingQuery>,
     ) -> Result<()> {
-        let (link, circ, temporary) = match self.guard_alive() {
-            Some((link, guard)) => (
-                link,
-                Circuit::create(&self.core, link, &guard).await?,
-                false,
-            ),
+        let mirror;
+        let circ = match self.guard_alive() {
+            Some((link, guard)) => {
+                mirror = None;
+                Circuit::create(&self.core, link, &guard).await?
+            }
             None => {
                 let link = self.bootstrap_link()?;
-                (link, Circuit::create_fast(&self.core, link).await?, true)
+                mirror = Some(MirrorLink {
+                    core: &self.core,
+                    id: link,
+                });
+                Circuit::create_fast(&self.core, link).await?
             }
         };
         let result = self.refresh_over(&circ, make_queries).await;
         drop(circ);
-        if temporary {
+        if mirror.is_some() {
             // Let the DESTROY go out, then close the mirror link.
             crate::rt::yield_now().await;
-            self.core
-                .borrow_mut()
-                .drop_link(link, Error::Closed(crate::cell::end_reason::DONE));
         }
+        drop(mirror);
         result?;
         self.ensure_guard()?;
         Ok(())
@@ -270,5 +294,27 @@ impl Tor {
             all.push(g);
         }
         netdir.pick(&all)
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::link::loopback_test_link;
+
+    #[test]
+    fn abandoned_bootstrap_releases_only_its_own_socket() {
+        let core = Core::new();
+        let id = core.borrow_mut().add_link(loopback_test_link());
+        let abandoned = MirrorLink { core: &core, id };
+        drop(abandoned);
+        assert!(!core.borrow().link_alive(id));
+
+        let id = core.borrow_mut().add_link(loopback_test_link());
+        let interrupted = MirrorLink { core: &core, id };
+        core.borrow_mut().close_links();
+        let replacement = core.borrow_mut().add_link(loopback_test_link());
+        drop(interrupted);
+        assert!(core.borrow().link_alive(replacement));
     }
 }

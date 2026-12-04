@@ -22,7 +22,7 @@ use crate::crypto::{
 };
 use crate::dir::{dir_get, dir_post, ConsensusMeta};
 use crate::hsdesc::{build_descriptor, onion_address, parse_descriptor, subcredential, IntroInfo};
-use crate::netdir::{backoff, hs_service_index, now_unix, RingQuery};
+use crate::netdir::{backoff, hs_service_index, now_unix, NetDir, RingQuery};
 use crate::rt::{sleep, spawn, timeout};
 use crate::tor::Tor;
 use crate::util::b64_encode;
@@ -32,9 +32,22 @@ use crate::{Error, Result};
 const REND_IDLE: Duration = Duration::from_secs(60);
 /// Descriptors are valid for three hours on the directories; refresh well inside that.
 const REPUBLISH_EVERY: Duration = Duration::from_secs(75 * 60);
+// A mirror may still be serving the previous consensus just after fresh-until.
+const MIN_DIRECTORY_REFRESH: Duration = Duration::from_secs(60);
 const INTRO_REPLAY_WINDOW: usize = 64;
 /// Smallest INTRODUCE1 body a client sends (Tor pads to this).
 const INTRODUCE1_MIN: usize = 246;
+
+fn maintenance_due(
+    directory: Option<&NetDir>,
+    last_publish: Option<Instant>,
+    now: Instant,
+) -> (bool, bool) {
+    let refresh = directory
+        .is_none_or(|n| n.is_stale() && now.duration_since(n.fetched) >= MIN_DIRECTORY_REFRESH);
+    let publish = last_publish.is_none_or(|t| now.duration_since(t) > REPUBLISH_EVERY);
+    (refresh, publish)
+}
 
 #[derive(Clone)]
 pub struct ServiceConfig {
@@ -272,13 +285,15 @@ impl OnionService {
         let mut failures = 0u32;
         loop {
             sleep(Duration::from_millis(500)).await;
-            let stale = self.tor.netdir().map(|n| n.is_stale()).unwrap_or(true);
             let (ready, dirty, last) = {
                 let s = self.state.borrow();
                 (s.intros.iter().flatten().count(), s.dirty, s.last_publish)
             };
-            let due = last.is_none_or(|t| t.elapsed() > REPUBLISH_EVERY);
-            if due && stale && last.is_some() {
+            let (refresh_due, due) =
+                maintenance_due(self.tor.netdir().ok().as_deref(), last, Instant::now());
+            // Intro-point changes can publish descriptors frequently. Consensus
+            // validity follows the authority clock, independently of those uploads.
+            if refresh_due {
                 if let Err(e) = self.refresh().await {
                     log::warn!("consensus refresh failed: {e}");
                     sleep(backoff(failures)).await;
@@ -824,5 +839,44 @@ impl IntroSlot {
     #[allow(dead_code)]
     fn age(&self) -> Duration {
         self.established.elapsed()
+    }
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    use super::*;
+
+    #[test]
+    fn frequent_publications_do_not_defer_directory_refresh() {
+        let start = Instant::now();
+        let mut directory = NetDir {
+            meta: ConsensusMeta::default(),
+            guards: Vec::new(),
+            pool: Vec::new(),
+            hsdirs: 0,
+            fetched: start,
+            wire_bytes: 0,
+        };
+        // A newly fetched mirror reply may already be past fresh-until.
+        assert_eq!(
+            maintenance_due(Some(&directory), Some(start), start),
+            (false, false)
+        );
+        for minute in [2, 15, 30, 45, 60, 75, 90] {
+            let now = start + Duration::from_secs(minute * 60);
+            assert_eq!(
+                maintenance_due(Some(&directory), Some(now), now),
+                (true, false)
+            );
+        }
+        directory.meta.fresh_until = u64::MAX;
+        assert_eq!(
+            maintenance_due(
+                Some(&directory),
+                Some(start),
+                start + REPUBLISH_EVERY + Duration::from_secs(1)
+            ),
+            (false, true)
+        );
     }
 }
