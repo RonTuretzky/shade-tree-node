@@ -75,6 +75,11 @@ pub fn b64_fixed<const N: usize>(input: &str) -> Result<[u8; N], Error> {
 
 pub fn b64_encode(data: &[u8], pad: bool) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    append_base64(data, pad, &mut out);
+    out
+}
+
+fn append_base64(data: &[u8], pad: bool, out: &mut String) {
     for chunk in data.chunks(3) {
         let b = [
             chunk[0],
@@ -95,14 +100,13 @@ pub fn b64_encode(data: &[u8], pad: bool) -> String {
             out.push('=');
         }
     }
-    out
 }
 
 /// Base64 broken into 64-character lines, each ending in `\n` (the PEM-like body Tor uses).
 pub fn b64_lines(data: &[u8], out: &mut String) {
-    let encoded = b64_encode(data, true);
-    for line in encoded.as_bytes().chunks(64) {
-        out.push_str(core::str::from_utf8(line).unwrap_or(""));
+    // Forty-eight bytes encode to one full 64-character PEM line.
+    for line in data.chunks(48) {
+        append_base64(line, true, out);
         out.push('\n');
     }
 }
@@ -284,6 +288,23 @@ mod tests {
             assert_eq!(b64_decode(&b64_encode(&data, false)).unwrap(), data);
         }
         assert_eq!(b64_encode(b"hello", true), "aGVsbG8=");
+    }
+
+    #[test]
+    fn wrapped_base64_matches_the_wire_format_at_line_boundaries() {
+        for length in [0, 1, 2, 47, 48, 49, 95, 96, 97, 10_048] {
+            let data: Vec<u8> = (0..length).map(|i| i as u8).collect();
+            let encoded = b64_encode(&data, true);
+            let mut expected = String::new();
+            for line in encoded.as_bytes().chunks(64) {
+                expected.push_str(std::str::from_utf8(line).unwrap());
+                expected.push('\n');
+            }
+            let mut actual = String::with_capacity(expected.len());
+            let peak = crate::test_alloc::largest_allocation(|| b64_lines(&data, &mut actual)).1;
+            assert_eq!(actual, expected);
+            assert_eq!(peak, 0);
+        }
     }
 
     #[test]

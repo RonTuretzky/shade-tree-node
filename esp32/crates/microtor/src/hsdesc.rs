@@ -12,7 +12,9 @@ use crate::{Error, Result};
 
 const CERT_LIFETIME_HOURS: u64 = 54;
 const SUPERENCRYPTED_PAD: usize = 10_000;
-const SIG_PREFIX: &[u8] = b"Tor onion service descriptor sig v3";
+const SIGNATURE_DOMAIN: &str = "Tor onion service descriptor sig v3";
+const SIG_PREFIX: &[u8] = SIGNATURE_DOMAIN.as_bytes();
+const LAYER_OVERHEAD: usize = 16 + 32;
 
 pub mod cert_type {
     /// Blinded key certifies the descriptor signing key.
@@ -162,16 +164,20 @@ fn seal_layer(
     subcred: &[u8; 32],
     revision: u64,
     constant: &[u8],
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
+    plaintext
+        .try_reserve_exact(LAYER_OVERHEAD)
+        .map_err(|_| Error::Unavailable("insufficient memory to encrypt descriptor"))?;
     let salt: [u8; 16] = rand_array();
     let (key, iv, mac_key) = layer_keys(blinded, subcred, revision, &salt, constant);
     aes256_ctr_apply(&key, &iv, &mut plaintext);
     let mac = layer_mac(&mac_key, &salt, &plaintext);
-    let mut out = Vec::with_capacity(16 + plaintext.len() + 32);
-    out.extend_from_slice(&salt);
-    out.extend_from_slice(&plaintext);
-    out.extend_from_slice(&mac);
-    out
+    let length = plaintext.len();
+    plaintext.resize(length + LAYER_OVERHEAD, 0);
+    plaintext.copy_within(..length, salt.len());
+    plaintext[..salt.len()].copy_from_slice(&salt);
+    plaintext[salt.len() + length..].copy_from_slice(&mac);
+    Ok(plaintext)
 }
 
 fn open_layer<'a>(
@@ -219,7 +225,7 @@ pub fn build_descriptor(
     let signing = EdExpanded::generate();
 
     // Inner layer: what a client needs to introduce itself.
-    let mut inner = String::with_capacity(64 + intros.len() * 720);
+    let mut inner = String::with_capacity(64 + intros.len() * 720 + LAYER_OVERHEAD);
     inner.push_str("create2-formats 2\n");
     for intro in intros {
         inner.push_str("introduction-point ");
@@ -246,11 +252,14 @@ pub fn build_descriptor(
         &subcred,
         revision,
         b"hsdir-encrypted-data",
-    );
+    )?;
 
     // Middle layer: client authorization (unused, so sixteen decoy entries) around the inner
     // blob, padded so its size says nothing about the number of introduction points.
-    let mut middle = String::with_capacity(SUPERENCRYPTED_PAD);
+    let mut middle = String::new();
+    middle
+        .try_reserve_exact(SUPERENCRYPTED_PAD + LAYER_OVERHEAD)
+        .map_err(|_| Error::Unavailable("insufficient memory to build descriptor"))?;
     middle.push_str("desc-auth-type x25519\ndesc-auth-ephemeral-key ");
     middle.push_str(&b64_encode(&rand_array::<32>(), true));
     middle.push('\n');
@@ -269,6 +278,9 @@ pub fn build_descriptor(
     middle.push_str("-----END MESSAGE-----");
     let mut middle = middle.into_bytes();
     let padded = middle.len().div_ceil(SUPERENCRYPTED_PAD) * SUPERENCRYPTED_PAD;
+    middle
+        .try_reserve_exact(padded - middle.len() + LAYER_OVERHEAD)
+        .map_err(|_| Error::Unavailable("insufficient memory to pad descriptor"))?;
     middle.resize(padded, 0);
     let outer_blob = seal_layer(
         middle,
@@ -276,9 +288,12 @@ pub fn build_descriptor(
         &subcred,
         revision,
         b"hsdir-superencrypted-data",
-    );
+    )?;
 
-    let mut desc = String::with_capacity(outer_blob.len() * 4 / 3 + 1024);
+    let mut desc = String::new();
+    desc.try_reserve_exact(outer_blob.len() * 4 / 3 + 1024 + SIG_PREFIX.len())
+        .map_err(|_| Error::Unavailable("insufficient memory to sign descriptor"))?;
+    desc.push_str(SIGNATURE_DOMAIN);
     desc.push_str("hs-descriptor 3\ndescriptor-lifetime 180\ndescriptor-signing-key-cert\n");
     push_cert(
         &mut desc,
@@ -290,11 +305,8 @@ pub fn build_descriptor(
     b64_lines(&outer_blob, &mut desc);
     drop(outer_blob);
     desc.push_str("-----END MESSAGE-----\n");
-    let mut signed = Vec::with_capacity(SIG_PREFIX.len() + desc.len());
-    signed.extend_from_slice(SIG_PREFIX);
-    signed.extend_from_slice(desc.as_bytes());
-    let signature = signing.sign(&signed);
-    drop(signed);
+    let signature = signing.sign(desc.as_bytes());
+    desc.drain(..SIG_PREFIX.len());
     desc.push_str("signature ");
     desc.push_str(&b64_encode(&signature, false));
     desc.push('\n');
@@ -566,6 +578,29 @@ mod tests {
     }
 
     #[test]
+    fn sealing_a_padded_layer_reuses_its_buffer() {
+        let mut plain = Vec::with_capacity(SUPERENCRYPTED_PAD + LAYER_OVERHEAD);
+        plain.resize(SUPERENCRYPTED_PAD, 37);
+        let address = plain.as_ptr();
+        let (sealed, peak) = crate::test_alloc::largest_allocation(|| {
+            seal_layer(plain, &[4; 32], &[7; 32], 23, b"hsdir-superencrypted-data")
+        });
+        let mut blob = sealed.unwrap();
+        assert_eq!(blob.as_ptr(), address);
+        assert!(peak < SUPERENCRYPTED_PAD);
+        let opened = open_layer(
+            &mut blob,
+            &[4; 32],
+            &[7; 32],
+            23,
+            b"hsdir-superencrypted-data",
+        )
+        .unwrap();
+        assert_eq!(opened.len(), SUPERENCRYPTED_PAD);
+        assert!(opened.iter().all(|&b| b == 37));
+    }
+
+    #[test]
     fn invalid_layer_mac_leaves_ciphertext_untouched() {
         let identity = [1; 32];
         let subcred = [2; 32];
@@ -579,7 +614,8 @@ mod tests {
                 &subcred,
                 71,
                 domain,
-            );
+            )
+            .unwrap();
             data[37] ^= 1;
             let unchanged = data.clone();
             assert_eq!(
