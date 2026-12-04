@@ -1,6 +1,7 @@
 //! Cell and relay-cell formats (tor-spec 3, 6.1) and the per-hop relay cryptography.
 
 use aes::cipher::StreamCipher;
+use allocator_api2::boxed::Box as HopBox;
 use sha1::Sha1;
 use sha2::Digest;
 use sha3::Sha3_256;
@@ -234,12 +235,17 @@ impl HopCrypto {
 /// The layered cryptographic state of one circuit.
 #[derive(Default)]
 pub struct CircCrypto {
-    hops: Vec<HopCrypto>,
+    // Store each state separately so adding a layer never copies existing cipher states
+    // or requires a contiguous allocation several times the size of one hop.
+    hops: Vec<HopBox<HopCrypto>>,
 }
 
 impl CircCrypto {
-    pub fn push(&mut self, hop: HopCrypto) {
-        self.hops.push(hop);
+    pub fn try_push(&mut self, hop: HopCrypto) -> crate::Result<()> {
+        let no_memory = crate::Error::Unavailable("insufficient memory for circuit hop");
+        self.hops.try_reserve(1).map_err(|_| no_memory.clone())?;
+        self.hops.push(HopBox::try_new(hop).map_err(|_| no_memory)?);
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -313,7 +319,7 @@ mod tests {
         let keys: Vec<[u8; CIRC_KEYS_LEN]> = (1..=3u8).map(|i| [i; CIRC_KEYS_LEN]).collect();
         let mut client = CircCrypto::default();
         for k in &keys {
-            client.push(HopCrypto::relay_hop(k));
+            client.try_push(HopCrypto::relay_hop(k)).unwrap();
         }
         let mut relays: Vec<HopCrypto> = keys.iter().map(mirror).collect();
 
@@ -349,12 +355,29 @@ mod tests {
     }
 
     #[test]
+    fn circuit_growth_never_allocates_more_than_one_hop_at_once() {
+        let mut crypto = CircCrypto::default();
+        let ((), peak) = crate::test_alloc::largest_allocation(|| {
+            for i in 1..=3 {
+                crypto
+                    .try_push(HopCrypto::relay_hop(&[i; CIRC_KEYS_LEN]))
+                    .unwrap();
+            }
+            crypto
+                .try_push(HopCrypto::onion_hop(&[7; HS_KEYS_LEN], true))
+                .unwrap();
+        });
+        assert_eq!(crypto.len(), 4);
+        assert_eq!(peak, std::mem::size_of::<HopCrypto>());
+    }
+
+    #[test]
     fn onion_hop_pairs_up() {
         let keys = [5u8; HS_KEYS_LEN];
         let mut service = CircCrypto::default();
-        service.push(HopCrypto::onion_hop(&keys, true));
+        service.try_push(HopCrypto::onion_hop(&keys, true)).unwrap();
         let mut client = CircCrypto::default();
-        client.push(HopCrypto::onion_hop(&keys, false));
+        client.try_push(HopCrypto::onion_hop(&keys, false)).unwrap();
         let mut payload = [0u8; PAYLOAD_LEN];
         build_relay(&mut payload, relay::BEGIN, 1, b":80\0");
         let sent = client.encrypt_outbound(0, &mut payload);

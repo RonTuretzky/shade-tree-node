@@ -277,12 +277,16 @@ impl Core {
     fn remove_circ(&mut self, id: u32) {
         if let Some(pos) = self.circs.iter().position(|c| c.id == id) {
             let circ = self.circs.swap_remove(pos);
-            if circ.closed.is_none() && self.link_alive(circ.link) {
-                let mut cell = Cell::new(id, cmd::DESTROY);
-                cell.payload[0] = 0;
-                let _ = self.send_cell(circ.link, &cell);
+            if circ.closed.is_none() {
+                self.send_destroy(id, circ.link);
             }
             note_progress();
+        }
+    }
+
+    fn send_destroy(&mut self, id: u32, link: usize) {
+        if self.link_alive(link) {
+            let _ = self.send_cell(link, &Cell::new(id, cmd::DESTROY));
         }
     }
 
@@ -608,6 +612,21 @@ impl Circuit {
         Ok(self.core.borrow_mut().circ(self.id)?.crypto.kh(hop))
     }
 
+    fn install_hop(&self, hop: HopCrypto) -> Result<()> {
+        let mut core = self.core.borrow_mut();
+        let circ = core.circ(self.id)?;
+        if let Err(error) = circ.crypto.try_push(hop) {
+            // The peer completed the handshake. Release the old keys and send DESTROY,
+            // but keep the closed ID reserved until its last handle is dropped.
+            circ.crypto = CircCrypto::default();
+            circ.closed = Some(error.clone());
+            let link = circ.link;
+            core.send_destroy(self.id, link);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// A one-hop circuit made with CREATE_FAST: no relay key needed, so it is how the first
     /// directory documents are fetched. Only ever used for directory requests.
     pub async fn create_fast(core: &Shared, link: usize) -> Result<Self> {
@@ -629,10 +648,7 @@ impl Circuit {
         let mut keys = [0u8; CIRC_KEYS_LEN];
         keys[..72].copy_from_slice(&k[20..]);
         keys[72..].copy_from_slice(&k[..20]);
-        core.borrow_mut()
-            .circ(circ.id)?
-            .crypto
-            .push(HopCrypto::relay_hop(&keys));
+        circ.install_hop(HopCrypto::relay_hop(&keys))?;
         Ok(circ)
     }
 
@@ -660,10 +676,7 @@ impl Circuit {
         }
         let reply = reply?;
         let keys = ntor.finish(&reply.data[2..66])?;
-        core.borrow_mut()
-            .circ(circ.id)?
-            .crypto
-            .push(HopCrypto::relay_hop(&keys));
+        circ.install_hop(HopCrypto::relay_hop(&keys))?;
         Ok(circ)
     }
 
@@ -685,12 +698,7 @@ impl Circuit {
             return Err(Error::Proto("short EXTENDED2"));
         }
         let keys = ntor.finish(&reply.data[2..66])?;
-        self.core
-            .borrow_mut()
-            .circ(self.id)?
-            .crypto
-            .push(HopCrypto::relay_hop(&keys));
-        Ok(())
+        self.install_hop(HopCrypto::relay_hop(&keys))
     }
 
     /// Build a circuit through `path` over the link to its first relay.
@@ -718,9 +726,9 @@ impl Circuit {
         keys: &[u8; crate::crypto::HS_KEYS_LEN],
         we_are_service: bool,
     ) -> Result<()> {
+        self.install_hop(HopCrypto::onion_hop(keys, we_are_service))?;
         let mut c = self.core.borrow_mut();
         let circ = c.circ(self.id)?;
-        circ.crypto.push(HopCrypto::onion_hop(keys, we_are_service));
         // The far end starts with fresh windows of its own.
         circ.deliver_window = CIRC_WINDOW_START;
         circ.package_window = CIRC_WINDOW_START;
@@ -1136,6 +1144,39 @@ pub fn turn(core: &Shared, exec: &mut crate::rt::Executor) -> usize {
 #[cfg(test)]
 mod reconnect_tests {
     use super::*;
+
+    #[test]
+    fn failed_hop_allocation_retires_only_its_circuit_and_can_be_retried() {
+        let core = Core::new();
+        // Only local circuit state is needed; both circuits share the same link ID.
+        let existing = Circuit::new_on(&core, 0);
+        existing
+            .install_hop(HopCrypto::relay_hop(&[2; CIRC_KEYS_LEN]))
+            .unwrap();
+        let failed = Circuit::new_on(&core, 0);
+        failed
+            .install_hop(HopCrypto::relay_hop(&[3; CIRC_KEYS_LEN]))
+            .unwrap();
+        let result =
+            crate::test_alloc::fail_one_allocation_of(std::mem::size_of::<HopCrypto>(), || {
+                failed.add_onion_hop(&[6; crate::crypto::HS_KEYS_LEN], true)
+            });
+        assert_eq!(
+            result,
+            Err(Error::Unavailable("insufficient memory for circuit hop"))
+        );
+        assert_eq!(failed.check(), result);
+        assert_eq!(existing.kh(0).unwrap(), [2; 20]);
+        drop(failed);
+        core.borrow_mut().bury();
+        assert_eq!(core.borrow().circuit_count(), 1);
+        let retry = Circuit::new_on(&core, 0);
+        retry
+            .add_onion_hop(&[6; crate::crypto::HS_KEYS_LEN], true)
+            .unwrap();
+        assert_eq!(retry.hops(), 1);
+        assert!(existing.check().is_ok());
+    }
 
     #[test]
     fn late_close_cannot_touch_a_replacement_link() {

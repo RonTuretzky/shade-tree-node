@@ -69,20 +69,29 @@ mod test_alloc {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
 
-    // Only the test thread that enables this counter records allocations. The
-    // underlying allocator is unchanged for every test.
+    // Allocation observation and fault injection apply only on the requesting test thread.
     struct ObservedAllocator;
 
     thread_local! {
         static LARGEST_ALLOCATION: Cell<Option<usize>> = const { Cell::new(None) };
+        static FAIL_NEXT_SIZE: Cell<Option<usize>> = const { Cell::new(None) };
     }
 
-    fn observe_allocation(bytes: usize) {
+    fn reject_allocation(bytes: usize) -> bool {
         let _ = LARGEST_ALLOCATION.try_with(|peak| {
             if let Some(previous) = peak.get() {
                 peak.set(Some(previous.max(bytes)));
             }
         });
+        FAIL_NEXT_SIZE
+            .try_with(|target| {
+                if target.get() == Some(bytes) {
+                    target.set(None);
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false)
     }
 
     #[global_allocator]
@@ -90,16 +99,29 @@ mod test_alloc {
 
     unsafe impl GlobalAlloc for ObservedAllocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            observe_allocation(layout.size());
+            if reject_allocation(layout.size()) {
+                return std::ptr::null_mut();
+            }
             unsafe { System.alloc(layout) }
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             unsafe { System.dealloc(ptr, layout) }
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-            observe_allocation(size);
+            if reject_allocation(size) {
+                return std::ptr::null_mut();
+            }
             unsafe { System.realloc(ptr, layout, size) }
         }
+    }
+
+    pub(crate) fn fail_one_allocation_of<R>(bytes: usize, f: impl FnOnce() -> R) -> R {
+        FAIL_NEXT_SIZE.with(|target| {
+            assert_eq!(target.replace(Some(bytes)), None);
+            let result = f();
+            assert!(target.take().is_none(), "no matching allocation");
+            result
+        })
     }
 
     pub(crate) fn largest_allocation<R>(f: impl FnOnce() -> R) -> (R, usize) {
