@@ -103,6 +103,22 @@ pub struct Verifier {
 }
 
 impl Verifier {
+    /// Construct a pairing job for the project's fixed, known-good proof. Only the
+    /// USB diagnostic calls this. It neither consults nor modifies live admission state.
+    #[cfg(any(test, target_os = "espidf"))]
+    pub(crate) fn reference_proof_job(&self) -> Result<PairingJob, String> {
+        let fixture: Value =
+            serde_json::from_slice(include_bytes!("../../../firmware/fixtures/proof.json"))
+                .map_err(|error| error.to_string())?;
+        let signals = &fixture["publicSignals"];
+        Ok(PairingJob {
+            key: self.key.clone(),
+            proof: fixture["proof"].clone(),
+            signals: ["y", "root", "nullifier", "x", "externalNullifier"]
+                .map(|name| js_string(signals.get(name))),
+        })
+    }
+
     pub fn new(
         key: Arc<VerifyingKey>,
         artifact_id: String,
@@ -265,6 +281,18 @@ fn artifact_repr(value: &Value) -> String {
         Value::Number(n) => n.to_string(),
         Value::Bool(b) => b.to_string(),
         _ => "object".into(),
+    }
+}
+
+#[cfg(test)]
+mod reference_proof_tests {
+    use super::*;
+
+    #[test]
+    fn usb_reference_proof_verifies_with_the_deployed_key() {
+        let key = Arc::new(VerifyingKey::builtin().unwrap());
+        let verifier = Verifier::new(key, String::new(), 60, 1);
+        assert!(verifier.reference_proof_job().unwrap().run().unwrap());
     }
 }
 

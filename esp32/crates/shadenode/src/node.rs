@@ -453,6 +453,13 @@ impl Node {
         Ok((envelope, early))
     }
 
+    /// Exercise the production pairing path with a fixed proof while the node is serving.
+    #[cfg(target_os = "espidf")]
+    pub async fn reference_proof_self_test(&self) -> Result<bool, String> {
+        let job = self.state.borrow().verifier.reference_proof_job()?;
+        self.pairing(job).await
+    }
+
     /// Run the pairing on its own thread and wait for it without blocking the event loop.
     /// One heavy job at a time: a verification needs on the order of 100 KB of heap.
     async fn pairing(&self, job: PairingJob) -> Result<bool, String> {

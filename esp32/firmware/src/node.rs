@@ -316,9 +316,21 @@ pub fn run(mut platform: Platform) -> Result<()> {
         });
     }
 
-    microtor::rt::spawn(async {
+    let probe_node = node.clone();
+    microtor::rt::spawn(async move {
         loop {
             microtor::rt::sleep(Duration::from_secs(1)).await;
+            if platform::PROOF_PROBE.swap(false, core::sync::atomic::Ordering::Relaxed) {
+                let started = Instant::now();
+                match probe_node.reference_proof_self_test().await {
+                    Ok(valid) => println!(
+                        "PROOF_PROBE valid={} elapsed_ms={}",
+                        valid as u8,
+                        started.elapsed().as_millis()
+                    ),
+                    Err(error) => println!("PROOF_PROBE error={error}"),
+                }
+            }
             if !platform::HEAP_PROBE.swap(false, core::sync::atomic::Ordering::Relaxed) {
                 continue;
             }
