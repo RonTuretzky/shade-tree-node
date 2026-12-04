@@ -316,6 +316,36 @@ pub fn run(mut platform: Platform) -> Result<()> {
         });
     }
 
+    microtor::rt::spawn(async {
+        loop {
+            microtor::rt::sleep(Duration::from_secs(1)).await;
+            if !platform::HEAP_PROBE.swap(false, core::sync::atomic::Ordering::Relaxed) {
+                continue;
+            }
+            // Use the same worker, channel and stack as a root poll, with no HTTP request.
+            // The heavy lock keeps TLS and proof verification out of the comparison.
+            let _heavy = microtor::rt::heavy().await;
+            println!(
+                "HEAP_PROBE baseline free={} largest={}",
+                platform::heap_free(),
+                platform::heap_largest()
+            );
+            for index in 1..=12 {
+                if let Err(error) = shadenode::chain::in_thread(HTTP_STACK, || ()).await {
+                    println!("HEAP_PROBE worker_error={error}");
+                    break;
+                }
+                microtor::rt::sleep(Duration::from_millis(200)).await;
+                println!(
+                    "HEAP_PROBE worker={index} free={} largest={}",
+                    platform::heap_free(),
+                    platform::heap_largest()
+                );
+            }
+            crate::http::sample_next_rpc_calls();
+        }
+    });
+
     let mut exec = Executor::new();
     let mut last_status = Instant::now();
     let mut next_wifi_check = Instant::now();

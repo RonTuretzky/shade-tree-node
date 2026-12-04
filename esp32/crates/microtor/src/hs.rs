@@ -20,8 +20,8 @@ use crate::crypto::{
     aes256_ctr_apply, ed_blind_public, hs_mac, hs_service_open_intro, hs_service_rendezvous,
     rand_array, rand_u32, x25519_keypair, EdExpanded, HsNtorClient,
 };
-use crate::dir::{dir_get, dir_post, ConsensusMeta};
-use crate::hsdesc::{build_descriptor, onion_address, parse_descriptor, subcredential, IntroInfo};
+use crate::dir::{dir_get_with_compression, dir_post, ConsensusMeta};
+use crate::hsdesc::{build_descriptor, onion_address, subcredential, DescriptorBuffer, IntroInfo};
 use crate::netdir::{backoff, hs_service_index, now_unix, NetDir, RingQuery};
 use crate::rt::{sleep, spawn, timeout};
 use crate::tor::Tor;
@@ -713,17 +713,19 @@ pub async fn fetch_descriptor(
             let circ = tor.circuit_to(dir).await?;
             // Fetching and opening a descriptor takes a few tens of kilobytes at once.
             let _heavy = crate::rt::heavy().await;
-            let mut text = Vec::new();
-            dir_get(&circ, &path, &mut |chunk| {
-                if text.len() + chunk.len() > 50_000 {
-                    return Err(Error::Parse("descriptor too large"));
-                }
-                text.extend_from_slice(chunk);
-                Ok(())
-            })
-            .await?;
-            let text = String::from_utf8(text).map_err(|_| Error::Parse("descriptor utf8"))?;
-            parse_descriptor(&text, identity, &blinded, now_unix())
+            let mut descriptor = DescriptorBuffer::new();
+            // Encrypted descriptors compress poorly; on ESP the inflater would hold
+            // another 43 KiB while the descriptor receive buffer grows.
+            let deflate = !cfg!(target_os = "espidf") && crate::rt::limits().dir_compression;
+            dir_get_with_compression(&circ, &path, &mut |chunk| descriptor.append(chunk), deflate)
+                .await?;
+            let bytes = descriptor.wire_len();
+            let points = descriptor.open(identity, &blinded, now_unix())?;
+            log::info!(
+                "verified onion descriptor: {bytes} bytes, {} introduction points",
+                points.len()
+            );
+            Ok(points)
         };
         match attempt.await {
             Ok(intros) => return Ok((intros, subcredential(identity, &blinded))),

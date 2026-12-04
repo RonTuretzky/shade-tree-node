@@ -669,6 +669,7 @@ enum Body {
 /// Incremental HTTP/1.0 response reader: status line, headers, then a body that is either
 /// passed through or inflated.
 struct HttpResponse {
+    allow_deflate: bool,
     head: Vec<u8>,
     body: Option<Body>,
     status: u16,
@@ -676,8 +677,9 @@ struct HttpResponse {
 }
 
 impl HttpResponse {
-    fn new() -> Self {
+    fn new(allow_deflate: bool) -> Self {
         Self {
+            allow_deflate,
             head: Vec::new(),
             body: None,
             status: 0,
@@ -712,7 +714,7 @@ impl HttpResponse {
                     if name.eq_ignore_ascii_case("content-encoding") {
                         match value.trim() {
                             "identity" => {}
-                            "deflate" | "x-deflate" => deflate = true,
+                            "deflate" | "x-deflate" if self.allow_deflate => deflate = true,
                             _ => return Err(Error::Parse("http content-encoding")),
                         }
                     }
@@ -762,15 +764,24 @@ pub async fn dir_get(
     path: &str,
     sink: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<usize> {
+    dir_get_with_compression(circ, path, sink, crate::rt::limits().dir_compression).await
+}
+
+pub(crate) async fn dir_get_with_compression(
+    circ: &Circuit,
+    path: &str,
+    sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    allow_deflate: bool,
+) -> Result<usize> {
     let stream = circ.begin_dir().await?;
-    let encoding = if crate::rt::limits().dir_compression {
+    let encoding = if allow_deflate {
         "deflate, identity"
     } else {
         "identity"
     };
     let request = format!("GET {path} HTTP/1.0\r\nAccept-Encoding: {encoding}\r\n\r\n");
     stream.write_all(request.as_bytes()).await?;
-    let mut response = HttpResponse::new();
+    let mut response = HttpResponse::new(allow_deflate);
     let mut buf = vec![0u8; 2048];
     let mut total = 0;
     loop {
@@ -801,7 +812,7 @@ pub async fn dir_post(circ: &Circuit, path: &str, body: &[u8]) -> Result<()> {
     );
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(body).await?;
-    let mut response = HttpResponse::new();
+    let mut response = HttpResponse::new(true);
     let mut buf = [0u8; 512];
     loop {
         let n = crate::rt::timeout(
@@ -831,6 +842,28 @@ pub fn decode_block(text: &str) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::crypto::sha256;
+
+    #[test]
+    fn identity_only_response_refuses_unsolicited_inflater() {
+        let mut response = HttpResponse::new(false);
+        let res = response.feed(
+            b"HTTP/1.0 200 OK\r\nContent-Encoding: deflate\r\n\r\n",
+            &mut |_| Ok(()),
+        );
+        assert_eq!(res, Err(Error::Parse("http content-encoding")));
+        assert!(response.body.is_none());
+        assert_eq!(response.out.capacity(), 0);
+
+        let mut response = HttpResponse::new(false);
+        let mut data = Vec::new();
+        response
+            .feed(b"HTTP/1.0 200 OK\r\n\r\nplain", &mut |chunk| {
+                data.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(data, b"plain");
+    }
 
     #[test]
     fn microdescs_split_and_hash_at_any_chunking() {

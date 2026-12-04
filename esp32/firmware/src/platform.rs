@@ -397,7 +397,7 @@ pub fn sntp_wait_synced(sntp: &EspSntp<'static>, timeout: Duration) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 const CONSOLE_STACK: usize = 6144;
-const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | wifi-reconnect | set <key> <value> | get <key> | unset <key> | drain on|off | heap | reboot | help";
+const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | wifi-reconnect | set <key> <value> | get <key> | unset <key> | drain on|off | heap | heap-probe | reboot | help";
 
 /// The operator's drain switch (`drain on` / `drain off`), read by the node loop. Not stored:
 /// a reboot clears it.
@@ -406,6 +406,8 @@ pub static DRAIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 /// One-shot link loss requested from the USB console to exercise normal recovery.
 pub static WIFI_RECONNECT: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+pub static HEAP_PROBE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Node settings the console may store (see `node.rs` for what each means). Values take effect
 /// at the next boot.
@@ -593,6 +595,10 @@ fn console_command(command: &str, nvs: &EspDefaultNvsPartition) -> Result<()> {
             };
             DRAIN.store(on, core::sync::atomic::Ordering::Relaxed);
             println!("CONSOLE ok cmd=drain on={}", on as u8);
+        }
+        "heap-probe" => {
+            HEAP_PROBE.store(true, core::sync::atomic::Ordering::Relaxed);
+            println!("CONSOLE ok cmd=heap-probe queued=1");
         }
         "heap" => {
             println!(
