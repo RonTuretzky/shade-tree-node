@@ -767,37 +767,72 @@ impl HttpResponse {
     }
 }
 
-/// `GET path` over a fresh BEGIN_DIR stream on `circ`, feeding the decoded body to `sink`.
-/// Returns the number of bytes received on the wire.
+/// Build a single wire header so long digest lists do not need a second path buffer.
+pub(crate) struct DirectoryGet {
+    head: String,
+    response: HttpResponse,
+}
+
+impl DirectoryGet {
+    pub(crate) fn new(path_len: usize, write_path: impl FnOnce(&mut String)) -> Self {
+        let response = HttpResponse::new();
+        let encoding = response.accept_encoding();
+        const VERSION: &str = " HTTP/1.0\r\nAccept-Encoding: ";
+        let mut head = String::with_capacity(4 + path_len + VERSION.len() + encoding.len() + 4);
+        head.push_str("GET ");
+        write_path(&mut head);
+        head.push_str(VERSION);
+        head.push_str(encoding);
+        head.push_str("\r\n\r\n");
+        Self { head, response }
+    }
+
+    #[cfg(test)]
+    pub(super) fn header(&self) -> &str {
+        &self.head
+    }
+
+    pub(crate) async fn send(
+        self,
+        circ: &Circuit,
+        sink: &mut dyn FnMut(&[u8]) -> Result<()>,
+    ) -> Result<usize> {
+        let Self { head, mut response } = self;
+        let stream = circ.begin_dir().await?;
+        stream.write_all(head.as_bytes()).await?;
+        // A microdescriptor request can exceed 4 KB. Release it before reading the body.
+        drop(head);
+        let mut buf = vec![0u8; 2048];
+        let mut total = 0;
+        loop {
+            let n = crate::rt::timeout(
+                core::time::Duration::from_secs(45),
+                "directory response",
+                stream.read(&mut buf),
+            )
+            .await?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+            response.feed(&buf[..n], sink)?;
+        }
+        if response.body.is_none() {
+            return Err(Error::Parse("http response ended in headers"));
+        }
+        Ok(total)
+    }
+}
+
+/// `GET path` over a fresh BEGIN_DIR stream, returning the bytes received on the wire.
 pub async fn dir_get(
     circ: &Circuit,
     path: &str,
     sink: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<usize> {
-    let stream = circ.begin_dir().await?;
-    let mut response = HttpResponse::new();
-    let encoding = response.accept_encoding();
-    let request = format!("GET {path} HTTP/1.0\r\nAccept-Encoding: {encoding}\r\n\r\n");
-    stream.write_all(request.as_bytes()).await?;
-    let mut buf = vec![0u8; 2048];
-    let mut total = 0;
-    loop {
-        let n = crate::rt::timeout(
-            core::time::Duration::from_secs(45),
-            "directory response",
-            stream.read(&mut buf),
-        )
-        .await?;
-        if n == 0 {
-            break;
-        }
-        total += n;
-        response.feed(&buf[..n], sink)?;
-    }
-    if response.body.is_none() {
-        return Err(Error::Parse("http response ended in headers"));
-    }
-    Ok(total)
+    DirectoryGet::new(path.len(), |head| head.push_str(path))
+        .send(circ, sink)
+        .await
 }
 
 /// `POST path` with `body`; succeeds on a 200.

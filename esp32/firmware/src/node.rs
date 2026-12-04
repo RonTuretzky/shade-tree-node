@@ -45,7 +45,7 @@ impl FlashScratch {
     fn new(partition: platform::Scratch) -> Self {
         Self {
             partition,
-            page: Vec::with_capacity(SECTOR),
+            page: Vec::new(),
             flushed: 0,
         }
     }
@@ -75,7 +75,9 @@ impl microtor::netdir::Scratch for FlashScratch {
     fn reset(&mut self) -> microtor::Result<()> {
         self.page.clear();
         self.flushed = 0;
-        Ok(())
+        self.page
+            .try_reserve_exact(SECTOR)
+            .map_err(|_| microtor::Error::Unavailable("no room for scratch page"))
     }
 
     fn append(&mut self, record: &[u8]) -> microtor::Result<()> {
@@ -88,7 +90,10 @@ impl microtor::netdir::Scratch for FlashScratch {
     }
 
     fn seal(&mut self) -> microtor::Result<()> {
-        self.flush()
+        self.flush()?;
+        // The second pass reads only flash. Reacquire the write buffer on the next refresh.
+        self.page = Vec::new();
+        Ok(())
     }
 
     fn read(&mut self, offset: usize, buf: &mut [u8]) -> microtor::Result<()> {
