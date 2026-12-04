@@ -354,6 +354,9 @@ pub fn run(mut platform: Platform) -> Result<()> {
     loop {
         if Instant::now() >= next_wifi_check {
             node.set_draining(platform::DRAIN.load(core::sync::atomic::Ordering::Relaxed));
+            if platform::REFRESH_DIRECTORY.swap(false, core::sync::atomic::Ordering::Relaxed) {
+                service.request_directory_refresh();
+            }
             if platform::WIFI_RECONNECT.swap(false, core::sync::atomic::Ordering::Relaxed) {
                 if let Err(error) = platform.wifi.disconnect() {
                     println!("WIFI state=disconnect_failed msg=\"{error:#}\"");

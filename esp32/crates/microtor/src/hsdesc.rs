@@ -544,42 +544,6 @@ mod tests {
     use super::*;
     use crate::crypto::x25519_keypair;
 
-    use std::alloc::{GlobalAlloc, Layout, System};
-    use std::cell::Cell;
-
-    // Only the test thread that enables this counter records allocations. The
-    // underlying allocator is unchanged for every test.
-    struct ObservedAllocator;
-
-    thread_local! {
-        static LARGEST_ALLOCATION: Cell<Option<usize>> = const { Cell::new(None) };
-    }
-
-    fn observe_allocation(bytes: usize) {
-        let _ = LARGEST_ALLOCATION.try_with(|peak| {
-            if let Some(previous) = peak.get() {
-                peak.set(Some(previous.max(bytes)));
-            }
-        });
-    }
-
-    #[global_allocator]
-    static ALLOCATOR: ObservedAllocator = ObservedAllocator;
-
-    unsafe impl GlobalAlloc for ObservedAllocator {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            observe_allocation(layout.size());
-            unsafe { System.alloc(layout) }
-        }
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            unsafe { System.dealloc(ptr, layout) }
-        }
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-            observe_allocation(size);
-            unsafe { System.realloc(ptr, layout, size) }
-        }
-    }
-
     #[test]
     fn bounded_receive_and_malformed_objects_fail_cleanly() {
         let mut received = DescriptorBuffer::new();
@@ -673,9 +637,9 @@ mod tests {
             received.append(chunk).unwrap();
         }
         assert_eq!(received.wire_len(), text.len());
-        LARGEST_ALLOCATION.with(|peak| peak.set(Some(0)));
-        let result = received.open(&identity.public, &blinded.public, now);
-        let peak = LARGEST_ALLOCATION.with(|peak| peak.take().unwrap());
+        let (result, peak) = crate::test_alloc::largest_allocation(|| {
+            received.open(&identity.public, &blinded.public, now)
+        });
         assert_eq!(result.unwrap(), intros);
         eprintln!(
             "descriptor wire bytes {}; largest allocation while opening: {peak}",

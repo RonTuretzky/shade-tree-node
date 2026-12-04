@@ -20,7 +20,7 @@ use crate::crypto::{
     aes256_ctr_apply, ed_blind_public, hs_mac, hs_service_open_intro, hs_service_rendezvous,
     rand_array, rand_u32, x25519_keypair, EdExpanded, HsNtorClient,
 };
-use crate::dir::{dir_get_with_compression, dir_post, ConsensusMeta};
+use crate::dir::{dir_get, dir_post, ConsensusMeta};
 use crate::hsdesc::{build_descriptor, onion_address, subcredential, DescriptorBuffer, IntroInfo};
 use crate::netdir::{backoff, hs_service_index, now_unix, NetDir, RingQuery};
 use crate::rt::{sleep, spawn, timeout};
@@ -106,6 +106,7 @@ struct State {
     /// The introduction set changed since the last publish.
     dirty: bool,
     last_publish: Option<Instant>,
+    directory_refresh_requested: bool,
     incoming: VecDeque<PendingStream>,
     rendezvous: usize,
     seen_cookies: VecDeque<[u8; 20]>,
@@ -153,6 +154,7 @@ impl OnionService {
                 period_length: 1440,
                 dirty: true,
                 last_publish: None,
+                directory_refresh_requested: false,
                 incoming: VecDeque::new(),
                 rendezvous: 0,
                 seen_cookies: VecDeque::new(),
@@ -181,6 +183,11 @@ impl OnionService {
     /// True once a descriptor naming live introduction points has been uploaded.
     pub fn is_published(&self) -> bool {
         self.state.borrow().reachable
+    }
+
+    /// Queue one ordinary maintenance refresh. The service consumes this after bootstrap.
+    pub fn request_directory_refresh(&self) {
+        self.state.borrow_mut().directory_refresh_requested = true;
     }
 
     pub fn intro_count(&self) -> usize {
@@ -285,15 +292,23 @@ impl OnionService {
         let mut failures = 0u32;
         loop {
             sleep(Duration::from_millis(500)).await;
-            let (ready, dirty, last) = {
-                let s = self.state.borrow();
-                (s.intros.iter().flatten().count(), s.dirty, s.last_publish)
+            let (ready, dirty, last, requested) = {
+                let mut s = self.state.borrow_mut();
+                (
+                    s.intros.iter().flatten().count(),
+                    s.dirty,
+                    s.last_publish,
+                    std::mem::take(&mut s.directory_refresh_requested),
+                )
             };
             let (refresh_due, due) =
                 maintenance_due(self.tor.netdir().ok().as_deref(), last, Instant::now());
             // Intro-point changes can publish descriptors frequently. Consensus
             // validity follows the authority clock, independently of those uploads.
-            if refresh_due {
+            if requested || refresh_due {
+                if requested {
+                    log::info!("operator-requested directory refresh started");
+                }
                 if let Err(e) = self.refresh().await {
                     log::warn!("consensus refresh failed: {e}");
                     sleep(backoff(failures)).await;
@@ -301,6 +316,9 @@ impl OnionService {
                     continue;
                 }
                 failures = 0;
+                if requested {
+                    log::info!("operator-requested directory refresh completed");
+                }
             }
             // Publish when every introduction point is up, or after a grace period with at
             // least one, so a single slow relay cannot keep the service dark.
@@ -714,11 +732,7 @@ pub async fn fetch_descriptor(
             // Fetching and opening a descriptor takes a few tens of kilobytes at once.
             let _heavy = crate::rt::heavy().await;
             let mut descriptor = DescriptorBuffer::new();
-            // Encrypted descriptors compress poorly; on ESP the inflater would hold
-            // another 43 KiB while the descriptor receive buffer grows.
-            let deflate = !cfg!(target_os = "espidf") && crate::rt::limits().dir_compression;
-            dir_get_with_compression(&circ, &path, &mut |chunk| descriptor.append(chunk), deflate)
-                .await?;
+            dir_get(&circ, &path, &mut |chunk| descriptor.append(chunk)).await?;
             let bytes = descriptor.wire_len();
             let points = descriptor.open(identity, &blinded, now_unix())?;
             log::info!(

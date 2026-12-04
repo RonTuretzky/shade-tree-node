@@ -397,7 +397,7 @@ pub fn sntp_wait_synced(sntp: &EspSntp<'static>, timeout: Duration) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 const CONSOLE_STACK: usize = 6144;
-const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | wifi-reconnect | set <key> <value> | get <key> | unset <key> | drain on|off | heap | heap-probe | reboot | help";
+const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | wifi-reconnect | refresh-directory | set <key> <value> | get <key> | unset <key> | drain on|off | heap | heap-probe | reboot | help";
 
 /// The operator's drain switch (`drain on` / `drain off`), read by the node loop. Not stored:
 /// a reboot clears it.
@@ -405,6 +405,9 @@ pub static DRAIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBoo
 
 /// One-shot link loss requested from the USB console to exercise normal recovery.
 pub static WIFI_RECONNECT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+pub static REFRESH_DIRECTORY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 pub static HEAP_PROBE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -529,6 +532,10 @@ fn console_command(command: &str, nvs: &EspDefaultNvsPartition) -> Result<()> {
             );
             std::thread::sleep(Duration::from_millis(200));
             reboot();
+        }
+        "refresh-directory" => {
+            REFRESH_DIRECTORY.store(true, core::sync::atomic::Ordering::Relaxed);
+            println!("CONSOLE ok cmd=refresh-directory queued=1");
         }
         "wifi-reconnect" => {
             WIFI_RECONNECT.store(true, core::sync::atomic::Ordering::Relaxed);

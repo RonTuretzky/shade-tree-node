@@ -677,13 +677,21 @@ struct HttpResponse {
 }
 
 impl HttpResponse {
-    fn new(allow_deflate: bool) -> Self {
+    fn new() -> Self {
         Self {
-            allow_deflate,
+            allow_deflate: crate::rt::limits().dir_compression && !cfg!(target_os = "espidf"),
             head: Vec::new(),
             body: None,
             status: 0,
             out: Vec::new(),
+        }
+    }
+
+    fn accept_encoding(&self) -> &'static str {
+        if self.allow_deflate {
+            "deflate, identity"
+        } else {
+            "identity"
         }
     }
 
@@ -721,13 +729,15 @@ impl HttpResponse {
                 }
             }
             self.body = Some(if deflate {
+                if cfg!(target_os = "espidf") {
+                    return Err(Error::Parse("http content-encoding"));
+                }
                 self.out = vec![0u8; 2048];
                 Body::Deflate(InflateState::new_boxed(DataFormat::Zlib))
             } else {
                 Body::Identity
             });
-            let rest = head[end + 4..].to_vec();
-            return self.feed(&rest, sink);
+            return self.feed(&head[end + 4..], sink);
         }
         match self.body.as_mut().unwrap() {
             Body::Identity => {
@@ -764,24 +774,11 @@ pub async fn dir_get(
     path: &str,
     sink: &mut dyn FnMut(&[u8]) -> Result<()>,
 ) -> Result<usize> {
-    dir_get_with_compression(circ, path, sink, crate::rt::limits().dir_compression).await
-}
-
-pub(crate) async fn dir_get_with_compression(
-    circ: &Circuit,
-    path: &str,
-    sink: &mut dyn FnMut(&[u8]) -> Result<()>,
-    allow_deflate: bool,
-) -> Result<usize> {
     let stream = circ.begin_dir().await?;
-    let encoding = if allow_deflate {
-        "deflate, identity"
-    } else {
-        "identity"
-    };
+    let mut response = HttpResponse::new();
+    let encoding = response.accept_encoding();
     let request = format!("GET {path} HTTP/1.0\r\nAccept-Encoding: {encoding}\r\n\r\n");
     stream.write_all(request.as_bytes()).await?;
-    let mut response = HttpResponse::new(allow_deflate);
     let mut buf = vec![0u8; 2048];
     let mut total = 0;
     loop {
@@ -806,13 +803,18 @@ pub(crate) async fn dir_get_with_compression(
 /// `POST path` with `body`; succeeds on a 200.
 pub async fn dir_post(circ: &Circuit, path: &str, body: &[u8]) -> Result<()> {
     let stream = circ.begin_dir().await?;
+    let mut response = HttpResponse::new();
+    let encoding = if response.allow_deflate {
+        ""
+    } else {
+        "Accept-Encoding: identity\r\n"
+    };
     let head = format!(
-        "POST {path} HTTP/1.0\r\nContent-Length: {}\r\n\r\n",
+        "POST {path} HTTP/1.0\r\n{encoding}Content-Length: {}\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(body).await?;
-    let mut response = HttpResponse::new(true);
     let mut buf = [0u8; 512];
     loop {
         let n = crate::rt::timeout(
@@ -844,8 +846,68 @@ mod tests {
     use crate::crypto::sha256;
 
     #[test]
+    fn small_profile_streams_full_directories_without_large_allocations() {
+        use crate::rt::{limits, set_limits, Limits};
+        let saved = limits();
+        set_limits(Limits::SMALL);
+        let mut response = HttpResponse::new();
+        set_limits(saved);
+
+        assert_eq!(response.accept_encoding(), "identity");
+        let chunk = [7u8; 2048];
+        let ((received, rejected), largest) = crate::test_alloc::largest_allocation(|| {
+            let mut bytes = 0;
+            let mut sink = |buf: &[u8]| {
+                bytes += buf.len();
+                Ok(())
+            };
+            response
+                .feed(
+                    b"HTTP/1.0 200 OK\r\nContent-Encoding: identity\r\n\r\n",
+                    &mut sink,
+                )
+                .unwrap();
+            for _ in 0..1800 {
+                response.feed(&chunk, &mut sink).unwrap();
+            }
+
+            set_limits(Limits::SMALL);
+            let mut next = HttpResponse::new();
+            set_limits(saved);
+            let rejected = next.feed(
+                b"HTTP/1.0 200 OK\r\nContent-Encoding: deflate\r\n\r\n",
+                &mut |_| Ok(()),
+            );
+            (bytes, rejected)
+        });
+        assert_eq!(received, 1800 * chunk.len());
+        assert_eq!(rejected, Err(Error::Parse("http content-encoding")));
+        assert!(largest < 4096, "constrained HTTP allocated {largest} bytes");
+
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&chunk, 6);
+        let mut desktop = HttpResponse::new();
+        assert_eq!(desktop.accept_encoding(), "deflate, identity");
+        let mut actual = Vec::new();
+        let mut sink = |buf: &[u8]| {
+            actual.extend_from_slice(buf);
+            Ok(())
+        };
+        desktop
+            .feed(
+                b"HTTP/1.0 200 OK\r\nContent-Encoding: deflate\r\n\r\n",
+                &mut sink,
+            )
+            .unwrap();
+        desktop.feed(&compressed, &mut sink).unwrap();
+        assert_eq!(actual, chunk);
+    }
+
+    #[test]
     fn identity_only_response_refuses_unsolicited_inflater() {
-        let mut response = HttpResponse::new(false);
+        let mut response = HttpResponse {
+            allow_deflate: false,
+            ..HttpResponse::new()
+        };
         let res = response.feed(
             b"HTTP/1.0 200 OK\r\nContent-Encoding: deflate\r\n\r\n",
             &mut |_| Ok(()),
@@ -854,7 +916,10 @@ mod tests {
         assert!(response.body.is_none());
         assert_eq!(response.out.capacity(), 0);
 
-        let mut response = HttpResponse::new(false);
+        let mut response = HttpResponse {
+            allow_deflate: false,
+            ..HttpResponse::new()
+        };
         let mut data = Vec::new();
         response
             .feed(b"HTTP/1.0 200 OK\r\n\r\nplain", &mut |chunk| {

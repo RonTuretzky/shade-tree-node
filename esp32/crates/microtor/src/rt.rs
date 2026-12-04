@@ -140,7 +140,9 @@ impl Limits {
     pub const SMALL: Limits = Limits {
         stream_high_water: 8 * 1024,
         cells_per_turn: 16,
-        dir_compression: true,
+        // A live guard, intro circuits and directory refresh can fragment the heap
+        // below the 43,280 contiguous bytes needed by the deflate decoder.
+        dir_compression: false,
         upload_concurrency: 2,
     };
 }
