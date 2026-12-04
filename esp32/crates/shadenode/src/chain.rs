@@ -4,10 +4,7 @@
 //! The platform supplies HTTPS (`Http`); everything here is blocking code meant for a helper
 //! thread, plus the tasks that run it without stalling the event loop.
 
-use std::future::poll_fn;
-use std::sync::mpsc::{channel, TryRecvError};
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use ark_bn254::Fr;
@@ -37,25 +34,16 @@ pub trait Http: Send + Sync + 'static {
     fn get_status(&self, url: &str) -> Result<(u16, bool), String>;
 }
 
-/// Run blocking work on its own thread and wait for it from a task.
+/// Run blocking work off the event loop and await its result.
 pub async fn in_thread<T: Send + 'static>(
     stack: usize,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
-    let (tx, rx) = channel();
-    std::thread::Builder::new()
-        .name("chain".into())
-        .stack_size(stack)
-        .spawn(move || {
-            let _ = tx.send(work());
-        })
-        .map_err(|e| format!("could not start a thread: {e}"))?;
-    poll_fn(|_| match rx.try_recv() {
-        Ok(value) => Poll::Ready(Ok(value)),
-        Err(TryRecvError::Empty) => Poll::Pending,
-        Err(TryRecvError::Disconnected) => Poll::Ready(Err("worker thread died".to_string())),
-    })
-    .await
+    crate::worker::Job::start("chain", stack, work)
+        .map_err(|e| format!("could not start a thread: {e}"))?
+        .wait()
+        .await
+        .map_err(|_| "worker thread died".to_string())
 }
 
 /// JSON-RPC over a list of endpoints, tried in order from the last one that worked.

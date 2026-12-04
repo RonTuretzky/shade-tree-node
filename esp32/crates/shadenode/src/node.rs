@@ -9,7 +9,6 @@ use std::future::poll_fn;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::rc::Rc;
-use std::sync::mpsc::{channel, TryRecvError};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -226,12 +225,10 @@ impl Node {
     /// members root, so it can take a moment on a slow CPU.
     pub fn new(service: OnionService, config: NodeConfig) -> Result<Self, String> {
         // The key's one pairing needs more stack than a device's main task has.
-        let key = std::thread::Builder::new()
-            .name("vkey".into())
-            .stack_size(config.verify_stack)
-            .spawn(VerifyingKey::builtin)
+        // This starts the ESP32's single worker before Tor and its TLS buffers.
+        let key = crate::worker::Job::start("vkey", config.verify_stack, VerifyingKey::builtin)
             .map_err(|e| format!("could not start the key thread: {e}"))?
-            .join()
+            .wait_blocking()
             .map_err(|_| "verification key thread panicked".to_string())??;
         let key = Arc::new(key);
         let artifact_id = artifact_id_of("rln", BUILTIN_VKEY);
@@ -461,25 +458,16 @@ impl Node {
     async fn pairing(&self, job: PairingJob) -> Result<bool, String> {
         let _heavy = microtor::rt::heavy().await;
         let started = Instant::now();
-        let (tx, rx) = channel();
-        let spawned = std::thread::Builder::new()
-            .name("verify".into())
-            .stack_size(self.config.verify_stack)
-            .spawn(move || {
-                let _ = tx.send(job.run());
-            });
-        let result = match spawned {
-            Err(_) => Err("verifier thread could not start".to_string()),
-            Ok(_) => {
-                poll_fn(|_| match rx.try_recv() {
-                    Ok(result) => Poll::Ready(result),
-                    Err(TryRecvError::Empty) => Poll::Pending,
-                    Err(TryRecvError::Disconnected) => {
-                        Poll::Ready(Err("verifier thread died".to_string()))
-                    }
-                })
+        let result = match crate::worker::Job::start(
+            "verify",
+            self.config.verify_stack,
+            move || job.run(),
+        ) {
+            Ok(worker) => worker
+                .wait()
                 .await
-            }
+                .unwrap_or_else(|_| Err("verifier thread died".to_string())),
+            Err(_) => Err("verifier thread could not start".to_string()),
         };
         let mut s = self.state.borrow_mut();
         s.stats.verify_ms_last = started.elapsed().as_millis() as u64;

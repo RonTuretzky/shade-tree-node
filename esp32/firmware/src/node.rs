@@ -331,13 +331,18 @@ pub fn run(mut platform: Platform) -> Result<()> {
                 platform::heap_largest()
             );
             for index in 1..=12 {
-                if let Err(error) = shadenode::chain::in_thread(HTTP_STACK, || ()).await {
-                    println!("HEAP_PROBE worker_error={error}");
-                    break;
-                }
+                let stack_free =
+                    match shadenode::chain::in_thread(HTTP_STACK, platform::stack_high_water).await
+                    {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            println!("HEAP_PROBE worker_error={error}");
+                            break;
+                        }
+                    };
                 microtor::rt::sleep(Duration::from_millis(200)).await;
                 println!(
-                    "HEAP_PROBE worker={index} free={} largest={}",
+                    "HEAP_PROBE worker={index} free={} largest={} worker_stack_free_min={stack_free}",
                     platform::heap_free(),
                     platform::heap_largest()
                 );

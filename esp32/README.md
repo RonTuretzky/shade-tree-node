@@ -118,7 +118,7 @@ console (`set <key> <value>`, `get`, `unset`), followed by `reboot`:
 
 `drain on` / `drain off` asks clients to prefer other nodes without a reboot.
 
-To test recovery on a provisioned board, send `wifi-reconnect` on the USB console. This briefly interrupts active tunnels and reconnects using the saved Wi-Fi settings. Look for `WIFI state=reconnected`, then a fresh Elder announcement and a response at the same onion address. The uptime in `STATUS` should continue increasing throughout the test. On an online board, `refresh-directory` queues one ordinary Tor directory refresh. The console logs its start and completion and `STATUS refreshes` advances on success. For heap diagnostics over USB, `heap-probe` measures short-lived workers and samples the next six ordinary chain requests.
+To test recovery on a provisioned board, send `wifi-reconnect` on the USB console. This briefly interrupts active tunnels and reconnects using the saved Wi-Fi settings. Look for `WIFI state=reconnected`, then a fresh Elder announcement and a response at the same onion address. The uptime in `STATUS` should continue increasing throughout the test. On an online board, `refresh-directory` queues one ordinary Tor directory refresh. The console logs its start and completion and `STATUS refreshes` advances on success. The ESP32 reuses one 32 KiB worker stack for proof verification, chain requests, canary checks and outbound dials. For heap diagnostics over USB, `heap-probe` measures twelve empty jobs on this worker and samples the next six ordinary chain requests.
 
 To be listed, the operator address needs the 0.001 ETH bond in the gateway registry
 (`register()`), and `operator_sig` is its EIP-191 signature over
