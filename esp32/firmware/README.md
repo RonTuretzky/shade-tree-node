@@ -460,14 +460,28 @@ figure now: the board's bond gas limit is the estimate x 1.25, at most 400,000
 ceiling per try, i.e. about 1.48 gwei per gas at 337,500 gas: it waits ("fees_high") while the
 base fee is above about 0.69 gwei. A board must hold 0.0015 ETH to bond and 0.0025 ETH for its
 three tries. The bond record carries its gas limit (`g<gas>`), so a replacement signs with the
-same. `prefund.py` estimates the funding transfer on both endpoints, takes the larger plus 20 %,
+same. The board takes the larger of two endpoints' estimates and refuses to bond if either is
+under 200,000 (`BOND_GAS_FLOOR`, about 25 % under the 268,137 `register()` used) or the result is
+over the cap; stored records with a lower gas limit are unreadable. The bond's value is pinned at
+0.001 ETH (`BOND_WEI`): a registry answering anything else is refused. `prefund.py` estimates the
+funding transfer on both endpoints, takes the larger plus 20 %,
 at most 300,000 gas and 0.0002 ETH in fees (it waits above a base fee of about 0.28 gwei).
 
-**Marks that lapse.** The `bench` mark counts setup-mode boots (`set bench 1` restarts it): it
-lapses after 10 boots or 12 hours in one session, so a board left marked does not stay in setup
-mode for ever in someone's home. `field_boots` counts field setup-mode boots with registration
-unfinished: the fourth defers registration at once, so a board power-cycled every 15 minutes
-cannot dodge the 20-minute deadline. Both are logged when they act.
+**Marks that lapse.** The `bench` mark counts setup-mode boots: it lapses after 10 boots, or 12
+hours after it was last set or seen at boot (a fresh `set bench 1` restarts both; the board
+acknowledges it by rewriting the count as 2), so a board left marked does not stay in setup
+mode for ever in someone's home. `field_boots` counts field setup-mode sessions that got online
+with registration unfinished (a boot that never joined a network does not count): the fourth
+defers registration at once, so a board power-cycled every 15 minutes cannot dodge the
+20-minute deadline. Both are logged when they act.
+
+**Operator signature.** At boot (node mode before the radio, setup mode when setup starts) the
+firmware checks that the stored `operator_sig` recovers the stored `operator` for this board's
+onion. `status` shows `operator=<address|none> operator_sig=ok|bad|none` in both modes, and in
+setup mode `blocked="<reason>"` when registration cannot go on without help, or `waiting="fees
+high"`. A node with a bad signature logs `NODE warning="operator_sig does not match operator for
+this onion; ..."` and announces as before. `prefund.py` requires `operator` = wallet and
+`operator_sig=ok`.
 
 **Wi-Fi writes.** The pair is written as `wifi_wip=1`, `pass`, `ssid`, then `wifi_wip` removed
 (by the page and by the console's `wifi`); while `wifi_wip` is present the board has no
@@ -510,7 +524,11 @@ uv run --with pyserial tools/capture.py --board $B --port $P --out bench.log --t
 `operator_sig`, `contract`, `epoch`, `rpc`, `elders`), the wallet key, the onion identity and
 the hotspot password stay, so the board boots into setup mode (`NoCredentials`) with the
 sticker's hotspot and, once the recipient has joined a network, runs as a listed node.
-`prefund.py` refuses unless two different endpoints agree on the chain (11155111) and on the
+`prefund.py` asks both endpoints everything that decides a transfer (the larger balance, latest
+or pending; every recorded transfer, stopping if they disagree), confirms from the board that the
+bench mark took and the board is not deferring before anything is sent, stops at once on the
+board's `blocked=` reason, and ends every run that is not READY TO SHIP with the board's state
+read at that moment. It refuses unless two different endpoints (hosts) agree on the chain (11155111) and on the
 registry's bond (0.001 ETH, compiled in), never sends more than 0.01 ETH, reads the receipt of
 its transfer (a failed one ends the run: "funding transfer failed on chain: out of gas", and the
 next run sends anew), checks recorded transfers to the address from any funding wallet, waits

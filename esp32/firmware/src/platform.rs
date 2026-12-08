@@ -535,6 +535,9 @@ const SETTING_KEYS: [&str; 31] = [
 /// The onion this board publishes, set by the main task (setup mode at start, node mode when
 /// the service is made) for the console's `status`.
 pub static ONION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// Node mode: `operator=<address|none> operator_sig=<ok|bad|none>`, worked out by the main
+/// task at boot (`main.rs`) for the console's `status`.
+pub static OPERATOR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Settings that are secrets: `get` says whether they are set, never what they are.
 const SECRET_KEYS: [&str; 2] = ["slash_key", "ap_pass"];
@@ -852,13 +855,14 @@ fn console_command(command: &str, nvs: &EspDefaultNvsPartition) -> Result<()> {
                         .to_owned();
                     let set = |k: &str| store.str_len(k).ok().flatten().is_some() as u8;
                     println!(
-                        "CONSOLE ok cmd=status mode=node onion={onion} wallet={wallet} consent={} bench={} deferred={} bond_tx={} operator={} operator_sig={}",
+                        "CONSOLE ok cmd=status mode=node onion={onion} wallet={wallet} consent={} bench={} deferred={} bond_tx={} {}",
                         set("bond_ok"),
                         set("bench"),
                         set("reg_deferred"),
                         set("bond_tx"),
-                        set("operator"),
-                        set("operator_sig")
+                        OPERATOR
+                            .get()
+                            .map_or("operator=unknown operator_sig=unknown", String::as_str)
                     );
                 }
             }

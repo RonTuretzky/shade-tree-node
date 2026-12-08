@@ -427,6 +427,10 @@ pub struct FakeChain {
     pub staked_liar: Mutex<Option<(String, bool)>>,
     /// An endpoint (by URL) that reports this mined nonce for every account.
     pub nonce_liar: Mutex<Option<(String, u64)>>,
+    /// An endpoint (by URL) whose `eth_estimateGas` reports this instead.
+    pub estimate_liar: Mutex<Vec<(String, u64)>>,
+    /// Every endpoint answers `BOND()` with this instead of the registry's bond.
+    pub bond_liar: Mutex<Option<BigUint>>,
     /// Every endpoint reports this mined nonce for every account (`u64::MAX`: off).
     pub nonce_all: AtomicU64,
     /// Endpoints (by URL) whose receipt queries fail (the rest of their methods work).
@@ -491,6 +495,8 @@ impl FakeChain {
             down_urls: Mutex::new(BTreeSet::new()),
             staked_liar: Mutex::new(None),
             nonce_liar: Mutex::new(None),
+            estimate_liar: Mutex::new(Vec::new()),
+            bond_liar: Mutex::new(None),
             nonce_all: AtomicU64::new(u64::MAX),
             receipts_down: Mutex::new(BTreeSet::new()),
             hostile: Mutex::new(None),
@@ -841,6 +847,29 @@ impl Http for FakeChain {
             {
                 let answer = format!("0x{:064x}", says as u8);
                 return Ok(json!({"jsonrpc": "2.0", "id": 1, "result": answer}).to_string());
+            }
+        }
+        if let Some((_, gas)) = self
+            .estimate_liar
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(liar, _)| liar == url)
+            .cloned()
+        {
+            if method == "eth_estimateGas" {
+                let answer = format!("0x{gas:x}");
+                return Ok(json!({"jsonrpc": "2.0", "id": 1, "result": answer}).to_string());
+            }
+        }
+        if let Some(bond) = self.bond_liar.lock().unwrap().clone() {
+            let data = request["params"][0]["data"].as_str().unwrap_or("");
+            if method == "eth_call"
+                && data
+                    .trim_start_matches("0x")
+                    .starts_with(&selector("BOND()"))
+            {
+                return Ok(json!({"jsonrpc": "2.0", "id": 1, "result": word(&bond)}).to_string());
             }
         }
         let all = self.nonce_all.load(Ordering::SeqCst);

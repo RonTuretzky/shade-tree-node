@@ -115,8 +115,11 @@ pub(crate) struct Prep {
     fees_checked: bool,
     latest: Option<u64>,
     pending_ok: bool,
-    /// The gas limit to sign with: the estimate plus the margin, under the cap.
+    /// The gas limit to sign with: the larger of two endpoints' estimates plus the margin,
+    /// within the floor and the cap.
     estimated: Option<BigUint>,
+    /// Estimates so far in this preparation: (endpoint, gas). Two different endpoints.
+    estimates: Vec<(usize, BigUint)>,
 }
 
 /// The bond in flight: one nonce, one or more attempts at it.
@@ -218,7 +221,7 @@ impl Sent {
             Some(w) if w.starts_with('g') => {
                 let gas = w[1..].parse::<u64>().ok()?;
                 words.next();
-                if gas == 0 || gas > network::BOND_GAS_CAP {
+                if !(network::BOND_GAS_FLOOR..=network::BOND_GAS_CAP).contains(&gas) {
                     return None;
                 }
                 gas
@@ -261,6 +264,10 @@ pub(crate) struct Chain {
     pub failed: Option<(String, Option<String>)>,
     /// The saved bond record is unreadable: nothing is sent this session.
     pub record_broken: Option<String>,
+    /// The registry's `BOND()` is not the compiled [`network::BOND_WEI`]: nothing is signed.
+    pub bond_refused: Option<String>,
+    /// The last gas estimates were refused (under the floor, over the cap): why.
+    pub gas_refused: Option<String>,
     /// Something the owner should know that is not an error (a bond that did not happen and
     /// is being sent again).
     pub notice: Option<String>,
@@ -281,10 +288,11 @@ fn gas_cap() -> BigUint {
     BigUint::from(network::BOND_GAS_CAP)
 }
 
-/// The gas limit for an estimate: the margin over it, or `None` above the cap.
+/// The gas limit for an estimate: the margin over it, or `None` under the floor or above the
+/// cap.
 pub(crate) fn gas_for(estimate: &BigUint) -> Option<BigUint> {
     let gas = estimate * network::BOND_GAS_MARGIN_QUARTERS / 4u32;
-    (gas <= gas_cap() && *estimate > BigUint::default()).then_some(gas)
+    (gas <= gas_cap() && *estimate >= BigUint::from(network::BOND_GAS_FLOOR)).then_some(gas)
 }
 
 /// The fee caps for the next attempt: the current quote, but at least 12.5 % over the last
@@ -324,6 +332,9 @@ impl Chain {
 
     pub fn blocked_reason(&self) -> Option<String> {
         if let Some(reason) = &self.record_broken {
+            return Some(reason.clone());
+        }
+        if let Some(reason) = &self.bond_refused {
             return Some(reason.clone());
         }
         (self.exiting.as_ref().is_some_and(|(e, _)| *e) && !self.staked())
@@ -389,6 +400,11 @@ impl Chain {
             Call::Staked => (self.endpoint + self.staked_turn) % ENDPOINTS,
             Call::ExitConfirm => self.exit_confirm.map_or(self.endpoint, other),
             // A second "not staked" must come from another endpoint.
+            // The second estimate comes from another endpoint than the first.
+            Call::Estimate => (0..ENDPOINTS)
+                .map(|i| (self.endpoint + i) % ENDPOINTS)
+                .find(|e| !self.prep.estimates.iter().any(|(said, _)| said == e))
+                .unwrap_or(self.endpoint),
             Call::PrepStaked => (0..ENDPOINTS)
                 .map(|i| (self.endpoint + i) % ENDPOINTS)
                 .find(|e| !self.prep.not_staked.contains(e))
@@ -677,7 +693,18 @@ impl<P: Platform> Setup<P> {
         match call {
             Call::Bond => {
                 let bond = chain::registry_bond(rpc, registry)?;
-                self.lock().chain.bond_wei = Some(bond);
+                let mut s = self.lock();
+                if bond != BigUint::from(network::BOND_WEI) {
+                    let reason = format!(
+                        "The gateway registry asks for a bond of {} ETH, not the {} ETH this board is built for; it will not bond.",
+                        chain::format_eth(&bond, 6),
+                        chain::format_eth(&BigUint::from(network::BOND_WEI), 6)
+                    );
+                    s.chain.bond_refused = Some(reason.clone());
+                    return Err(reason);
+                }
+                s.chain.bond_refused = None;
+                s.chain.bond_wei = Some(bond);
                 return next;
             }
             Call::Fees | Call::PrepFees => {
@@ -784,13 +811,58 @@ impl<P: Platform> Setup<P> {
                     &bond,
                 )?;
                 let mut s = self.lock();
-                let Some(limit) = gas_for(&gas) else {
-                    s.chain.prep = Prep::default();
-                    return Err(format!(
+                s.chain.prep.estimates.push((endpoint, gas));
+                if s.chain.prep.estimates.len() < 2 {
+                    return next;
+                }
+                let all: Vec<String> = s
+                    .chain
+                    .prep
+                    .estimates
+                    .iter()
+                    .map(|(_, g)| g.to_string())
+                    .collect();
+                let gas = s
+                    .chain
+                    .prep
+                    .estimates
+                    .iter()
+                    .map(|(_, g)| g.clone())
+                    .max()
+                    .unwrap_or_default();
+                let low = s
+                    .chain
+                    .prep
+                    .estimates
+                    .iter()
+                    .map(|(_, g)| g.clone())
+                    .min()
+                    .unwrap_or_default();
+                let refused = if low < BigUint::from(network::BOND_GAS_FLOOR) {
+                    Some(format!(
+                        "An endpoint estimated the bond at {low} gas, below the {} that registering can need; the board does not trust it and waits.",
+                        network::BOND_GAS_FLOOR
+                    ))
+                } else if gas_for(&gas).is_none() {
+                    Some(format!(
                         "The bond would need {gas} gas, more than the board allows with its margin (at most {}); not sent.",
                         network::BOND_GAS_CAP
-                    ));
+                    ))
+                } else {
+                    None
                 };
+                if let Some(reason) = refused {
+                    log::warn!("setup: bond gas estimates {} refused", all.join(", "));
+                    s.chain.prep = Prep::default();
+                    s.chain.gas_refused = Some(reason.clone());
+                    return Err(reason);
+                }
+                let limit = gas_for(&gas).unwrap_or_else(gas_cap);
+                log::info!(
+                    "setup: bond gas estimates {}; signing with a limit of {limit}",
+                    all.join(", ")
+                );
+                s.chain.gas_refused = None;
                 s.chain.prep.estimated = Some(limit);
                 // With the real gas limit, the fee may now be over the ceiling: wait then.
                 if s.chain.fee_now().is_some_and(|fee| fee > ceiling()) {
@@ -1044,6 +1116,9 @@ impl<P: Platform> Setup<P> {
             let mut s = self.lock();
             let c = &mut s.chain;
             let bond = c.bond_wei.clone().ok_or("no bond amount")?;
+            if bond != BigUint::from(network::BOND_WEI) {
+                return Err("the bond amount is not the one this board is built for".into());
+            }
             let gas = match (&c.sent, call) {
                 (Some(sent), _) => sent.gas.clone(),
                 (None, Call::Send) => c.prep.estimated.clone().ok_or("no gas estimate")?,
@@ -1246,7 +1321,9 @@ impl<P: Platform> Setup<P> {
             log::info!("setup: operator authorization stored for {onion}");
             Ok(operator)
         })();
+        let check = crate::setup::operator_check(&self.platform);
         let mut s = self.lock();
+        s.operator_check = check;
         match result {
             Ok(operator) => {
                 let saved = &mut s.saved;

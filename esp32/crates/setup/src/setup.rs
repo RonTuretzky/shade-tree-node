@@ -104,8 +104,9 @@ const FIELD_HARD_DEADLINE: Duration = Duration::from_secs(60 * 60);
 /// a flash, a retry); ten is ample for that, and a board left with the mark in a home that
 /// power-cycles it still leaves after ten boots (sooner with [`BENCH_UPTIME`]).
 pub const BENCH_BOOTS: u32 = 10;
-/// Continuous uptime in one setup-mode session after which the bench mark lapses: a bench
-/// registration takes minutes to an hour; twelve hours means the mark was forgotten.
+/// How long the bench mark lasts in one setup-mode session after it was newly seen (at boot)
+/// or set again over the console: a bench registration takes minutes to an hour; twelve hours
+/// without the bench setting it again means the mark was forgotten.
 pub const BENCH_UPTIME: Duration = Duration::from_secs(12 * 60 * 60);
 /// Field sessions with registration unfinished that are let run their deadlines; the next
 /// one defers at once. Three sessions are three chances at the 20 / 60 minute bounds; a board
@@ -476,8 +477,12 @@ pub(crate) struct State {
     pub online_since: Option<Duration>,
     /// This session deferred registration to the bench (it then finishes by itself).
     pub gave_up: bool,
-    /// When this setup-mode session began (the bench mark's uptime bound runs from here).
-    pub session_start: Duration,
+    /// When the bench mark was last newly seen (at boot) or set again over the console: its
+    /// uptime bound ([`BENCH_UPTIME`]) runs from here, never from boot.
+    pub bench_since: Duration,
+    /// This session has been counted in `field_boots` (once it got online in the field with
+    /// registration unfinished).
+    pub field_counted: bool,
     /// The internet check after a page join: under way, reached, failed rounds, next try,
     /// and the owner's choice to keep a network that seems to have no internet.
     pub net_checking: bool,
@@ -485,6 +490,9 @@ pub(crate) struct State {
     pub net_failures: u32,
     pub net_at: Duration,
     pub net_kept: bool,
+    /// Whether the stored operator authorization is this board's (`operator_sig=` in
+    /// `status`): worked out on the worker at start and after the authorize step.
+    pub operator_check: crate::operator::SigCheck,
 }
 
 /// One board's setup. Share it (`Arc`) between the HTTP servers and the worker.
@@ -503,6 +511,8 @@ pub struct Setup<P: Platform> {
 enum Work {
     Restart,
     LapseBench,
+    /// The first time this field session is online with registration unfinished: count it.
+    CountField,
     LoadWallet,
     CreateWallet,
     Cleanup,
@@ -552,6 +562,7 @@ impl<P: Platform> Setup<P> {
             chain.failed = Some((revert_reason(saved.bond_fails, true), None));
         }
         let entered_complete = fault.is_none() && saved.complete();
+        let operator_check = operator_check(&platform);
         let state = State {
             started: false,
             fault,
@@ -588,12 +599,14 @@ impl<P: Platform> Setup<P> {
             write_at: Duration::ZERO,
             online_since: None,
             gave_up: false,
-            session_start: now,
+            bench_since: now,
+            field_counted: false,
             net_checking: false,
             net_reached: false,
             net_failures: 0,
             net_at: Duration::ZERO,
             net_kept: false,
+            operator_check,
         };
         Ok(Self {
             platform,
@@ -665,6 +678,7 @@ impl<P: Platform> Setup<P> {
             Work::Reread => self.reread_consent(),
             Work::Defer => self.defer(now),
             Work::LapseBench => self.lapse_bench(),
+            Work::CountField => self.count_field_session(),
             Work::ClearWip => self.clear_wip(),
             Work::NetCheck(endpoint) => self.net_check(endpoint, now),
             Work::NodeSettings => self.write_node_settings(now),
@@ -763,10 +777,19 @@ impl<P: Platform> Setup<P> {
             s.write_at = now + WRITE_RETRY;
             return Work::ClearWip;
         }
-        if s.saved.bench && now.saturating_sub(s.session_start) >= BENCH_UPTIME && now >= s.write_at
-        {
+        if s.saved.bench && now.saturating_sub(s.bench_since) >= BENCH_UPTIME && now >= s.write_at {
             s.write_at = now + WRITE_RETRY;
             return Work::LapseBench;
+        }
+        if !s.field_counted
+            && s.online_since.is_some()
+            && !s.saved.bench
+            && s.fault.is_none()
+            && field_pending(&s.saved)
+            && now >= s.write_at
+        {
+            s.write_at = now + WRITE_RETRY;
+            return Work::CountField;
         }
         if self.field_gives_up(&s, now) && now >= s.write_at {
             s.write_at = now + WRITE_RETRY;
@@ -969,12 +992,67 @@ impl<P: Platform> Setup<P> {
         }
     }
 
+    /// Count this field session in `field_boots`, once: it got online with registration
+    /// unfinished. A session that never got online does not count, so a board powered up
+    /// offline a few times keeps its chances. A write that fails is a fault (no chain work)
+    /// rather than a miscount.
+    fn count_field_session(&self) {
+        let count = match self.platform.get(KEY_FIELD_BOOTS) {
+            Ok(None) => 0,
+            Ok(Some(v)) => v.trim().parse::<u32>().unwrap_or(FIELD_BOOTS),
+            Err(e) => {
+                self.lock().fault = Some(format!("The board could not read a setting ({e})."));
+                return;
+            }
+        };
+        let written = self
+            .platform
+            .set(KEY_FIELD_BOOTS, &(count.saturating_add(1)).to_string());
+        let mut s = self.lock();
+        match written {
+            Ok(()) => {
+                s.field_counted = true;
+                log::info!(
+                    "setup: field session {} of {FIELD_BOOTS} online with registration unfinished",
+                    count.saturating_add(1)
+                );
+            }
+            Err(e) => {
+                s.fault = Some(format!(
+                    "The board could not save a setting ({e}). Nothing was changed."
+                ))
+            }
+        }
+    }
+
     /// Look whether the bench changed consent, the bench mark or the deferral over the
     /// console since the last look; if so, read every setting again, as at boot. Consent that
     /// disappears is not followed here (the engine re-reads it at every signature).
     fn reread_consent(&self) {
         let has = |key| matches!(self.platform.get(key), Ok(Some(_)));
         let (consent, bench, deferred) = (has(KEY_CONSENT), has(KEY_BENCH), has(KEY_DEFERRED));
+        // `set bench 1` over the console while running: the boot count never leaves "1" behind
+        // (a boot writes 2 or more), so "1" is a mark set (again) since. Its twelve hours start
+        // now, the field count starts again, and it is acknowledged as "2" so a later `set
+        // bench 1` is seen too.
+        let set_again = bench
+            && self
+                .platform
+                .get(KEY_BENCH)
+                .ok()
+                .flatten()
+                .is_some_and(|v| v.trim() == "1");
+        if set_again {
+            let acked = self.platform.set(KEY_BENCH, "2").is_ok();
+            let cleared = self.platform.remove(KEY_FIELD_BOOTS).is_ok();
+            let now = self.platform.now();
+            let mut s = self.lock();
+            s.bench_since = now;
+            if !(acked && cleared) {
+                s.settings_error = Some("The board could not save a setting.".into());
+            }
+            log::info!("setup: bench mark set; it lasts 12 hours from now");
+        }
         {
             let s = self.lock();
             let consent_new = consent && !s.saved.consent;
@@ -998,7 +1076,13 @@ impl<P: Platform> Setup<P> {
                     saved.deferred as u8
                 );
                 let bench_new = saved.bench && !s.saved.bench;
+                let field_counted = s.field_counted;
                 s.saved = saved;
+                if bench_new {
+                    s.bench_since = self.platform.now();
+                }
+                // A session already counted stays counted (the field may resume).
+                s.field_counted = field_counted;
                 s.chain.next_at = Duration::ZERO;
                 if bench_new {
                     // On the bench the field count starts again.
@@ -1224,14 +1308,29 @@ impl<P: Platform> Setup<P> {
             s.saved.bond_fails,
             self.finished(&s) as u8
         );
-        if let Some(operator) = s.authorized.as_ref().or(s.saved.operator.as_ref()) {
-            line.push_str(&format!(" operator={}", checksum_address(operator)));
+        let operator = s
+            .authorized
+            .as_ref()
+            .or(s.saved.operator.as_ref())
+            .map_or("none".to_string(), |o| checksum_address(o));
+        line.push_str(&format!(
+            " operator={operator} operator_sig={}",
+            s.operator_check.as_str()
+        ));
+        // Why registration is not moving, when it is not waiting for funds: `blocked` (it
+        // will not go on by itself; the bench must act) or `waiting` (it goes on by itself).
+        let chain = self.chain_json(&s, now);
+        let unfinished = s.saved.consented() && status != "done" && status != "deferred";
+        if unfinished {
+            let blocked = start_refusal(&s).or_else(|| s.chain.gas_refused.clone());
+            if let Some(why) = blocked {
+                line.push_str(&format!(" blocked=\"{}\"", why.replace('"', "'")));
+            } else if chain.get("status").and_then(Value::as_str) == Some("fees_high") {
+                line.push_str(" waiting=\"fees high\"");
+            }
         }
         line.push(' ');
-        line.push_str(&bond_log_line(
-            &self.chain_json(&s, now),
-            s.saved.consented(),
-        ));
+        line.push_str(&bond_log_line(&chain, s.saved.consented()));
         if let Some(reason) = reason {
             line.push_str(&format!(" why=\"{reason}\""));
         }
@@ -2052,9 +2151,10 @@ pub(crate) fn chain_id_is_sepolia(reply: &str) -> bool {
 }
 
 /// Once per setup-mode boot, from [`Setup::new`]: count this boot against the bench mark
-/// (lapsing it after [`BENCH_BOOTS`]) and, in the field with registration unfinished, against
-/// [`FIELD_BOOTS`]. At most one write per counter per boot; none for a board with nothing to
-/// register and no mark. A write that fails is an error (the board then shows a fault and
+/// (lapsing it after [`BENCH_BOOTS`]) and, in the field with registration unfinished, see
+/// whether [`FIELD_BOOTS`] online sessions are spent (they are counted when a session gets
+/// online). At most one write per counter per boot; none for a board with nothing to register
+/// and no mark. A write that fails is an error (the board then shows a fault and
 /// does no chain work, rather than count wrongly).
 fn boot_counts(platform: &impl Platform, mut saved: Saved) -> Result<Saved, String> {
     let write = |key: &str, value: Option<String>| {
@@ -2088,10 +2188,8 @@ fn boot_counts(platform: &impl Platform, mut saved: Saved) -> Result<Saved, Stri
             }
         }
     }
-    let pending = (saved.consent || saved.in_progress || saved.bond_tx.is_some())
-        && !saved.deferred
-        && !saved.operator_done();
-    if pending {
+    if field_pending(&saved) {
+        // Counted once a session gets online (`Setup::count_field_session`); here only read.
         let count = match platform.get(KEY_FIELD_BOOTS)? {
             None => 0,
             // Not a count: as if spent (never "forever").
@@ -2099,14 +2197,35 @@ fn boot_counts(platform: &impl Platform, mut saved: Saved) -> Result<Saved, Stri
         };
         if count >= FIELD_BOOTS {
             log::warn!(
-                "setup: {count} field sessions began without finishing registration; deferring it to the bench now"
+                "setup: {count} field sessions got online without finishing registration; deferring it to the bench now"
             );
             saved.field_boots_spent = true;
-        } else {
-            write(KEY_FIELD_BOOTS, Some((count + 1).to_string()))?;
         }
     }
     Ok(saved)
+}
+
+/// Whether the stored operator authorization is this board's, from the settings and the onion
+/// (worker only: `Platform::onion` may make the identity seed). Nothing stored: no onion asked.
+pub(crate) fn operator_check(platform: &impl Platform) -> crate::operator::SigCheck {
+    let operator = platform.get("operator").ok().flatten();
+    let signature = platform.get("operator_sig").ok().flatten();
+    if operator.is_none() && signature.is_none() {
+        return crate::operator::SigCheck::None;
+    }
+    match platform.onion() {
+        Ok(onion) => crate::operator::check(&onion, operator.as_deref(), signature.as_deref()),
+        Err(_) => crate::operator::SigCheck::Bad,
+    }
+}
+
+/// Registration is unfinished in the field (consent or a bond behind it, not deferred, not
+/// done, no bench mark): what `field_boots` counts.
+fn field_pending(saved: &Saved) -> bool {
+    (saved.consent || saved.in_progress || saved.bond_tx.is_some())
+        && !saved.bench
+        && !saved.deferred
+        && !saved.operator_done()
 }
 
 /// Why "Set this board up as a node" cannot be tapped now, if it cannot.

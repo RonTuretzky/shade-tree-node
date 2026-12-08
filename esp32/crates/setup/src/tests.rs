@@ -1802,7 +1802,7 @@ fn secrets_never_leave_the_board_except_the_confirmed_backup() {
             "/favicon.ico",
             "/api/nothing",
         ];
-        let posts: [(&str, Value); 9] = [
+        let posts: [(&str, Value); 11] = [
             ("/api/challenge", json!({})),
             ("/api/login", json!({"nonce": "00", "proof": "00"})),
             ("/api/scan", json!({})),
@@ -1812,6 +1812,8 @@ fn secrets_never_leave_the_board_except_the_confirmed_backup() {
             ("/api/backup", json!({"confirm": "yes"})),
             ("/api/backup", json!({"confirm": crate::BACKUP_CONFIRM})),
             ("/api/nothing", json!({})),
+            ("/api/keep", json!({})),
+            ("/api/stay", json!({})),
         ];
         for (via, session) in [
             (Via::Hotspot, None),
@@ -1822,11 +1824,21 @@ fn secrets_never_leave_the_board_except_the_confirmed_backup() {
                 .iter()
                 .map(|p| (format!("GET {p}"), b.get(p, via, session)))
                 .collect();
+            // Stay (on a set-up board) schedules the restart: undone after the walk, so the
+            // walk changes nothing for the steps after it.
+            let before = {
+                let s = b.setup.lock();
+                (s.finishing, s.finish_at)
+            };
             for (path, body) in &posts {
                 responses.push((
                     format!("POST {path} {body}"),
                     b.post(path, via, body.clone(), session),
                 ));
+            }
+            {
+                let mut s = b.setup.lock();
+                (s.finishing, s.finish_at) = before;
             }
             for (what, response) in responses {
                 let bytes = String::from_utf8_lossy(&response.to_bytes()).to_string();
@@ -4030,6 +4042,15 @@ fn the_bond_gas_limit_follows_the_estimate_under_a_cap() {
     assert_eq!(new.gas, BigUint::from(337_500u32));
     assert!(Sent::parse(&format!("4 300 100 g400001 {hash}"), Duration::ZERO).is_none());
     assert!(Sent::parse(&format!("4 300 100 g0 {hash}"), Duration::ZERO).is_none());
+    // Under the floor: unreadable (an estimate that low was never honest).
+    assert!(Sent::parse(&format!("4 300 100 g1 {hash}"), Duration::ZERO).is_none());
+    assert!(Sent::parse(&format!("4 300 100 g50000 {hash}"), Duration::ZERO).is_none());
+    assert!(Sent::parse(&format!("4 300 100 g199999 {hash}"), Duration::ZERO).is_none());
+    assert!(Sent::parse(&format!("4 300 100 g250000 {hash}"), Duration::ZERO).is_some());
+    // Estimates under the floor give no gas limit.
+    assert_eq!(gas_for(&BigUint::from(21_000u32)), None);
+    assert_eq!(gas_for(&BigUint::from(199_999u32)), None);
+    assert!(gas_for(&BigUint::from(200_000u32)).is_some());
 }
 
 /// A bond signed for less gas than `register()` uses is mined and fails, out of gas, as on
@@ -4086,7 +4107,13 @@ fn a_forgotten_bench_mark_lapses() {
         crate::setup::BENCH_BOOTS
     );
     assert!(b.setup.status_line().contains("bench=0"));
-    // In the field now: the count of unfinished field sessions starts.
+    // In the field now: once online, the count of unfinished field sessions starts.
+    assert_eq!(
+        b.p.setting(KEY_FIELD_BOOTS),
+        None,
+        "not before it is online"
+    );
+    b.run(10);
     assert_eq!(b.p.setting(KEY_FIELD_BOOTS).as_deref(), Some("1"));
     // The bench marks it again: the count starts again and the field count goes.
     b.p.set(KEY_BENCH, "1").unwrap();
@@ -4119,12 +4146,12 @@ fn a_power_cycled_field_board_defers_after_three_sessions() {
     let settings = [("ssid", HOME), ("pass", HOME_PASS), (KEY_CONSENT, "1")];
     let mut b = board_with(154, SetupReason::NotConfigured, &settings);
     for session in 1..=crate::setup::FIELD_BOOTS {
+        b.run(15 * 60);
         assert_eq!(
             b.p.setting(KEY_FIELD_BOOTS),
             Some(session.to_string()),
             "session {session}"
         );
-        b.run(15 * 60);
         assert_eq!(b.p.setting(KEY_DEFERRED), None, "session {session}");
         b = b.reboot();
     }
@@ -4241,4 +4268,336 @@ fn keep_and_the_internet_check_are_strict() {
     assert!(crate::setup::chain_id_is_sepolia(
         r#"{"jsonrpc":"2.0","id":1,"result":"0xaa36a7"}"#
     ));
+}
+
+/// A bench board on its saved network with consent: the state the bench works in.
+fn bench_board(seed: u64) -> Board {
+    let b = board_with(
+        seed,
+        SetupReason::NotConfigured,
+        &[
+            ("ssid", HOME),
+            ("pass", HOME_PASS),
+            (KEY_BENCH, "1"),
+            (KEY_CONSENT, "1"),
+        ],
+    );
+    b.run(10);
+    b
+}
+
+/// The bench mark's twelve hours run from when it was set (or set again), not from boot: a
+/// board up for 13 hours keeps a fresh mark for 12 more, a mark set again just before the old
+/// boundary is not lapsed, and a later `set bench 1` is noticed again.
+#[test]
+fn the_bench_mark_lasts_twelve_hours_from_when_it_was_set() {
+    let hours = |h: u64| Duration::from_secs(h * 3600);
+    // Up 13 hours in the field, then the bench marks it.
+    let b = board_with(
+        170,
+        SetupReason::NotConfigured,
+        &[("ssid", HOME), ("pass", HOME_PASS)],
+    );
+    b.run(5);
+    b.p.clock.advance(hours(13));
+    b.run(5);
+    b.p.set(KEY_BENCH, "1").unwrap();
+    b.run(10);
+    assert_eq!(b.p.setting(KEY_BENCH).as_deref(), Some("2"), "acknowledged");
+    assert!(b.setup.status_line().contains("bench=1"));
+    b.p.clock.advance(hours(12) - Duration::from_secs(60));
+    b.run(10);
+    assert!(
+        b.p.setting(KEY_BENCH).is_some(),
+        "not before twelve hours from the set"
+    );
+    b.run(70);
+    assert_eq!(
+        b.p.setting(KEY_BENCH),
+        None,
+        "lapsed twelve hours after the set"
+    );
+
+    // Marked at boot; set again 4 minutes before the twelve hours since boot.
+    let b = bench_board(171);
+    b.p.clock.advance(hours(12) - Duration::from_secs(4 * 60));
+    b.p.set(KEY_BENCH, "1").unwrap();
+    b.run(10);
+    b.p.clock.advance(Duration::from_secs(8 * 60));
+    b.run(10);
+    assert!(
+        b.p.setting(KEY_BENCH).is_some(),
+        "set again: the old boundary no longer counts"
+    );
+    // And again later: noticed again ("1" is written anew each time).
+    b.p.clock.advance(hours(11));
+    b.p.set(KEY_BENCH, "1").unwrap();
+    b.run(10);
+    b.p.clock.advance(hours(2));
+    b.run(10);
+    assert!(
+        b.p.setting(KEY_BENCH).is_some(),
+        "the second set counts too"
+    );
+}
+
+/// A new bench mark while running starts the field count again.
+#[test]
+fn a_new_bench_mark_resets_the_field_count() {
+    let b = board_with(
+        172,
+        SetupReason::NotConfigured,
+        &[
+            ("ssid", HOME),
+            ("pass", HOME_PASS),
+            (KEY_CONSENT, "1"),
+            (KEY_FIELD_BOOTS, "2"),
+        ],
+    );
+    b.run(10);
+    assert!(b.p.setting(KEY_FIELD_BOOTS).is_some());
+    b.p.set(KEY_BENCH, "1").unwrap();
+    b.run(10);
+    assert_eq!(b.p.setting(KEY_FIELD_BOOTS), None);
+    // Set again on a board already marked: a count left behind goes too.
+    b.p.set(KEY_FIELD_BOOTS, "2").unwrap();
+    b.p.set(KEY_BENCH, "1").unwrap();
+    b.run(10);
+    assert_eq!(b.p.setting(KEY_FIELD_BOOTS), None);
+}
+
+/// Only field sessions that got online count: a funded board with consent powered up three
+/// times where it cannot join keeps all its chances, and the first online session does not
+/// defer at once. Three counted sessions, though, defer the fourth at once.
+#[test]
+fn only_online_field_sessions_count() {
+    let mut b = board_with(
+        173,
+        SetupReason::NotConfigured,
+        &[("ssid", "Nowhere"), ("pass", HOME_PASS), (KEY_CONSENT, "1")],
+    );
+    for boot in 1..=3 {
+        b.run(120);
+        assert_eq!(b.p.setting(KEY_FIELD_BOOTS), None, "offline boot {boot}");
+        b = b.reboot();
+    }
+    b.p.set("ssid", HOME).unwrap();
+    let b = b.reboot();
+    b.run(30);
+    assert_eq!(b.p.setting(KEY_FIELD_BOOTS).as_deref(), Some("1"));
+    assert_eq!(b.p.setting(KEY_DEFERRED), None, "not deferred at once");
+
+    // Three counted sessions: the next defers at once (not a thousand).
+    let b = board_with(
+        174,
+        SetupReason::NotConfigured,
+        &[
+            ("ssid", HOME),
+            ("pass", HOME_PASS),
+            (KEY_CONSENT, "1"),
+            (KEY_FIELD_BOOTS, "3"),
+        ],
+    );
+    b.run(30);
+    assert_eq!(b.p.setting(KEY_DEFERRED).as_deref(), Some("1"));
+}
+
+/// A bench mark that lapses at boot reads the deferral again: a board deferred in the field
+/// and then left marked runs as a deferred board, not as an undeferred one.
+#[test]
+fn a_bench_lapse_at_boot_reads_the_deferral() {
+    let b = board_with(
+        175,
+        SetupReason::NotConfigured,
+        &[
+            ("ssid", HOME),
+            ("pass", HOME_PASS),
+            (KEY_CONSENT, "1"),
+            (KEY_DEFERRED, "1"),
+            (KEY_BENCH, "10"),
+        ],
+    );
+    assert_eq!(b.p.setting(KEY_BENCH), None, "lapsed");
+    let line = b.setup.status_line();
+    assert!(line.contains("deferred=1"), "{line}");
+    assert!(line.contains("registration=deferred"), "{line}");
+    b.run(60);
+    assert_eq!(b.rpc_total(), 0, "no chain work: {line}");
+}
+
+/// The bond's gas: two endpoints' estimates, the larger one, from two different endpoints;
+/// an estimate under the floor anywhere refuses the bond and says why in `status`.
+#[test]
+fn the_bond_gas_takes_the_larger_of_two_estimates_over_a_floor() {
+    let b = bench_board(176);
+    *b.p.chain.estimate_liar.lock().unwrap() = vec![
+        (network::RPC_URLS[0].to_string(), 300_000),
+        (network::RPC_URLS[1].to_string(), 280_000),
+    ];
+    let value = |url: &str| match url {
+        u if u == network::RPC_URLS[0] => 300_000u64,
+        u if u == network::RPC_URLS[1] => 280_000,
+        _ => crate::fake::REGISTER_GAS,
+    };
+    b.fund(3);
+    b.run(60);
+    assert_eq!(b.sent(), 1, "{}", b.setup.status_line());
+    let asked: Vec<String> =
+        b.p.chain
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "eth_estimateGas")
+            .map(|(_, u)| u.clone())
+            .collect();
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert_ne!(asked[0], asked[1], "two different endpoints");
+    let larger = asked.iter().map(|u| value(u)).max().unwrap();
+    assert_eq!(b.p.chain.accepted()[0].gas, larger * 5 / 4);
+
+    // Under the floor: no bond, and the reason in `status`.
+    let b = bench_board(177);
+    b.p.chain.estimate.store(21_000, Ordering::SeqCst);
+    b.fund(3);
+    b.run(120);
+    assert_eq!(b.sent(), 0);
+    let line = b.setup.status_line();
+    assert!(
+        line.contains("blocked=\"An endpoint estimated the bond at 21000"),
+        "{line}"
+    );
+    // An honest estimate again: the reason goes and the bond is sent.
+    b.p.chain
+        .estimate
+        .store(crate::fake::REGISTER_GAS, Ordering::SeqCst);
+    b.run(120);
+    assert_eq!(b.sent(), 1);
+    assert!(!b.setup.status_line().contains("blocked="));
+}
+
+/// The bond value is the compiled 0.001 ETH: a registry asking for anything else gets nothing
+/// signed, and `status` says why.
+#[test]
+fn a_registry_asking_another_bond_gets_nothing() {
+    let b = bench_board(178);
+    *b.p.chain.bond_liar.lock().unwrap() = Some(BigUint::from(300u64) * wei(1));
+    // A board that has not read the bond yet (a fresh one) reads it from the liar.
+    let b = b.reboot();
+    b.run(10);
+    b.fund(500);
+    b.run(120);
+    assert_eq!(b.sent(), 0);
+    let line = b.setup.status_line();
+    assert!(
+        line.contains("blocked=\"The gateway registry asks for a bond of 0.3 ETH"),
+        "{line}"
+    );
+}
+
+/// Fees over the ceiling: `status` says it is waiting (it goes on by itself), not blocked.
+#[test]
+fn high_fees_show_as_waiting_in_status() {
+    let b = bench_board(179);
+    b.p.chain.base_fee_mgwei.store(5_000_000, Ordering::SeqCst); // 5 gwei
+    b.fund(3);
+    b.run(60);
+    assert_eq!(b.sent(), 0);
+    let line = b.setup.status_line();
+    assert!(line.contains("waiting=\"fees high\""), "{line}");
+    assert!(!line.contains("blocked="), "{line}");
+}
+
+/// `status` names the operator and whether its stored signature is this board's.
+#[test]
+fn status_names_the_operator_and_checks_its_signature() {
+    let b = Board::new(180);
+    b.run(1);
+    let line = b.setup.status_line();
+    assert!(line.contains("operator=none operator_sig=none"), "{line}");
+    b.p.set(KEY_BENCH, "1").unwrap();
+    b.consent();
+    b.join_home();
+    b.fund(3);
+    b.run(30);
+    b.p.chain.mine();
+    b.run(60);
+    assert_eq!(b.state()["step"], "authorized", "{}", b.chain());
+    let address = b.address();
+    let line = b.setup.status_line();
+    assert!(
+        line.contains(&format!(
+            "operator={} operator_sig=ok",
+            checksum_address(&address)
+        )),
+        "{line}"
+    );
+    // A board whose stored operator is someone else: bad.
+    let other = format!("0x{}", "11".repeat(20));
+    let sig = b.p.setting("operator_sig").unwrap();
+    let b = board_with(
+        181,
+        SetupReason::Button,
+        &[
+            ("ssid", HOME),
+            ("pass", HOME_PASS),
+            ("contract", network::STAKING_CONTRACT),
+            ("operator", &other),
+            ("operator_sig", &sig),
+        ],
+    );
+    let line = b.setup.status_line();
+    assert!(line.contains("operator_sig=bad"), "{line}");
+}
+
+/// Stay and Keep: never from the home network, even with a valid session; Stay never for a
+/// board that was not set up when it entered, nor with registration unfinished.
+#[test]
+fn stay_and_keep_are_hotspot_only_and_stay_needs_a_set_up_board() {
+    let settings = [
+        ("ssid", HOME),
+        ("pass", HOME_PASS),
+        ("contract", network::STAKING_CONTRACT),
+    ];
+    let b = board_with(182, SetupReason::Button, &settings);
+    b.run(10);
+    assert_eq!(b.state()["wifi"]["status"], "connected");
+    let token = b.login();
+    let r = b.post("/api/stay", Via::Lan, json!({}), Some(&token));
+    assert_ne!(r.status, 200, "Stay over the home network with a session");
+    // Not set up when it entered (set up only now): refused.
+    b.setup.lock().entered_complete = false;
+    assert_eq!(
+        b.post("/api/stay", Via::Hotspot, json!({}), None).status,
+        409
+    );
+    // Set up when it entered, but registration unfinished now: refused.
+    {
+        let mut s = b.setup.lock();
+        s.entered_complete = true;
+        s.saved.consent = true;
+    }
+    assert_eq!(
+        b.post("/api/stay", Via::Hotspot, json!({}), None).status,
+        409
+    );
+    b.run(10);
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 0);
+
+    // Keep over the home network with a session, on a network without internet: refused.
+    let b = Board::new(183);
+    b.run(1);
+    b.p.chain.down.store(true, Ordering::SeqCst);
+    b.post(
+        "/api/wifi",
+        Via::Hotspot,
+        json!({"ssid": HOME, "password": HOME_PASS}),
+        None,
+    );
+    b.run(20);
+    assert_eq!(b.page()["internet"], "unreachable");
+    let token = b.login();
+    let r = b.post("/api/keep", Via::Lan, json!({}), Some(&token));
+    assert_ne!(r.status, 200, "Keep over the home network with a session");
+    assert_ne!(b.page()["internet"], "kept");
 }

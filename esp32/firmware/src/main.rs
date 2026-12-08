@@ -127,6 +127,7 @@ fn run() -> Result<()> {
         println!("MODE warning=\"BOOT button not watched: {error:#}\"");
     }
     println!("MODE mode=node");
+    operator_check(&nvs);
 
     #[cfg(feature = "bench")]
     {
@@ -259,6 +260,36 @@ fn setting(nvs: &EspDefaultNvsPartition, key: &str) -> Result<Option<String>, St
         .map_err(|e| e.to_string())?
         .filter(|v| !v.is_empty())
         .map(str::to_owned))
+}
+
+/// Whether the stored operator authorization is this board's: the stored `operator_sig` must
+/// recover the stored `operator` for this board's onion. Worked out once here, on the main
+/// task (the console thread's stack is too small for it), for the console's `status`. A bad
+/// one is said loudly; what the node announces does not change.
+fn operator_check(nvs: &EspDefaultNvsPartition) {
+    use shadenode_setup::operator::{check, SigCheck};
+    let onion = match node::identity_onion(nvs) {
+        Ok(onion) => onion,
+        Err(error) => {
+            println!("NODE warning=\"onion unreadable: {error:#}\"");
+            return;
+        }
+    };
+    let _ = platform::ONION.set(onion.clone());
+    let operator = setting(nvs, "operator").ok().flatten();
+    let signature = setting(nvs, "operator_sig").ok().flatten();
+    let result = check(&onion, operator.as_deref(), signature.as_deref());
+    let shown = operator.as_deref().map_or("none".to_string(), |o| {
+        shadenode_setup::checksum_address(o.trim())
+    });
+    let line = format!("operator={shown} operator_sig={}", result.as_str());
+    println!("NODE {line}");
+    if result == SigCheck::Bad {
+        println!(
+            "NODE warning=\"operator_sig does not match operator for this onion; Elders that admit by stake will not count this node as that operator\""
+        );
+    }
+    let _ = platform::OPERATOR.set(line);
 }
 
 /// No network: keep the radio and the console alive so credentials can be entered.
