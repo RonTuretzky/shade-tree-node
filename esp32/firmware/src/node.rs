@@ -130,6 +130,11 @@ pub fn run(mut platform: Platform) -> Result<()> {
     // reproduces the NIST examples. A wrong keystream would break every circuit with
     // nothing in the log to say why.
     if microtor::crypto::aes_ctr_backend_works(platform::aes_ctr_hw) {
+        // A DMA AES driver (the S3's, GDMA) can fail after it has changed the cell: see
+        // `microtor::crypto::AesCtrBackend`. The ESP32's fails only before touching it.
+        #[cfg(esp_idf_soc_aes_support_dma)]
+        microtor::crypto::set_aes_ctr_backend_restoring(platform::aes_ctr_hw);
+        #[cfg(not(esp_idf_soc_aes_support_dma))]
         microtor::crypto::set_aes_ctr_backend(platform::aes_ctr_hw);
     } else {
         log::error!("AES accelerator failed its self-test; relay cells use software AES");
@@ -210,6 +215,7 @@ pub fn run(mut platform: Platform) -> Result<()> {
     let started = Instant::now();
     let node =
         Node::new(service.clone(), config).map_err(|e| anyhow!("node configuration: {e}"))?;
+    let _ = crate::platform::ONION.set(service.onion().to_string());
     let (keygen, shared) = microtor::crypto::x25519_timing(4);
     println!(
         "NODE x25519_keygen_us={} x25519_shared_us={} hop_state_bytes={}",

@@ -27,7 +27,10 @@ use serde_json::{json, Value};
 use shadenode::chain::{self, format_eth, Fees, Receipt, Rpc, Wallet};
 
 use crate::network;
-use crate::platform::{Platform, KEY_BOND_TX, KEY_CONSENT, KEY_IN_PROGRESS};
+use crate::platform::{
+    Platform, KEY_BOND_FAILS, KEY_BOND_TX, KEY_CONSENT, KEY_DEFERRED, KEY_FIELD_BOOTS,
+    KEY_IN_PROGRESS,
+};
 use crate::setup::{conflict, Setup, State, WalletState};
 
 /// How often the receipt of the transaction in flight is read.
@@ -57,6 +60,14 @@ const QUORUM: usize = 2;
 /// floor to the fee ceiling that is never reached; it bounds the saved record (see
 /// [`crate::platform::MAX_VALUE_BYTES`]).
 pub(crate) const MAX_ATTEMPTS: usize = 32;
+/// Bonds tried in all after consent, counting reverted ones (the first and two automatic
+/// retries). A revert is usually deterministic (the registry refuses this address), so
+/// retrying forever would only spend the wallet on fees; the count is kept in flash
+/// (`bond_fails`), so a power cycle does not reset it.
+pub(crate) const MAX_BOND_TRIES: u32 = 3;
+/// The wait before a reverted bond is tried again by itself (fees or the registry may have
+/// changed meanwhile).
+pub(crate) const REVERT_RETRY_AFTER: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Call {
@@ -97,19 +108,22 @@ pub(crate) enum SweepKind {
 
 #[derive(Default)]
 pub(crate) struct Prep {
-    started: Option<Duration>,
+    pub(crate) started: Option<Duration>,
     /// Endpoints that said "not staked" during this preparation (two must).
     not_staked: Vec<usize>,
     exit_checked: bool,
     fees_checked: bool,
     latest: Option<u64>,
     pending_ok: bool,
-    estimated: bool,
+    /// The gas limit to sign with: the estimate plus the margin, under the cap.
+    estimated: Option<BigUint>,
 }
 
 /// The bond in flight: one nonce, one or more attempts at it.
 pub(crate) struct Sent {
     pub nonce: u64,
+    /// The gas limit every attempt at this nonce is signed with.
+    pub gas: BigUint,
     pub max_fee: BigUint,
     pub priority: BigUint,
     pub hashes: Vec<String>,
@@ -150,9 +164,10 @@ pub(crate) struct Sent {
 }
 
 impl Sent {
-    fn new(nonce: u64, fees: &Fees, hashes: Vec<String>, now: Duration) -> Sent {
+    fn new(nonce: u64, gas: BigUint, fees: &Fees, hashes: Vec<String>, now: Duration) -> Sent {
         Sent {
             nonce,
+            gas,
             max_fee: fees.max_fee.clone(),
             priority: fees.priority.clone(),
             hashes,
@@ -181,10 +196,11 @@ impl Sent {
 
     fn record(&self) -> String {
         format!(
-            "{} {} {} {}",
+            "{} {} {} g{} {}",
             self.nonce,
             self.max_fee,
             self.priority,
+            self.gas,
             self.hashes.join(" ")
         )
     }
@@ -196,6 +212,19 @@ impl Sent {
         let number = |w: &str| (w.len() <= 40).then(|| w.parse::<u128>().ok()).flatten();
         let max_fee = BigUint::from(number(words.next()?)?);
         let priority = BigUint::from(number(words.next()?)?);
+        let mut words = words.peekable();
+        // `g<gas>`; a record without it was signed with the old fixed limit.
+        let gas = match words.peek() {
+            Some(w) if w.starts_with('g') => {
+                let gas = w[1..].parse::<u64>().ok()?;
+                words.next();
+                if gas == 0 || gas > network::BOND_GAS_CAP {
+                    return None;
+                }
+                gas
+            }
+            _ => network::OLD_BOND_GAS_LIMIT,
+        };
         let hashes: Vec<String> = words.map(str::to_owned).collect();
         let is_hash = |h: &String| {
             h.len() == 66 && h.starts_with("0x") && h[2..].bytes().all(|b| b.is_ascii_hexdigit())
@@ -206,7 +235,7 @@ impl Sent {
         let fees = Fees { max_fee, priority };
         Some(Sent {
             receipt_at: Duration::ZERO,
-            ..Sent::new(nonce, &fees, hashes, now)
+            ..Sent::new(nonce, BigUint::from(gas), &fees, hashes, now)
         })
     }
 }
@@ -240,15 +269,22 @@ pub(crate) struct Chain {
     pub error: Option<(std::mem::Discriminant<Call>, String)>,
     pub failures: u32,
     pub next_at: Duration,
-    pub retry: bool,
+    /// When a reverted bond is tried again by itself (`None`: not scheduled).
+    pub retry_at: Option<Duration>,
 }
 
 fn ceiling() -> BigUint {
     BigUint::from(network::FEE_CEILING_WEI)
 }
 
-fn gas_limit() -> BigUint {
-    BigUint::from(network::BOND_GAS_LIMIT)
+fn gas_cap() -> BigUint {
+    BigUint::from(network::BOND_GAS_CAP)
+}
+
+/// The gas limit for an estimate: the margin over it, or `None` above the cap.
+pub(crate) fn gas_for(estimate: &BigUint) -> Option<BigUint> {
+    let gas = estimate * network::BOND_GAS_MARGIN_QUARTERS / 4u32;
+    (gas <= gas_cap() && *estimate > BigUint::default()).then_some(gas)
 }
 
 /// The fee caps for the next attempt: the current quote, but at least 12.5 % over the last
@@ -294,6 +330,22 @@ impl Chain {
             .then(|| "This address is leaving the gateway registry (an exit was started), so it cannot post a new bond until the old one is withdrawn with the backup key.".into())
     }
 
+    /// The wallet holds the bond plus the fee at today's quote, under the ceiling: a bond is
+    /// about to be sent.
+    pub fn can_pay(&self) -> bool {
+        let (Some((balance, _)), Some(fee), Some(bond)) =
+            (&self.balance, self.fee_now(), &self.bond_wei)
+        else {
+            return false;
+        };
+        fee <= ceiling() && *balance >= bond + fee
+    }
+
+    /// A bond is being prepared (the checks before signing have begun).
+    pub fn prep_started(&self) -> bool {
+        self.prep.started.is_some()
+    }
+
     pub fn staked(&self) -> bool {
         self.staked.as_ref().is_some_and(|(s, _)| *s)
     }
@@ -302,11 +354,20 @@ impl Chain {
         at.map_or(Duration::MAX, |at| now.saturating_sub(at))
     }
 
+    /// The gas limit the next transaction is signed with: its nonce's, the estimate's, or
+    /// (before an estimate) the cap.
+    fn gas_limit(&self) -> BigUint {
+        if let Some(sent) = &self.sent {
+            return sent.gas.clone();
+        }
+        self.prep.estimated.clone().unwrap_or_else(gas_cap)
+    }
+
     /// The fee the next transaction would be allowed to spend at the current quote.
     fn fee_now(&self) -> Option<BigUint> {
         self.fees
             .as_ref()
-            .map(|(fees, _)| bumped(fees, self.sent.as_ref()).max_fee * gas_limit())
+            .map(|(fees, _)| bumped(fees, self.sent.as_ref()).max_fee * self.gas_limit())
     }
 
     /// What the owner is asked to send in all: the bond plus the most the board will ever
@@ -337,18 +398,18 @@ impl Chain {
     }
 
     /// The one request to make next, if any.
-    fn plan(&self, s: &State, now: Duration) -> Option<Call> {
+    pub(crate) fn plan(&self, s: &State, now: Duration) -> Option<Call> {
         let consent = s.saved.consented();
         let age = |at: Option<Duration>| Self::age(at, now);
         let active = now.saturating_sub(s.page_seen) < PAGE_ACTIVE;
         let fees_age = age(self.fees.as_ref().map(|f| f.1));
         if s.saved.operator_done() || s.authorized.is_some() {
-            // Bonded: only the wallet's balance, for the page (the owner tops it up for the
-            // gas of slash transactions). Once, then every few seconds while the page is used.
-            let ready = matches!(s.wallet, WalletState::Ready { .. });
-            let balance_age = age(self.balance.as_ref().map(|b| b.1));
-            let due = self.balance.is_none() || active && balance_age >= BALANCE_ACTIVE;
-            return (ready && due).then_some(Call::Balance);
+            // Bonded: nothing to do (the page shows no balance).
+            return None;
+        }
+        if !consent && !self.in_flight() && s.saved.bond_tx.is_none() {
+            // Nothing to register (a Wi-Fi-only board): no request at all.
+            return None;
         }
         // Needs no wallet: the owner sees real numbers before agreeing.
         if self.bond_wei.is_none() {
@@ -475,7 +536,7 @@ impl Chain {
             Call::NonceLatest
         } else if !p.pending_ok {
             Call::NoncePending
-        } else if !p.estimated {
+        } else if p.estimated.is_none() {
             Call::Estimate
         } else {
             Call::Send
@@ -511,7 +572,7 @@ impl<P: Platform> Setup<P> {
     pub(crate) fn chain_due(&self, s: &State, now: Duration) -> bool {
         // A bonded board still reads its balance ([`Chain::plan`] asks for nothing else then).
         s.fault.is_none()
-            && (s.chain.retry
+            && (s.chain.retry_at.is_some_and(|at| now >= at)
                 || now >= s.chain.next_at
                     && (self.authorize_due(s) || s.chain.plan(s, now).is_some()))
     }
@@ -526,9 +587,15 @@ impl<P: Platform> Setup<P> {
 
     pub(crate) fn chain_step(&self, now: Duration) {
         let mut s = self.lock();
-        if s.chain.retry {
-            s.chain.retry = false;
+        if s.chain.retry_at.is_some_and(|at| now >= at) {
+            // The automatic retry after a revert (bounded by `MAX_BOND_TRIES`).
+            s.chain.retry_at = None;
             if s.chain.failed.take().is_some() {
+                log::info!(
+                    "setup: bond retry {} of {} after a revert",
+                    s.saved.bond_fails,
+                    MAX_BOND_TRIES - 1
+                );
                 s.chain.prep = Prep::default();
                 s.chain.next_at = now;
             }
@@ -717,14 +784,19 @@ impl<P: Platform> Setup<P> {
                     &bond,
                 )?;
                 let mut s = self.lock();
-                if gas > gas_limit() {
+                let Some(limit) = gas_for(&gas) else {
                     s.chain.prep = Prep::default();
                     return Err(format!(
-                        "The bond would need more gas than the {} the board allows; not sent.",
-                        network::BOND_GAS_LIMIT
+                        "The bond would need {gas} gas, more than the board allows with its margin (at most {}); not sent.",
+                        network::BOND_GAS_CAP
                     ));
+                };
+                s.chain.prep.estimated = Some(limit);
+                // With the real gas limit, the fee may now be over the ceiling: wait then.
+                if s.chain.fee_now().is_some_and(|fee| fee > ceiling()) {
+                    s.chain.prep = Prep::default();
+                    return Ok(Outcome::Wait(FEES_EVERY));
                 }
-                s.chain.prep.estimated = true;
                 next
             }
             Call::Send | Call::Replace | Call::Rebroadcast => self.send(call, rpc, secret, now),
@@ -929,10 +1001,23 @@ impl<P: Platform> Setup<P> {
         if sent.reverted {
             let tx = sent.hashes.last().cloned();
             c.sent = None;
-            c.failed = Some((
-                "The gateway registry refused the bond (the transaction reverted). Only the fee was spent.".into(),
-                tx,
-            ));
+            let tries = s.saved.bond_fails.saturating_add(1);
+            s.saved.bond_fails = tries;
+            // Counted before the record goes: a power cut between the two counts this revert
+            // again on the next boot (one try fewer), never one try more.
+            let counted = self.platform.set(KEY_BOND_FAILS, &tries.to_string());
+            let terminal = tries >= MAX_BOND_TRIES || counted.is_err();
+            let c = &mut s.chain;
+            c.failed = Some((revert_reason(tries, terminal), tx));
+            c.retry_at = (!terminal).then_some(now + REVERT_RETRY_AFTER);
+            log::warn!(
+                "setup: bond reverted (attempt {tries} of {MAX_BOND_TRIES}); {}",
+                if terminal {
+                    "no more automatic retries"
+                } else {
+                    "trying again in 10 minutes"
+                }
+            );
             s.saved.bond_tx = None;
             drop(s);
             let _ = self.platform.remove(KEY_BOND_TX);
@@ -955,10 +1040,15 @@ impl<P: Platform> Setup<P> {
         secret: &[u8; 32],
         now: Duration,
     ) -> Result<Outcome, String> {
-        let (nonce, fees, bond, previous) = {
+        let (nonce, gas, fees, bond, previous) = {
             let mut s = self.lock();
             let c = &mut s.chain;
             let bond = c.bond_wei.clone().ok_or("no bond amount")?;
+            let gas = match (&c.sent, call) {
+                (Some(sent), _) => sent.gas.clone(),
+                (None, Call::Send) => c.prep.estimated.clone().ok_or("no gas estimate")?,
+                _ => return Ok(Outcome::Next),
+            };
             let (nonce, fees) = match (&c.sent, call) {
                 (Some(sent), Call::Rebroadcast) => (
                     sent.nonce,
@@ -977,7 +1067,7 @@ impl<P: Platform> Setup<P> {
                 }
                 _ => return Ok(Outcome::Next),
             };
-            if &fees.max_fee * gas_limit() > ceiling() {
+            if &fees.max_fee * &gas > ceiling() {
                 if let Some(sent) = &mut c.sent {
                     sent.capped = true;
                 }
@@ -995,15 +1085,29 @@ impl<P: Platform> Setup<P> {
                 }
                 return Ok(Outcome::Wait(FEES_EVERY));
             }
-            (nonce, fees, bond, previous)
+            (nonce, gas, fees, bond, previous)
         };
+        if call == Call::Send {
+            // A new bond: never past the bound, whatever the state in memory says.
+            let fails = match self.platform.get(KEY_BOND_FAILS) {
+                Ok(None) => 0,
+                Ok(Some(n)) => n.trim().parse::<u32>().unwrap_or(u32::MAX),
+                Err(_) => u32::MAX,
+            };
+            if fails >= MAX_BOND_TRIES {
+                self.lock().chain.prep = Prep::default();
+                return Err(format!(
+                    "{fails} bonds reverted already (bond_fails); no new bond is sent."
+                ));
+            }
+        }
         let wallet = self.signer(secret)?;
         let raw = wallet.sign_value(
             &BigUint::from(network::CHAIN_ID),
             &BigUint::from(nonce),
             &fees.priority,
             &fees.max_fee,
-            &gas_limit(),
+            &gas,
             &microtor::util::hex_fixed::<20>(network::GATEWAY_REGISTRY.trim_start_matches("0x"))
                 .map_err(|_| "registry address")?,
             &bond,
@@ -1011,7 +1115,7 @@ impl<P: Platform> Setup<P> {
         )?;
         let tx = chain::SignedTransaction {
             hash: format!("0x{}", microtor::util::hex_encode(&chain::keccak256(&raw))),
-            max_cost: &bond + &fees.max_fee * gas_limit(),
+            max_cost: &bond + &fees.max_fee * &gas,
             raw,
         };
         let mut hashes = previous;
@@ -1030,7 +1134,7 @@ impl<P: Platform> Setup<P> {
         let mut sent = Sent {
             first_at,
             attempt_at,
-            ..Sent::new(nonce, &fees, hashes, now)
+            ..Sent::new(nonce, gas, &fees, hashes, now)
         };
         // What is known about the nonce carries over to a new attempt at the same nonce.
         if let Some(old) = self
@@ -1133,6 +1237,11 @@ impl<P: Platform> Setup<P> {
             }
             p.remove(KEY_BOND_TX)?;
             p.remove(KEY_IN_PROGRESS)?;
+            // The revert count and any old deferral go with the registration, whatever the
+            // memory says (a hand-written count is removed too).
+            p.remove(KEY_BOND_FAILS)?;
+            p.remove(KEY_DEFERRED)?;
+            p.remove(KEY_FIELD_BOOTS)?;
             p.remove(KEY_CONSENT)?;
             log::info!("setup: operator authorization stored for {onion}");
             Ok(operator)
@@ -1144,6 +1253,7 @@ impl<P: Platform> Setup<P> {
                 saved.in_progress = false;
                 saved.consent = false;
                 saved.bond_tx = None;
+                saved.bond_fails = 0;
                 saved
                     .contract
                     .get_or_insert(network::STAKING_CONTRACT.into());
@@ -1235,6 +1345,15 @@ impl<P: Platform> Setup<P> {
             out["tx"] = json!(tx);
         }
         out
+    }
+}
+
+/// What the state and the log say about a reverted bond.
+pub(crate) fn revert_reason(tries: u32, terminal: bool) -> String {
+    if terminal {
+        format!("The gateway registry refused the bond {tries} times (the transaction reverted; only the fee was spent each time). The board does not try again by itself.")
+    } else {
+        format!("The gateway registry refused the bond (the transaction reverted; only the fee was spent). Attempt {tries} of {MAX_BOND_TRIES}; the board tries again by itself in 10 minutes.")
     }
 }
 

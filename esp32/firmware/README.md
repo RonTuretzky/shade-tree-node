@@ -42,11 +42,15 @@ fastest and (bar `"z"`) the smallest build.
 
 ```
 Cargo.toml            standalone project (own empty [workspace]); features: bench, diag (both off)
-.cargo/config.toml    target xtensa-esp32-espidf, build-std, ESP-IDF version, cargo runner
+.cargo/config.toml    default target xtensa-esp32-espidf (+ xtensa-esp32s3-espidf), build-std,
+                      ESP-IDF version, cargo runner
 rust-toolchain.toml   channel = "esp"
 build.rs              embuild glue; exports the cargo profile name to the firmware
-sdkconfig.defaults    every non-default ESP-IDF option, with the reason for each
-partitions.csv        4 MB partition table
+sdkconfig.defaults    every non-default ESP-IDF option shared by both boards, with the reason
+sdkconfig.defaults.esp32    ESP32 board only: 4 MB flash, console on UART0
+sdkconfig.defaults.esp32s3  Heltec V4 only: 16 MB flash, console on USB Serial/JTAG
+partitions.csv        4 MB partition table (ESP32 board)
+partitions-esp32s3.csv      16 MB partition table (Heltec V4)
 src/main.rs           boot sequence: setup mode (setup::run) or the node (node::run)
 src/mode.rs           which mode a boot is, the setup_boot marker, the BOOT button watch
 src/setup.rs          setup mode: the setup core on ESP-IDF (AP+STA Wi-Fi, HTTP, DNS, mDNS)
@@ -58,12 +62,41 @@ src/platform.rs       heap/stack helpers, chip info, Wi-Fi STA, NVS credentials,
 src/bench.rs          verifier benchmark                         (feature "bench")
 src/rln_verify.rs     vendored upstream verify.rs, MIT           (feature "bench")
 fixtures/             proof.json, envelope.json, gen/ (host generator)
-tools/flash.sh        flash a build (also the cargo runner)
-tools/capture.py      reset the board and capture UART0 to a file
-tools/provision.py    store Wi-Fi credentials and node settings over the serial console
-tools/sticker.py      the setup sticker; with --port it first writes its password to the board
-tools/setup_client.py drive the setup page over the home network (login, state), for tests
+tools/flash.sh        flash a build (also the cargo runner); the chip from the path, CHIP and the bootloader image, which must agree
+tools/capture.py      reset the board and capture its console to a file (--board)
+tools/provision.py    store Wi-Fi credentials and node settings over the serial console (--board)
+tools/sticker.py      the setup sticker; with --port it first writes its password to the board (--board)
+tools/setup_client.py drive the core's home-network API (login, state); unused now that the page is hotspot-only
+tools/prefund.py      bench: consent, wallet address, funding, wait for registration, ledger (test_prefund.py)
+tools/board.py        per-board port, reset and download-mode handling for the tools above
 ```
+
+## Two boards, one source tree
+
+The firmware builds for two boards, chosen by the cargo target triple and nothing else:
+
+| | ESP32 board (default) | Heltec WiFi LoRa 32 V4 |
+|---|---|---|
+| Chip | ESP32-D0WD-V3 | ESP32-S3R2 (rev v0.2), 2 MB in-package PSRAM |
+| Flash | 4 MB | 16 MB |
+| Target | `xtensa-esp32-espidf` | `xtensa-esp32s3-espidf` |
+| sdkconfig | `sdkconfig.defaults` + `.esp32` | `sdkconfig.defaults` + `.esp32s3` |
+| Partition table | `partitions.csv` | `partitions-esp32s3.csv` |
+| Bootloader at | 0x1000 | 0x0 |
+| Console | UART0 through a CP2102 bridge, 115200 | USB Serial/JTAG controller (USB 303a:1001) |
+| Port | `/dev/cu.usbserial-0001` | found by USB id (`tools/board.py`) |
+
+esp-idf-sys takes the MCU from the triple (`.cargo/config.toml` sets no `MCU`) and, for each
+file in `ESP_IDF_SDKCONFIG_DEFAULTS`, also reads `<file>.<chip>` after it if it exists
+(`esp-idf-sys` 0.39 `build/common.rs`, `list_specific_sdkconfigs`). The only chip-dependent
+Rust is the console driver in `src/platform.rs`, chosen by the sdkconfig's console option
+(`cfg(esp_idf_esp_console_uart)` / `cfg(esp_idf_esp_console_usb_serial_jtag)`).
+`crates/microtor` and `crates/shadenode` are unchanged.
+
+The Heltec board's LoRa radio, OLED, GNSS connector, LED, Vext switch and battery sense are
+not used: the firmware configures no GPIO, so they stay as reset leaves them. (Pins, from
+the Arduino and Meshtastic board definitions: SX1262 on 8 to 14, OLED 17/18/21, Vext 36,
+LED 35, user button 0, battery sense 1 and 37, LoRa front end 2/5/7/46, GNSS 34/38 to 42.)
 
 ## Toolchain
 
@@ -113,6 +146,121 @@ uv run --with pyserial tools/capture.py --port /dev/cu.usbserial-0001 \
 uv run --with pyserial tools/capture.py --out release.log --timeout 90 \
     --send heap --send-after "CONSOLE ready" --send help --send-after DONE
 ```
+
+### The Heltec WiFi LoRa 32 V4 (ESP32-S3)
+
+Same toolchain; `espup install --targets esp32,esp32s3` if the `esp` toolchain was installed
+for the ESP32 only. The first build for the S3 compiles ESP-IDF for it.
+
+```sh
+cargo build --release --target xtensa-esp32s3-espidf            # node
+cargo build --release --target xtensa-esp32s3-espidf --features bench
+
+# flash (espflash, then esptool's watchdog reset through uv; see "Download-mode latch")
+CHIP=esp32s3 tools/flash.sh release
+# or: cargo run --release --target xtensa-esp32s3-espidf
+
+# reset and capture the console (USB Serial/JTAG; the port is found by its USB id)
+uv run --with pyserial tools/capture.py --board esp32s3 --out s3.log --timeout 90 \
+    --send heap --send-after "CONSOLE ready"
+
+# node settings, then Wi-Fi
+uv run --with pyserial tools/provision.py --board esp32s3 --no-wifi --set epoch=60 \
+    --set contract=0x789967f0bdd7f3a96fb60f6d315e93f103b5680b \
+    --set rpc=https://ethereum-sepolia-rpc.publicnode.com
+uv run --with pyserial tools/provision.py --board esp32s3      # prompts for the network
+```
+
+Wiping the board (once, before the first flash; it erases NVS, so keys and settings too):
+`uv run --with esptool python3 -m esptool --chip esp32s3 --port <port> --before no-reset
+--after no-reset erase-flash` with the chip already in the loader (as done on 2026-12-07,
+after a verified 16 MB backup with `read-flash 0 0x1000000` and `verify-flash`).
+
+**Ports.** The S3's USB Serial/JTAG controller enumerates as `USB JTAG/serial debug unit`
+(303a:1001) whether the ROM loader or this firmware runs, here as `/dev/cu.usbmodem101`.
+Other firmware may present something else (the Heltec factory firmware is a TinyUSB device,
+303a:0002, `heltec_wifi_lora_32 v4 ...`). The tools look the port up by USB id and refuse to
+guess when there is none or more than one; pass `--port` / `PORT=` to choose.
+
+**Download-mode latch.** After the chip has been put in download mode over USB, every reset
+the controller can make (espflash's hard reset, an RTS pulse) brings it back in
+`boot:0x... (DOWNLOAD(USB/UART0))`. esptool's watchdog reset gets it out:
+`uv run --with esptool python3 -m esptool --chip esp32s3 --port <port> --before no-reset
+--after watchdog-reset chip-id` (`python3 tools/board.py run-app <port>` runs exactly that);
+espflash 4.7.0's own `--after watchdog-reset` did not. `tools/flash.sh` ends with it, and
+`tools/capture.py --board esp32s3` does it by itself when the boot line says DOWNLOAD.
+
+**Line state** (seen on the board, macOS). Opening the port with DTR and RTS both raised
+(`tools/board.py`, `open_port`) does not reset the chip: a capture opened mid-benchmark
+read on from there and the console answered. An RTS pulse with DTR low resets it
+(`rst:0x15 (USB_UART_CHIP_RESET),boot:0x9 (SPI_FAST_FLASH_BOOT)`) into the application once
+the latch above has been cleared, and the USB device does not re-enumerate across that
+reset (the same port reads on; the reopen path in `capture.py` was never needed). The
+download-mode latch is the only case where an RTS reset does not run the application.
+
+**Choosing the board.** `tools/flash.sh` takes the chip from the ELF's path, `CHIP` and the chip
+id in the bootloader image next to it (byte 12 of the ESP image header), refuses unless all
+agree, and checks that the port's USB device is the kind that chip's board has (CP210x
+`10c4:ea60` for the ESP32, `303a:1001` for the S3) before espflash touches anything.
+`tools/board.py` uses the ESP32 default port only when exactly one CP210x is attached (every
+bridge here reports serial `0001`), pins the S3 by USB serial number when `BOARD_SERIAL` is set,
+and prints which device it chose. The other tools check an explicit `--port` the same way.
+`board.py` needs pyserial: `uv run --with pyserial python3 tools/board.py ...`. The esptool
+watchdog reset is pinned to esptool 5.7.0 and its failure is reported, not swallowed.
+
+**Not yet tested on the S3:** a boot on power alone with no USB data connection (console output
+should be dropped without blocking: ESP-IDF's driver, not observed); a USB host attached but
+not reading (one 50 ms stall, then drops: not observed); whether the console drops a line now
+and then (a suspected one-tick false disconnect at a 1 kHz tick: none seen in the logs of
+2026-12-07, which is not proof); the BOOT/PRG button (GPIO0) for setup mode; the changed
+`reset_s3` line sequence (ends with DTR and RTS low) beyond the runs listed in this file.
+
+### Heltec V4 measurements (2026-12-07)
+
+ESP32-S3 rev v0.2, 240 MHz, flash 80 MHz QIO, `release` (`opt-level = "s"`), PSRAM off,
+32 KB instruction / 64 KB data cache, Wi-Fi started and not connected (no credentials
+here), against the ESP32 figures above. Logs: `.context/run/s3/logs/`.
+
+| | ESP32 | S3, default 16/32 KB caches | S3, 32/64 KB caches (shipped) |
+|---|---|---|---|
+| Verify one proof, stock arkworks (`bench`) | 862 ms | 2639 ms | 742 ms |
+| Proof parse / key prepare | 96 / 798 ms | 113 / 893 ms | 82 / 682 ms |
+| Free heap / largest block at boot | 243,904 / 114,688 | 306,092 / 245,760 | 257,752 / 229,376 |
+| ... after console | 228,544 / 110,592 | 288,236 / 245,760 | 239,640 / 229,376 |
+| ... Wi-Fi started (driver cost) | 195,580 / 110,592 (32,752) | 252,616 / 208,896 (35,040) | 204,828 / 196,608 (34,812) |
+| Main stack used by the benchmark | 21.7 KB of 32 KB | 22.3 KB | |
+| AES-CTR, one 509-byte cell, accelerator / software (AES-128) | 101 / 525 us | 43 / 868 us | 38 / 866 us |
+| ... AES-256 | / 686 us | 40 / 1174 us | 40 / 1174 us |
+| x25519 key generation / shared secret | 22 ms per operation | 19.4 / 20.2 ms | |
+| Release image / app partition | 1,966,912 of 2.5 MB (75 %) | 1,946,224 of 4 MB (46.4 %) | 1,946,160 (46.4 %) |
+| Scratch 64 KB erase / write / read | 100.2 / 143.1 / 13.5 ms | 143.2 / 95.8 / 9.6 ms | |
+| Access points seen in one scan | 26 to 36 | 24 | 28 (PSRAM run) |
+
+The accelerator's self-test passes (`BENCH_AES ... hw_selftest=1`). On the S3 ESP-IDF drives
+it through GDMA rather than register by register, and it is about 20 times faster than
+software for a cell. The default caches make the verifier three times slower than on the
+ESP32; the larger ones make it faster than the ESP32, for 48 KB of internal RAM, and the
+S3 still has more free heap than the ESP32 had. opt-level `"s"` was kept and not re-measured
+at other levels on this chip.
+
+**PSRAM is off.** Measured with `CONFIG_SPIRAM=y` (quad, 80 MHz, ESP-IDF defaults: malloc may
+use it for allocations over 16 KB, 32 KB of internal RAM reserved, memory test at boot,
+Wi-Fi and lwIP buffers stay internal, task stacks stay internal since pthread and
+`xTaskCreate` stacks are allocated with `MALLOC_CAP_INTERNAL`): verify 2660 ms (no faster),
+internal free heap about 4 KB lower, start-up 245 ms longer (PSRAM init and memory test), and
+`heap_free()` / `heap_largest()` then report 2.3 MB free and a 2 MB block. The node's memory
+policy reads those gauges, so with PSRAM every wait for free heap would be satisfied by
+external RAM while internal RAM (Wi-Fi buffers, DMA, task stacks) could still run out. Using
+it needs gauges on `MALLOC_CAP_INTERNAL` first.
+
+Thresholds that are now pointlessly conservative here (not retuned): the compressed-refresh
+cutoff (126 KB free at boot, a 43 KB inflater block for a serving node's refresh, where the
+largest block here is 190 KB or more); 24 KB free and a 12 KB block per document; 48 KB
+before an HTTPS request (`HANDSHAKE_FREE`) and 36 KB before a descriptor fetch, with the
+tunnel pauses that buys; the 32 KB proof-check stack being waited for up to 8 s and idle
+circuits closed to make room for it; `Limits::SMALL` (3 tunnels, 4 ticket books, 8 KiB
+envelopes, 256 nullifiers, 4 rendezvous); the Wi-Fi buffer caps (4 static RX, 8/8 dynamic)
+and the 2048-byte mbedTLS output buffer.
 
 Image size: `espflash flash` prints `App/part. size: 1,047,392/2,621,440 bytes, 39.95%`
 (`espflash save-image --chip esp32 <elf> app.bin` gives the same number without a board).
@@ -211,278 +359,248 @@ hold longer than 10 s counts for nothing, so a monitor left open for longer does
 ## Setup mode
 
 A separate boot (`src/mode.rs`): it never starts Tor or the node, and node mode never starts
-the access point, its DHCP and DNS servers, the web server or mDNS. A boot is setup mode when
+the access point, its DHCP and DNS servers or the web server. A boot is setup mode when
 
 | Why | `setup_reason()` | How a set-up board ends it by itself |
 |---|---|---|
-| no Wi-Fi credentials | `NoCredentials` | (not set up: only the owner, on the page) |
-| the settings are not complete (`setup_needed_by`) | `NotConfigured` | (not set up: only the owner) |
+| no Wi-Fi credentials | `NoCredentials` | (not set up: only a Wi-Fi join on the page) |
+| the settings are not complete, or consent is stored and registration is unfinished (`setup_needed_by`) | `NotConfigured` | (not set up) |
 | BOOT held for 3 to 10 s and released, at boot or while the node runs | `Button` | 15 minutes without use of the page |
 | console `setup` | `Console` (not counted as a press for the backup key) | 15 minutes without use |
 | node mode could not join the saved network for 10 minutes (at boot or later), console `setup unreachable`, or a marker that cannot be read or is unknown | `NetworkUnreachable` | 2 minutes without use once it is back on its network; 15 minutes otherwise |
 
-"Use" is an authenticated request from the page (any over the hotspot, or one with a session on
-the home network). A board that is not set up cannot run as a node and stays in setup mode.
+"Use" is any request from the page over the hotspot. The marker (`setup_boot`) and the
+self-rescue paths (three setup-mode boots that never served, three crashes in a row, the
+worker watchdog, a "cannot serve" return) are as before: a set-up board falls back to node mode,
+a board that is not set up retries setup mode a minute later. Every boot logs
+`MODE reset=<reason> setup_crashes=<n>`. To leave by hand: `unset setup_boot`, then `reboot`.
 
-The last three rows are kept in the `setup_boot` NVS marker, which setup mode removes when it
-restarts the board as a node: a reset in the middle of setup mode comes back to setup mode with
-the same reason. To leave by hand: `unset setup_boot`, then `reboot` (the node starts if the
-settings are complete).
+### What a recipient does (the whole setup is the captive-portal sheet)
 
-Ways out if setup mode misbehaves, for a set-up board:
+Boards are prepared on the bench (below) and handed out with only the sticker. The page is
+served **on the hotspot only**: there is no listener on the home network and no `.local` name,
+so no login over a shared network either (the core's login and session code, which only the
+home-network side used, is still compiled and tested but cannot be reached on the device:
+dead code to prune).
 
-* It cannot serve (the access point does not start, the two interfaces do not come up with
-  the names `ap<n>` and `st<n>` within 10 s, a listener cannot be bound, the home-network
-  listener cannot be bound for 10 s, the access point stops, or an interface's name changes
-  under its sockets later, which is what an interface that stopped and started again looks
-  like): `FATAL msg="setup mode cannot serve: ..."`, the marker is removed and the board
-  restarts as a node. A board that is not set up restarts into setup mode a minute later
-  instead, and keeps trying.
-* It never reaches `SETUP state=serving`, three setup-mode boots in a row, whatever ended
-  them: the next boot is a node. This catches what the crash count cannot, a reset that reads
-  as power-on (a supply that collapses when the access point starts; on the ESP32 the EN pin
-  reads as power-on too). It costs two NVS writes per setup-mode boot of a set-up board and
-  none in node mode: `setup_try` is written (the count plus one) when setup mode starts and
-  removed when it serves.
-* The worker stops returning from `Setup::poll` for 3 minutes (the longest a poll blocks is
-  one 15 s HTTPS request): the BOOT button's timer, outside the worker, aborts, which resets
-  the board as a panic, so the crash count sees it.
-* It crashes (panic or abort, a watchdog, a brownout) three setup-mode boots in a row: the next
-  boot is a node and the marker is removed (`MODE setup_marker=cleared reason=setup_crashes`).
-  The count lives in RTC slow memory (`.rtc_noinit`, 12 bytes: a magic word, the last boot's
-  mode, the count), written once per boot and never to flash; a power-on clears it, and so
-  does any boot that is not a crashed setup mode. Every boot logs
-  `MODE reset=<reason> setup_crashes=<n>`; a node boot that gives up on setup mode logs
-  `MODE setup_marker=cleared setup_crashes=<n> setup_unserved=<n>`.
-* The 15-minute return above.
+1. Scan the sticker's QR code with the phone camera and join `ShadeNode-XXXX`. The sign-in
+   sheet opens by itself (if not, open `http://10.231.83.1/`).
+2. Choose the Wi-Fi network from the list (or type its name) and enter its password. Before
+   the join the page says what is about to happen: the phone may drop off the hotspot for a
+   moment (the access point follows the home network's channel), and if the sheet closes,
+   wait a minute: when `ShadeNode-XXXX` disappears from the phone's Wi-Fi list the board is
+   set up; if it is still there, join it again to see what went wrong.
+3. Joined and saved, the board checks that the network reaches the internet (one HTTPS
+   `eth_chainId` to an RPC endpoint, the others tried in turn, again every 30 s). If none
+   answers, the page says "joined <network>, but this network does not seem to reach the
+   internet" and offers another network or "Keep this network anyway" (`POST /api/keep`,
+   hotspot only, writes nothing). Then: "Connected to <network>. This board is now set up and
+   will restart as a node in a moment", with how to change the Wi-Fi later. The board restarts
+   5 s after a page has fetched that state (`FINISH_SHOWN`), or 90 s after it was reached if no
+   page fetched it (`FINISH_CAP`). The hotspot disappears and the phone returns to its own Wi-Fi.
+4. A failed join stays on the sheet with the reason in words and the form ready again.
+5. If a board went out with consent stored but not yet registered, the page says it is
+   finishing its registration, that there is nothing to do and the page may be closed, and that
+   it takes a few minutes and at most about an hour. See "Bench and field" below for the bounds.
+   A failure that stops registration says so plainly (not their fault, the board will run on
+   their Wi-Fi, tell whoever gave them the board); the technical reason goes to the serial log
+   and console `status` only.
 
-The BOOT button (GPIO0) is sampled every 50 ms by an `esp_timer` whose callback only updates
-atomics; the main loop of either mode logs and acts (within a few seconds in node mode, up to
-about half a minute while it is still trying to join its network at boot). GPIO0 held during a
-reset starts the ROM bootloader, so the restart comes after the release.
+Changing Wi-Fi later is the same sheet: hold BOOT for 3 to 10 s, the hotspot comes back, scan
+the sticker again; the page says "This board is set up and on <network>. To move it, choose
+another network below."
+
+### Registration (bonding) is unattended
+
+**Bench and field.** Where a board is is stored, never inferred: the bench tool sets `bench=1`
+over the console while it works on a board and removes it when it finishes or gives up.
+Without the mark every setup-mode session is the field, and in the field no state waits
+forever. The bound runs from the first connection of each boot (`online_since`, restarted on
+each boot, so a power cycle cannot reset it into "wait forever": the giving-up is stored).
+At 20 minutes online (`FIELD_REGISTRATION_DEADLINE`) the board gives registration up unless the
+wallet can pay or a bond is on its way (funding that arrives just in time wins); at 60 minutes
+(`FIELD_HARD_DEADLINE`) it gives up whatever the state; a registration that cannot go on
+without the bench gives up at once. Giving up writes one key, `reg_deferred`: `bond_ok`,
+`bond_tx`, `bond_fails` and the wallet key stay as they are, the board runs as an unlisted
+node, nothing is signed (the engine does not run while deferred), and a bond already sent is
+left on chain to be followed on the bench: `set bench 1` and a reboot bring the board back into
+setup mode, where the record is followed to its end and the deferral removed.
+
+**Routes the page uses** (hotspot only): `GET /`, `GET /api/state` (adds `contact`, the build-time
+`SHADENET_SETUP_CONTACT` line, or null), `POST /api/scan`, `POST /api/wifi` (409 while a join
+from the page is under way), `POST /api/keep` (keep a network without internet), `POST /api/stay`
+(a set-up board being moved: keep its saved network and finish; refused on a first run, during a
+join, and on the home side). Build with a contact line:
+`SHADENET_SETUP_CONTACT="Ana, ana@example.org" cargo build --release --features brand-decentralpark`.
+
+Nothing reachable over HTTP creates a wallet, gives or withdraws consent, starts, stops or
+retries a bond, or restarts the board: `/api/start`, `/api/cancel`, `/api/retry`,
+`/api/finish` and `/wallet.svg` are gone. Consent is the stored `bond_ok=1`, set on the bench
+over the serial console (`tools/prefund.py`); a board without it re-reads it every 5 s. With
+consent stored, the board makes its wallet key, waits for funds, bonds and signs the operator
+authorization by itself, under the same rules as before (stored consent at signing, the fee
+ceiling, one nonce per bond, endpoint agreement, the in-progress marker, conflicts, a bond
+record followed to its end). A reverted bond is retried automatically at most twice, 10
+minutes apart (`MAX_BOND_TRIES` = 3, `REVERT_RETRY_AFTER`; the count is the `bond_fails`
+setting, written before the bond record is removed, so a power cut never adds a try); then it
+is a terminal failure. `isStaked` still wins over any failure. A board without consent and
+without operator settings makes no chain requests at all and finishes as an unlisted node.
+
+The serial log carries `setup: bond status=<status> ("<words>") balance=.. needed=.. tx=..
+reason=..` at each change, `setup: wallet created address=0x..` (public), and the console's
+`status` command prints `mode=.. onion=.. wallet=<address> registration=none|running|failed|done
+consent=.. bond_fails=..` (never the key).
+
+**Gas on Sepolia (measured 2026-12-07).** `register()` with the 0.001 ETH bond estimated at
+268,137 to 271,432 gas on two endpoints, and a plain transfer to a brand-new address at 204,600 to
+207,391 (21,000 to an address that already exists): far above the roughly 90,000 and the classic
+21,000 this code was first written for. The cause was not established. Nothing assumes a fixed
+figure now: the board's bond gas limit is the estimate x 1.25, at most 400,000
+(`BOND_GAS_CAP`; an estimate above 320,000 is refused), and it signs at most its 0.0005 ETH
+ceiling per try, i.e. about 1.48 gwei per gas at 337,500 gas: it waits ("fees_high") while the
+base fee is above about 0.69 gwei. A board must hold 0.0015 ETH to bond and 0.0025 ETH for its
+three tries. The bond record carries its gas limit (`g<gas>`), so a replacement signs with the
+same. `prefund.py` estimates the funding transfer on both endpoints, takes the larger plus 20 %,
+at most 300,000 gas and 0.0002 ETH in fees (it waits above a base fee of about 0.28 gwei).
+
+**Marks that lapse.** The `bench` mark counts setup-mode boots (`set bench 1` restarts it): it
+lapses after 10 boots or 12 hours in one session, so a board left marked does not stay in setup
+mode for ever in someone's home. `field_boots` counts field setup-mode boots with registration
+unfinished: the fourth defers registration at once, so a board power-cycled every 15 minutes
+cannot dodge the 20-minute deadline. Both are logged when they act.
+
+**Wi-Fi writes.** The pair is written as `wifi_wip=1`, `pass`, `ssid`, then `wifi_wip` removed
+(by the page and by the console's `wifi`); while `wifi_wip` is present the board has no
+credentials and boots into setup mode with its hotspot at once. `wifi-clear` removes `ssid`
+first.
+
+**The holder can take the bond.** Whoever holds a board can read its wallet key: through the
+backup route below (BOOT press plus the hotspot), or by dumping its flash. A shipped board's
+bond and remaining ETH are therefore recoverable by its holder. Accepted for the testnet.
+
+**Backup key (operator tool, not on the page).** The wallet key exists only on the board and is
+the only way to reclaim a bond. `POST /api/backup` with `{"confirm": ...}` (see
+`BACKUP_CONFIRM`) and header `X-Shade-Setup: 1`, over the hotspot only, within 3 minutes of a
+BOOT press, returns it. Do it from a laptop or phone joined to the hotspot; never over a network.
+
+### Bench procedure (preparing a board)
+
+```sh
+B=esp32s3 P=/dev/cu.usbmodem101            # or B=esp32 P=/dev/cu.usbserial-<n>
+# 1. flash (the chip, image and port must agree, tools/flash.sh refuses otherwise)
+CHIP=$B PORT=$P tools/flash.sh release
+# 2. sticker: a random hotspot password written to the board, then the label
+uv run --with segno --with pyserial tools/sticker.py --board $B --port $P --random-password \
+    --save-password ap_pass.txt --out sticker.png --svg sticker.svg
+# 3. bench Wi-Fi (the board reboots; with consent stored it stays in setup mode)
+uv run --with pyserial tools/provision.py --board $B --port $P --no-wifi --set bond_ok=1
+uv run --with pyserial tools/provision.py --board $B --port $P --ssid "<bench ssid>" --password-env WIFI_PASS
+# 4. bench mark, consent, address, funding, wait for registration
+#    (without --fund it prints the address and the shortfall)
+uv run --with pyserial --with eth-account tools/prefund.py --board $B --port $P --label <name> \
+    --fund --key-file <funding.json>
+# 5. ready to ship only when prefund says `ready_to_ship`: registration=done, consent=0,
+#    bench=0, deferred=0, isStaked on two endpoints; otherwise it says what is missing
+# 6. ship in hotspot mode: remove only the bench Wi-Fi, then reboot
+uv run --with pyserial tools/capture.py --board $B --port $P --out bench.log --timeout 60 \
+    --until ZZZ --send wifi-clear --send-after "CONSOLE ready" --send reboot --send-after "cmd=wifi-clear"
+```
+
+`wifi-clear` removes only `ssid` and `pass`. The operator settings (`operator`,
+`operator_sig`, `contract`, `epoch`, `rpc`, `elders`), the wallet key, the onion identity and
+the hotspot password stay, so the board boots into setup mode (`NoCredentials`) with the
+sticker's hotspot and, once the recipient has joined a network, runs as a listed node.
+`prefund.py` refuses unless two different endpoints agree on the chain (11155111) and on the
+registry's bond (0.001 ETH, compiled in), never sends more than 0.01 ETH, reads the receipt of
+its transfer (a failed one ends the run: "funding transfer failed on chain: out of gas", and the
+next run sends anew), checks recorded transfers to the address from any funding wallet, waits
+for a balance read that includes a mined transfer, refuses the zero address, the registry and an
+exiting operator, and exits non-zero with the board's state on every ending except `READY TO
+SHIP`. It is safe to re-run at any point. The amount defaults to the registry's bond plus
+three times the board's fee ceiling (0.0025 ETH today: enough for the three tries a revert may
+cost, so one revert does not strand a board); above twice that it needs `--allow-amount` with
+the same figure. Only the shortfall against the on-chain balance is sent, so a board a revert
+left short is topped up. One transfer's fee is capped at 0.0001 ETH. The signed transfer's hash
+and nonce are written to `~/.shadenet-prefund/intents.jsonl` before the broadcast, every run
+looks recorded transfers up on chain first (pending: nothing more; never seen: signed again at
+the same nonce, so at most one can be mined), refuses while the funding wallet has pending
+transactions, and holds a lock per funding wallet. The key file must be mode 0600.
+
+### On the device
 
 What `src/setup.rs` runs, against one `shadenode_setup::Setup` (see
 `crates/setup/src/platform.rs` for the contract):
 
-* Wi-Fi in AP+STA mode. The radio starts in station mode first and only then is `Setup::new`
-  called, because it draws the login secret (and a missing hotspot password) from
-  `esp_fill_random`, and ESP-IDF documents the ESP32's generator as a true random source only
-  while Wi-Fi or Bluetooth is enabled (or the bootloader's entropy source is), and as
-  pseudo-random otherwise. Then the driver is stopped, the hotspot is configured, and the
-  driver started again: esp-idf-svc sets the AP+STA mode before the access point's
-  configuration, so on a running driver the access point could come up for a moment with
-  the driver's previous (possibly open) configuration; stopped, it transmits nothing until
-  WPA2 is in place. The hotspot is (WPA2, `ShadeNode-XXXX` from `ap_pass`,
-  channel 6 until the station joins a network, 4 clients) at 10.231.83.1/24, whose DHCP
-  server names the board as the DNS server. Joins set only the station's configuration, so
-  the hotspot stays up; each join makes three association attempts and turns the driver's
-  reason codes into the page's explanations; no DHCP lease within 20 s is `NoAddress`.
-* HTTP on port 80, one listener per interface, each bound to its interface's address **and**
-  to the interface itself with `SO_BINDTODEVICE` (lwIP checks the receiving netif for
-  listening and connected PCBs, `tcp_in.c`, and UDP ones, `udp.c`), so a packet for the
-  hotspot address that arrives over the home network finds no listener. ESP-IDF only adds an
-  interface to lwIP when the interface starts; before that a name lookup gives the loopback's
-  name (`lo0`) or none, and an empty name unbinds. So the names are read only after the access
-  point has started, and setup mode does not serve unless they are `ap<n>` and `st<n>`
-  (`device::check_interface_names`). The home-network listener is bound while the station
-  holds a lease and rebound when the address changes. One request at a time per listener,
-  2 s read timeout, 5 s per request.
-* DNS on UDP 53 of the hotspot interface (`dns::reply`, 3 KB stack), mDNS on UDP 5353 of the
-  station interface (`mdns::reply`, 6 KB stack; implemented in the setup crate: only the
-  board's own name, `A` answered, `AAAA` answered with an `NSEC`; announced twice when the
-  address is new). ESP-IDF's mDNS component is a managed component that this build does not
-  fetch, and the responder needed is under 200 lines.
-* The worker: `Setup::poll` on the main task (32 KB stack, so no extra heap). It also logs
-  what the Wi-Fi event handler noted: the handler runs on the 4 KB system event task and only
-  moves the join along and counts.
+* Wi-Fi in AP+STA mode, started station-only first (so `Setup::new` draws its randomness with
+  the radio on), then stopped, configured with the WPA2 hotspot and started again, so the
+  access point never transmits open. Hotspot: `ShadeNode-XXXX` from `ap_pass`, channel 6 until
+  the station joins, 4 clients, 10.231.83.1/24, DHCP naming the board as DNS server.
+* HTTP on port 80 of the hotspot only, bound to its address and with `SO_BINDTODEVICE` to its
+  interface; DNS on UDP 53 of the hotspot interface. Setup mode refuses to serve unless the
+  interfaces come up as `ap<n>`/`st<n>` within 10 s, and stops (`FATAL ... changed under its
+  sockets`) if a name changes later.
+* The worker (`Setup::poll`) on the main task's 32 KB stack. Log lines: `SETUP hotspot=client_joined`
+  / `client_left` / `clients now=..`, `SETUP http=request via=hotspot path=.. status=..` (state
+  polls once per 30 s with a count), `SETUP wifi=joining`, `SETUP wifi=join_failed failure=..
+  msg=".."`, `SETUP wifi=joined ip=.. gateway=..`, `SETUP rpc host=.. ms=.. heap_low=..`, and
+  every 30 s `SETUP_STATUS` with heap and stack figures.
 
-The decisions that need no hardware (boot mode from the marker, the settings and the crash
-count; what BOOT samples mean; which interface names may be bound to; how a join's attempts
-end; the 10-minute offline timer) are in `crates/setup/src/device.rs` and tested on a desktop;
-`src/mode.rs` and `src/setup.rs` only feed them the hardware's answers.
+### Measured on the boards (2026-12-07, first runs on hardware)
 
-Cost to node mode (measured on the board, same NVS, before and after): about 0.9 KB of heap.
-That is 200 bytes of static RAM, plus 668 bytes for the AP netif that esp-idf-svc's `EspWifi`
-always makes once soft-AP is compiled in; it stays idle in node mode. Free heap at
-`node_ready` went from 179,748 to 178,832. That was measured on an earlier base and before the
-review fixes (the button's atomics and the RTC count since add a few dozen bytes of static
-memory); it is to be measured again on this base. The image is 2,220,592 bytes (85 % of the
-app partition; 2,224,368 with `--features diag`); setup mode (the setup core, its page and
-soft-AP) accounts for about 250 KB of it.
+| | ESP32 (rev v1.1) | ESP32-S3 (Heltec V4) |
+|---|---|---|
+| Free heap at `setup_start` | 223,548 | 238,636 |
+| ... once the hotspot is up | 182,168 | 195,340 |
+| ... idle, serving (largest block) | 148,468 (110,592) | 161,688 (151,552) |
+| Lowest during the first scan | 144,528 | 156,428 |
+| Lowest during a Sepolia HTTPS request (AP+STA) | about 100 KB (owner's phone run) | 136,428 |
+| Worker stack free (of 32 KB) | 24,948 | 20,836 |
+| System event task free (of 4 KB) | 3,600 | 2,368 |
+| Timer task free (of 3.5 KB) | 3,368 | 3,148 |
+
+Interfaces came up as `ap3`/`st2` on both, within the 10 s, and stayed so after the station
+joined. No brownout, panic or restart loop.
+
+**Phone runs (2026-12-07, a Pixel over the Heltec's hotspot, a 2.4 GHz mesh of two access
+points on channels 1 and 6).** The phone joined the hotspot in 7 s and Android raised "Sign in
+to Wi-Fi network" with the page; with the right password the board joined in about 7 s
+(associated 0.5 s, address 1.8 s later), the internet check took 1.3 s, the page was handed the
+finished state 0.3 s later and the board restarted 5.9 s after that; the phone returned to its
+own Wi-Fi by itself and the node published 97 s after the restart. With a wrong password the
+station associated and the 4-way handshake timed out (reason 15) about nine times, alternating
+between the two access points, and the hotspot changed channel with every attempt: the phone
+stayed on the hotspot through all nine hops, so the page's warning that it may drop off is
+conservative. That run also showed a defect: the driver raises one disconnect event only after
+trying every access point of the name (ESP-IDF wifi.rst), so three attempts outlasted the
+page's 45 s timeout and the page blamed distance instead of the password. Joins now use a
+fast scan, one access point per attempt, starting on the channel where the last scan saw the
+name strongest; each attempt's reason is logged (`SETUP wifi=attempt_ended reason=..`). Not yet
+re-run on hardware.
+
+**Moving a set-up board (classic ESP32, same day).** Off its saved network for 10 minutes, the
+node restarted into setup mode (`NetworkUnreachable`). New credentials over the console: it
+joined 8 s after the reboot (the setup marker keeps it in setup mode), left setup mode by the
+2-minute back-home rule, and as a node synced in 4 s, had the consensus at 35 s, refreshed it
+by 73 s (lowest heap 57,284) and published at 109 s; a fetch through it returned HTTP 200 in
+13 s.
 
 ### Testing setup mode on the hardware
 
-Not yet done on the board: setup mode has been built and linked, never run. Node mode with
-setup mode's changes was seen to publish, announce (both Elders `staked=true`) and serve a
-fetch on an earlier base; on this base, which changed the node's consensus refresh (a refresh
-due 105 to 170 minutes after the consensus's valid-after, uncompressed while serving, about
-4 MB and up to 15 minutes, and giving way to busy tunnels), node mode with setup mode's
-changes has not run on the board either. Each step says what to look for; `SETUP`, `MODE` and `SETUP_STATUS` are the serial
-markers above. Never send the board's wallet any ETH during these tests. Keep
-`tools/capture.py --until ZZZ_NEVER --timeout 3000` running in a second terminal for the
-serial log, and stop it before any `espflash`, `provision.py` or `sticker.py --port` command
-(one program at a time on the port; opening it resets the board).
+Done on both boards: the hotspot comes up secured (a CoreWLAN scan from a Mac shows no open
+network at any time; macOS hides the names without location permission), the serial evidence
+above, a phone join through the sign-in sheet with a Wi-Fi join from the page (ESP32), and
+Sepolia reads in setup mode on both. Still to do with a phone, per release:
 
-Before you start:
-
-1. Back up NVS: `espflash read-flash --chip esp32 0x9000 0x6000 nvs-backup.bin`, then read it
-   again into a second file with `--after no-reset --before no-reset` on both reads (so the
-   board does not boot, and rewrite its NVS, in between) and compare the two with `cmp`. They
-   must be identical, 24,576 bytes and not all `0xFF`. Only then check that you can write it
-   back (`espflash write-bin --chip esp32 0x9000 nvs-backup.bin`) and that the node comes back
-   with the same onion. Keep it private (Wi-Fi password, keys). A restore brings back whatever
-   hotspot password the board had when the backup was made: write the sticker's again
-   afterwards (step 34).
-2. Make the sticker and give the board its password before the first setup-mode boot (a board
-   without `ap_pass` makes up one that nobody knows):
-   `uv run --with segno --with pyserial tools/sticker.py --random-password --save-password ap_pass.txt --port /dev/cu.usbserial-0001 --out sticker.png --svg sticker.svg`.
-   Expect "stored on the board as ap_pass".
-
-The first five checks; do them before anything else:
-
-3. From the serial log only, enter setup mode (console `setup`) and watch the first minute.
-   `SETUP state=hotspot ... ap_netif=ap<n> sta_netif=st<n>` must name two different interfaces
-   (never `lo0`, never empty), and there must be no panic, `Guru Meditation`, `Brownout
-   detector` or reset. The first `SETUP state=hotspot` is the first time the access point
-   transmits; a reset right there points at the supply. Also expect `MODE mode=setup
-   reason=Console`, `SETUP state=serving`, `SETUP wifi=joining`, `SETUP http=listening
-   side=lan ip=<LAN IP>` and `SETUP mdns=up`, and no `NODE` line: Tor must not start.
-4. The way out: console `unset setup_boot`, then `reboot`. Expect `MODE mode=node`, the same
-   `NODE onion=...`, `NODE state=published`, both Elders `staked=true`, a fetch through the
-   node, and `STATUS` lines with `refresh_failed=0` and a `consensus_left_s` counting down.
-   Then `setup` again for the next steps.
-5. Each listener answers on its own side: from a computer on the home network,
-   `curl -s http://<LAN IP>/api/state` gives `{"login":true,...}` (401); from a phone joined
-   to the hotspot, `http://10.231.83.1/api/state` gives the state without a login.
-6. The hotspot listener does not answer from the home network (step 7 is the full test with
-   a forged address).
-7. The listener rule, with a second computer on the home network that can take an address
-   inside the hotspot's subnet (Linux, for example):
-   `sudo ip addr add 10.231.83.77/24 dev wlan0; sudo ip route replace 10.231.83.1/32 via <board LAN IP>`,
-   then `curl -m5 http://10.231.83.1/api/state`. It must fail (connection refused or a
-   timeout), never return JSON, and the serial log must not show `SETUP http=dropped`: that
-   line would mean the listener accepted the connection and only the address check stopped
-   it. `dig @10.231.83.1 example.com +time=2` must time out as well. Undo it with
-   `sudo ip addr del 10.231.83.77/24 dev wlan0`.
-8. The idle return, timed: take every phone off the hotspot and close the page everywhere
-   first (an open page asks for the state every 2 s, and each request over the hotspot counts
-   as use), then leave it unused after step 3 and note the time from
-   `SETUP state=serving` to `SETUP state=restarting next=node`. Expect 15 minutes (console
-   reason). Then `setup unreachable`: expect about 2 minutes from `SETUP http=listening
-   side=lan`. After each, `get setup_boot` says `unset=1` and the node publishes.
-
-Setup mode from the home network (a computer on the same Wi-Fi; `setup_client.py` drives the
-API the way the page's JS does, and refuses to talk to the hotspot side):
-
-9. The hotspot shows in a Wi-Fi scan with the sticker's name, as a secured (WPA2) network from
-   its very first appearance: watch the phone's list while setup mode starts; it must never
-   show as open, even for a few seconds (a phone's Wi-Fi list; on macOS a CoreWLAN
-   `scanForNetworks` script; `system_profiler` hides names).
-10. `dns-sd -G v4 shadenode-xxxx.local` (macOS) or `avahi-resolve -n4 shadenode-xxxx.local`
-   gives the LAN IP; `dns-sd -G v6` gets no address (the board says there is none).
-11. `python3 tools/setup_client.py --host <LAN IP> --password-file ap_pass.txt anon`: `/` 200
-    (the page); `/api/state`, `/wallet.svg`, `scan`, `start`, `backup` and `finish` 401;
-    challenge 200; a foreign `Host` 421; a POST without `X-Shade-Setup` 403. Repeat with
-    `--host shadenode-xxxx.local`.
-12. `... badlogin login`: a wrong password gives 401 ("4 tries left"), then the sticker password
-    gives 200 with a session cookie; replaying the same proof gives 401.
-13. `... login state`: `"via": "lan"`, `"step": "configured"`, the wallet `ready` with its
-    address, `chain.balance` read from Sepolia within a few seconds, and `restart_in` counting
-    down from 900. In a browser, the page at the LAN IP and at `.local`: log in, "already set
-    up", the wallet address with QR and its balance, and Finish says to take the backup key
-    first.
-14. `... login backup`: 403 ("only shown on the board's own Wi-Fi network").
-15. DNS is not on the home side: `dig @<LAN IP> example.com +time=2 +tries=1` times out.
-16. Hold a connection open on the home network while a phone uses the hotspot:
-    `nc <LAN IP> 80` (send nothing), and at once load the page on the phone over the
-    hotspot. The phone's page must load (the listeners are separate), and the idle
-    connection must be closed by the board within about 5 s. The other way round needs a
-    second device on the hotspot running `nc 10.231.83.1 80` while the computer loads the
-    page at the LAN IP.
-17. From the serial log: `SETUP rpc ... heap_low=` (the lowest free heap during each Sepolia
-    request) and `SETUP scan ... heap_low=`; each `SETUP_STATUS` line's `heap_free` at idle,
-    `worker_stack_free` (of 32 KB), `http_ap_stack_free` and `http_lan_stack_free` (of 8 KB),
-    `dns_stack_free` (of 3 KB), `mdns_stack_free` (of 6 KB), `event_stack_free` (the 4 KB
-    system event task) and `timer_stack_free` (the 3.5 KB timer task). Record them in
-    `crates/setup/src/platform.rs` ("Memory", "Threads and stacks"). Under 1 KB free means
-    that thread needs more. `ap_netif=` and `sta_netif=` in every `SETUP_STATUS` line must be
-    the names step 3 showed (setup mode stops if they change, so a change shows as a
-    `FATAL ... changed under its sockets`).
-18. Reset in the middle (replug without touching BOOT): it must come back as setup mode with
-    the same reason and the same hotspot, and `MODE reset=poweron setup_crashes=0`.
-
-The BOOT button and the serial port (a person at the board):
-
-19. Node mode: hold BOOT for 3 to 10 s. Expect `MODE button=held ...`, then after the release
-    `MODE next=setup reason=button` and a normal boot into setup mode. The boot log must say
-    `boot:0x13 (SPI_FAST_FLASH_BOOT)`, never `DOWNLOAD_BOOT`. Then `button_recent: true` in
-    `/api/state` for 3 minutes.
-20. A short press in node mode does nothing; a hold of over 10 s prints
-    `MODE button=held_too_long action=none` and does nothing on release.
-21. At power-up: power the board, then press and hold BOOT (pressing it before power-up starts
-    the ROM bootloader instead; that is the chip, not the firmware) for 3 to 10 s and release.
-    Expect setup mode as in 19.
-22. In setup mode, a press prints `MODE button=pressed`.
-23. Open and close a serial monitor in node mode the way you normally do (`espflash monitor`,
-    `screen`, the IDE's): no `MODE button=held` and no restart into setup mode. If it does
-    restart, that monitor asserts DTR: see the note under "Serial output".
-
-The hotspot side (a phone; a computer that joins the hotspot loses its own network):
-
-24. Scan the sticker's QR code with the phone camera and join. The captive-portal sheet should
-    open by itself within about 10 s (iOS: a "Log In" sheet; Android: a "Sign in to Wi-Fi
-    network" notification). Note what happened, and on which phone. If nothing opens, open
-    `http://10.231.83.1/` by hand; that working without the sheet means the DNS or redirect
-    part failed.
-25. The page needs no login on the hotspot and lists the networks the board can see. After the
-    board has joined the home network (`SETUP http=listening side=lan`), the page must still
-    load over the hotspot.
-26. Wrong home-network password: within about 30 s the page says the network refused the
-    password (three attempts); a name that does not exist says it cannot see it. The hotspot
-    stays up throughout (the phone may drop for a moment when the board changes channel).
-27. Backup key: tap Show backup key without pressing BOOT (it is refused: "Press the BOOT
-    button"). Then press BOOT, tick the box and tap again: the key is shown. Hide it, and do
-    not photograph it.
-28. Before Finish, switch the phone to the home Wi-Fi and open `http://shadenode-xxxx.local/`
-    (some Android versions cannot resolve `.local`) and the IP the page showed, logging in
-    with the sticker password. Then Finish ("Restart the board as a node") from either side:
-    the hotspot disappears and the node publishes within about a minute.
-
-A fresh board, up to "waiting for funds". **Spare board only**: these steps remove a wallet
-key, and on the live node that key holds the bonded operator identity. Do them on a second
-board (flashed with this firmware, any Wi-Fi), never on a bonded node. Never fund it.
-
-29. Spare board: `erase-parts` its `nvs` partition or start from a new one. Its first boot is
-    setup mode with a hotspot password it made up and nobody knows, so at once give it the
-    sticker's: step 2's command (with its own `--save-password` file), then
-    `wifi <ssid> <password>`, which reboots. Expect `MODE mode=setup reason=NotConfigured` and
-    the hotspot under the sticker's name.
-30. On the home network, logged in: the page shows the bond amount and the fee read from
-    Sepolia, and "Set this board up as a node".
-31. Tap it (or `setup_client.py ... --allow-changes login start`). Expect `setup: wallet 0x...`
-    in the log; the page shows the new address with its QR, "Send at least ...", and a balance
-    of 0 read from Sepolia every 10 s. Note the `SETUP rpc` heap figures.
-32. Reset now (the consent step): it comes back in setup mode with the same wallet address and
-    still waiting for funds (`bond_ok` keeps it there), and does not leave by itself (it is not
-    set up).
-33. Crash loop (spare board, set up as a node by hand with `members`): `setup`, then make it
-    crash three times in setup mode (a firmware built with a deliberate panic after
-    `SETUP state=serving`, for example). The fourth boot must be a node with
-    `MODE setup_marker=cleared reason=setup_crashes`.
-
-Finally, on the live board:
-
-34. Write the sticker's password back after any restore:
-    `uv run --with segno --with pyserial tools/sticker.py --password-file ap_pass.txt --port /dev/cu.usbserial-0001 --out sticker.png`
-    (the same password gives the same label). Check the node: the same onion, both Elders
-    `staked=true`, a fetch through it, and the `STATUS` lines. Compare idle `heap_free`,
-    `heap_largest` and `heap_min` with the same base's node without setup mode (setup mode
-    should cost it about 1 KB; figures on an earlier base were about 105 KB and 33 KB), and
-    leave it running through one scheduled consensus refresh: expect `consensus refresh
-    done`, `refreshes` up by one, `refresh_failed=0` and `consensus_bytes` near 4 MB, with no
-    restart and no `MODE next=setup`. A refresh that fails is the node's own business, not
-    setup mode's; it must not restart the board into setup mode (only a network that cannot
-    be joined for 10 minutes does).
+1. Scan the sticker, check the sheet opens, choose Wi-Fi with a wrong password (the reason in
+   words, form ready), then the right one: the finished state, the restart, the hotspot gone,
+   `MODE mode=node` and `NODE state=published` in the log.
+2. Hold BOOT 3 to 10 s on the node: the hotspot returns and the page shows the set-up arrival.
+3. A board with consent stored and no funds: after the join, the registration line; 20
+   minutes later it drops consent and finishes unlisted.
+4. Reset in the middle of setup mode: it comes back in setup mode with the same reason.
+5. The listener rule (a home-network host with an address inside 10.231.83.0/24 and a route to
+   10.231.83.1 via the board must not reach the hotspot listener): needs a host where routes
+   can be added; not done.
 
 ## Results
 

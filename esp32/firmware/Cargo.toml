@@ -17,6 +17,9 @@ harness = false # no built-in test harness on the device
 
 [features]
 default = []
+# The setup page with the Decentral Park look instead of the neutral one (crates/setup,
+# feature of the same name): `cargo build --release --features brand-decentralpark`.
+brand-decentralpark = ["shadenode-setup/brand-decentralpark"]
 # Test-only console commands for provoking memory shortage and looking at the heap's layout
 # (`hog`, `heap-blocks`, `publish`, `link-drop`). Not for a node left serving: `hog` holds
 # memory until told otherwise, and `heap-blocks` formats with ordinary allocations.

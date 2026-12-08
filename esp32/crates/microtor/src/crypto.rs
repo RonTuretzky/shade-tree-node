@@ -161,8 +161,14 @@ pub struct AesCtr {
 
 /// Encrypts `data` in place, mbedTLS style: `keystream` holds the current block of keystream,
 /// `offset` how much of it is used, and `counter` the next counter block, incremented as a
-/// 128-bit big-endian number. `key` is 16 or 32 bytes. Returns false if it could not run, in
-/// which case it must not have touched anything.
+/// 128-bit big-endian number. `key` is 16 or 32 bytes. Returns false if it could not run. A
+/// backend may have changed `data` and the state before failing (ESP-IDF's DMA driver on the
+/// ESP32-S3 XORs leftover keystream in place, then zeroes the output when its per-call
+/// descriptor allocation fails). Such a backend is installed with
+/// [`set_aes_ctr_backend_restoring`]: [`AesCtr::apply`] then keeps a copy and restores both
+/// before the software cipher runs, so a failure costs time, never a wrong keystream. A backend
+/// that only fails before touching anything (the ESP32's) is installed with
+/// [`set_aes_ctr_backend`] and costs no copy.
 pub type AesCtrBackend = fn(
     key: &[u8],
     offset: &mut usize,
@@ -171,11 +177,19 @@ pub type AesCtrBackend = fn(
     data: &mut [u8],
 ) -> bool;
 
-static AES_CTR_BACKEND: std::sync::OnceLock<AesCtrBackend> = std::sync::OnceLock::new();
+/// The backend, and whether it may change `data` before failing.
+static AES_CTR_BACKEND: std::sync::OnceLock<(AesCtrBackend, bool)> = std::sync::OnceLock::new();
 
-/// Install the platform's AES-CTR. Only the first call has an effect.
+/// Install the platform's AES-CTR, one that never touches anything when it fails. Only the
+/// first install has an effect.
 pub fn set_aes_ctr_backend(backend: AesCtrBackend) {
-    let _ = AES_CTR_BACKEND.set(backend);
+    let _ = AES_CTR_BACKEND.set((backend, false));
+}
+
+/// Install the platform's AES-CTR, one that may have changed the data and state when it
+/// fails: every call keeps a copy to restore. Only the first install has an effect.
+pub fn set_aes_ctr_backend_restoring(backend: AesCtrBackend) {
+    let _ = AES_CTR_BACKEND.set((backend, true));
 }
 
 impl AesCtr {
@@ -193,18 +207,56 @@ impl AesCtr {
     }
 
     pub fn apply(&mut self, data: &mut [u8]) {
-        let key = &self.key[..usize::from(self.key_len)];
-        if let Some(backend) = AES_CTR_BACKEND.get() {
-            if backend(
-                key,
-                &mut self.offset,
-                &mut self.counter,
-                &mut self.keystream,
-                data,
-            ) {
-                return;
+        match AES_CTR_BACKEND.get() {
+            Some((backend, true)) => self.apply_with(*backend, data),
+            Some((backend, false)) => {
+                let key = &self.key[..usize::from(self.key_len)];
+                if !backend(
+                    key,
+                    &mut self.offset,
+                    &mut self.counter,
+                    &mut self.keystream,
+                    data,
+                ) {
+                    self.apply_soft(data);
+                }
             }
+            None => self.apply_soft(data),
         }
+    }
+
+    /// [`Self::apply`] through `backend`, falling back to software with the state and the
+    /// data exactly as they were if the backend fails (see [`AesCtrBackend`]).
+    fn apply_with(&mut self, backend: AesCtrBackend, data: &mut [u8]) {
+        let (offset, counter, keystream) = (self.offset, self.counter, self.keystream);
+        // A relay cell (509 bytes) fits on the stack; longer inputs (onion-service
+        // documents) are rare enough to copy to the heap.
+        let mut small = [0u8; 512];
+        let mut large = Vec::new();
+        let saved: &[u8] = if data.len() <= small.len() {
+            small[..data.len()].copy_from_slice(data);
+            &small[..data.len()]
+        } else {
+            large.extend_from_slice(data);
+            &large
+        };
+        let key = &self.key[..usize::from(self.key_len)];
+        if backend(
+            key,
+            &mut self.offset,
+            &mut self.counter,
+            &mut self.keystream,
+            data,
+        ) {
+            return;
+        }
+        data.copy_from_slice(saved);
+        (self.offset, self.counter, self.keystream) = (offset, counter, keystream);
+        self.apply_soft(data);
+    }
+
+    fn apply_soft(&mut self, data: &mut [u8]) {
+        let key = &self.key[..usize::from(self.key_len)];
         soft_aes_ctr(
             key,
             &mut self.offset,
@@ -300,7 +352,38 @@ pub fn aes_ctr_backend_works(backend: AesCtrBackend) -> bool {
         backend(&key, &mut offset, &mut counter, &mut keystream, head)
             && backend(&key, &mut offset, &mut counter, &mut keystream, tail)
             && data == expected
+            && matches_software(backend, &key)
     })
+}
+
+/// A relay cell's shape against the software cipher: 7 bytes (leaving the keystream
+/// mid-block), then 509 bytes in one call (the leftover keystream, 31 whole blocks and a
+/// tail: on the ESP32-S3 a different driver path from the vectors' short pieces).
+fn matches_software(backend: AesCtrBackend, key: &[u8]) -> bool {
+    let mut ours: Vec<u8> = (0..516u32).map(|i| (i * 7 + 3) as u8).collect();
+    let mut theirs = ours.clone();
+    let iv = [0xa5u8; 16];
+    let (mut o1, mut c1, mut k1) = (0usize, iv, [0u8; 16]);
+    let (mut o2, mut c2, mut k2) = (0usize, iv, [0u8; 16]);
+    for range in [0..7, 7..516] {
+        if !backend(key, &mut o1, &mut c1, &mut k1, &mut ours[range.clone()]) {
+            return false;
+        }
+        soft_aes_ctr(key, &mut o2, &mut c2, &mut k2, &mut theirs[range]);
+    }
+    ours == theirs && (o1, c1, k1) == (o2, c2, k2)
+}
+
+/// The software cipher as an [`AesCtrBackend`], for comparisons (the bench).
+pub fn soft_aes_ctr_backend(
+    key: &[u8],
+    offset: &mut usize,
+    counter: &mut [u8; 16],
+    keystream: &mut [u8; 16],
+    data: &mut [u8],
+) -> bool {
+    soft_aes_ctr(key, offset, counter, keystream, data);
+    true
 }
 
 pub fn aes256_ctr_apply(key: &[u8; 32], iv: &[u8; 16], data: &mut [u8]) {
@@ -814,6 +897,39 @@ fn der_take(data: &[u8], tag: u8) -> Result<(&[u8], &[u8]), Error> {
 
 #[cfg(test)]
 mod tests {
+    /// A backend that does half the work, damages the rest and then fails, as ESP-IDF's S3
+    /// driver can: the result must still be the software cipher's, byte for byte.
+    fn half_then_fail(
+        key: &[u8],
+        offset: &mut usize,
+        counter: &mut [u8; 16],
+        keystream: &mut [u8; 16],
+        data: &mut [u8],
+    ) -> bool {
+        let half = data.len() / 2;
+        super::soft_aes_ctr(key, offset, counter, keystream, &mut data[..half]);
+        data[half..].fill(0);
+        false
+    }
+
+    #[test]
+    fn a_backend_that_fails_mid_call_changes_nothing() {
+        for key in [vec![1u8; 16], vec![2u8; 32]] {
+            let iv = [3u8; 16];
+            let mut a = super::AesCtr::new(&key, &iv);
+            let mut b = super::AesCtr::new(&key, &iv);
+            for len in [7usize, 509, 509, 1200, 3] {
+                let mut ours: Vec<u8> = (0..len).map(|i| i as u8).collect();
+                let mut theirs = ours.clone();
+                a.apply_with(half_then_fail, &mut ours);
+                b.apply_soft(&mut theirs);
+                assert_eq!(ours, theirs, "len {len}");
+            }
+        }
+        assert!(!super::aes_ctr_backend_works(half_then_fail));
+        assert!(super::aes_ctr_backend_works(super::soft_aes_ctr_backend));
+    }
+
     use super::*;
     use crate::util::hex_decode;
 

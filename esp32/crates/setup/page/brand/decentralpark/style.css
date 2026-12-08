@@ -1,0 +1,29 @@
+/* Decentral Park (decentralpark-ui-kit theme.css colours; the kit's own font fallback stack,
+   no font files). Contrast (WCAG): ink #14211a on paper #f0fdf4 15.9, on white 16.6; white on
+   green-1 #15803d 5.0; ink on paper-1 #dcfce7 15.2; grey-2 #595959 on white 7.0; red #df0b00
+   on white 5.0, on paper 4.8; green-2 #166534 on paper-1 6.5, on paper 6.8; focus sky-1
+   #0369a1 on white 5.9. The kit's core green #16a34a is 3.3 with white text, so buttons use
+   its darker green-1. Light only: the kit defines no dark palette. */
+body{font-family:ui-sans-serif,system-ui,sans-serif;color:#14211a;background:#f0fdf4}
+h1,h2,.brand-name{font-family:ui-sans-serif,system-ui,sans-serif;font-weight:700;letter-spacing:-.01em}
+.brand{display:flex;align-items:center;gap:.6rem;margin:.2rem 0 .6rem}
+.brand img{width:44px;height:44px;margin:0}
+.brand-name{font-size:1.15rem;color:#166534;text-transform:uppercase}
+section{border-radius:0;border:1px solid #bbf7d0;box-shadow:none}
+.callout{border:2px solid #15803d;background:#dcfce7}
+.err{color:#df0b00}
+.ok{color:#166534}
+.small,#nets button span{color:#595959}
+input[type=text],input[type=password]{border:1px solid #595959;border-radius:0;background:#fff;color:#14211a}
+button{border-radius:0;background:#15803d;color:#fff;box-shadow:3px 3px 0 #595959;transform:translate(-1px,-1px);transition:transform .1s,box-shadow .1s}
+button:active{transform:translate(1px,1px);box-shadow:1px 1px 0 #595959}
+button:hover{background:#166534}
+button.alt{background:#dcfce7;color:#14211a}
+button.alt:hover{background:#bbf7d0}
+#nets button{background:#f0fdf4;color:#14211a;box-shadow:none;transform:none;border:1px solid #bbf7d0}
+#nets button:hover{background:#dcfce7}
+:focus-visible{outline:3px solid #0369a1;outline-offset:2px}
+.steps li{border-radius:0;background:#dcfce7;color:#14211a}
+.steps li.on{background:#15803d;color:#fff}
+.steps li.done{background:#bbf7d0;color:#14211a}
+.brand-foot{max-width:34rem;margin:0 auto;padding:0 1rem 1.5rem;font-size:.85rem;color:#595959}

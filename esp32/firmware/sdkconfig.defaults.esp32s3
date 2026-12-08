@@ -1,0 +1,23 @@
+# ESP32-S3 (Heltec WiFi LoRa 32 V4: ESP32-S3R2, 16 MB flash, 2 MB in-package PSRAM, no USB
+# bridge: the USB connector is wired to the S3's own USB pins).
+# Read by esp-idf-sys after `sdkconfig.defaults` when the target is xtensa-esp32s3-espidf.
+
+# 16 MB of flash (IDF default 2 MB). partitions-esp32s3.csv uses the first 8.1 MB.
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+
+# Console (logs out, commands in) on the USB Serial/JTAG controller: the board has no
+# USB-UART bridge, and its USB connector goes to the S3's USB pins. src/platform.rs installs
+# the controller's driver so console reads block (as it does for UART0 on the ESP32).
+# With no USB host attached (power only) ESP-IDF drops console output instead of blocking:
+# writes return at once while no USB start-of-frame has been seen for a few ticks, and with
+# a host attached but nothing reading, a write waits at most once for 50 ms, then drops
+# until the host reads again (esp_driver_usb_serial_jtag/src/usb_serial_jtag_vfs.c).
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# Largest caches (defaults: 16 KB instruction, 32 KB data with 32-byte lines). All code runs
+# from flash through them. Measured with the verifier benchmark (--features bench): one proof
+# check 2639 -> 742 ms, key preparation 893 -> 682 ms, proof parsing 113 -> 82 ms. The extra
+# cache memory comes out of internal RAM: 48 KB less free heap at boot (306,092 -> 257,712).
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
+CONFIG_ESP32S3_DATA_CACHE_64KB=y
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y

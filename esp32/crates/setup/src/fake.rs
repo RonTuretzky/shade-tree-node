@@ -182,6 +182,19 @@ impl FakePlatform {
         self.store.lock().unwrap().get(key).cloned()
     }
 
+    /// Every stored setting, sorted, for "nothing was written" checks.
+    pub fn settings_snapshot(&self) -> Vec<(String, String)> {
+        let mut all: Vec<(String, String)> = self
+            .store
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        all.sort();
+        all
+    }
+
     fn write_allowed(&self, key: &str) -> Result<(), String> {
         let mut faults = self.faults.lock().unwrap();
         if let Some(left) = &mut faults.writes_left {
@@ -342,7 +355,11 @@ impl Platform for FakePlatform {
 // The chain
 
 /// Gas a pretend `register()` uses.
-const REGISTER_GAS: u64 = 80_000;
+/// About what `register()` used on Sepolia on 2026-12-07 (estimates 268,137 to 271,432); a
+/// bond signed with a lower gas limit is mined and fails, out of gas, as on the real chain.
+pub const REGISTER_GAS: u64 = 270_000;
+/// Units of the fake's fee settings: a thousandth of a gwei.
+pub const MGWEI: u64 = 1_000_000;
 
 /// What `eth_sendRawTransaction` does.
 pub const BROADCAST_NORMAL: u8 = 0;
@@ -387,12 +404,16 @@ struct Ledger {
 pub struct FakeChain {
     ledger: Mutex<Ledger>,
     pub bond: BigUint,
-    pub base_fee_gwei: AtomicU64,
-    pub tip_gwei: AtomicU64,
+    /// The base fee, in thousandths of a gwei ([`MGWEI`]); Sepolia sat far below 1 gwei.
+    pub base_fee_mgwei: AtomicU64,
+    /// The median tip the fee history reports, in thousandths of a gwei.
+    pub tip_mgwei: AtomicU64,
     /// Every endpoint fails to connect.
     pub down: AtomicBool,
     /// The next transaction mined reverts.
     pub revert_next: AtomicBool,
+    /// Every bond mined reverts (the registry refuses this address).
+    pub revert_all: AtomicBool,
     /// `isStaked` lags behind receipts until [`FakeChain::catch_up`].
     pub stake_lag: AtomicBool,
     pub broadcast: AtomicU8,
@@ -458,10 +479,11 @@ impl FakeChain {
             }),
             // 0.001 ETH, the registry's BOND at deploy (network/sepolia/contracts.json).
             bond: BigUint::from(1_000_000_000_000_000u64),
-            base_fee_gwei: AtomicU64::new(1),
-            tip_gwei: AtomicU64::new(1),
+            base_fee_mgwei: AtomicU64::new(100),
+            tip_mgwei: AtomicU64::new(100),
             down: AtomicBool::new(false),
             revert_next: AtomicBool::new(false),
+            revert_all: AtomicBool::new(false),
             stake_lag: AtomicBool::new(false),
             broadcast: AtomicU8::new(BROADCAST_NORMAL),
             chain_id: AtomicU64::new(network::CHAIN_ID),
@@ -584,7 +606,7 @@ impl FakeChain {
         ledger.block += 1;
         let registry = lower(network::GATEWAY_REGISTRY);
         let register = selector("register()");
-        let base = BigUint::from(self.base_fee_gwei.load(Ordering::SeqCst) * GWEI);
+        let base = BigUint::from(self.base_fee_mgwei.load(Ordering::SeqCst) * MGWEI);
         for i in 0..ledger.txs.len() {
             let tx = ledger.txs[i].clone();
             if tx.mined.is_some()
@@ -601,7 +623,9 @@ impl FakeChain {
                 ledger.txs[i].mined = Some(true);
                 continue;
             }
-            let ok = !self.revert_next.swap(false, Ordering::SeqCst)
+            let ok = tx.gas >= REGISTER_GAS
+                && !self.revert_next.swap(false, Ordering::SeqCst)
+                && !self.revert_all.load(Ordering::SeqCst)
                 && tx.to == registry
                 && microtor::util::hex_encode(&tx.data) == register
                 && tx.value == self.bond
@@ -649,9 +673,11 @@ impl FakeChain {
             }
             "eth_feeHistory" => {
                 let base = quantity(&BigUint::from(
-                    self.base_fee_gwei.load(Ordering::SeqCst) * GWEI,
+                    self.base_fee_mgwei.load(Ordering::SeqCst) * MGWEI,
                 ));
-                let tip = quantity(&BigUint::from(self.tip_gwei.load(Ordering::SeqCst) * GWEI));
+                let tip = quantity(&BigUint::from(
+                    self.tip_mgwei.load(Ordering::SeqCst) * MGWEI,
+                ));
                 json!({"baseFeePerGas": [base, base], "reward": [[tip]]})
             }
             "eth_getTransactionCount" => {

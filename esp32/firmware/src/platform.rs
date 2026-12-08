@@ -105,9 +105,9 @@ pub fn idle_stack_high_water(core: i32) -> usize {
 
 /// `microtor`'s AES-CTR on the chip's AES accelerator, through ESP-IDF's own driver (the one
 /// mbedTLS uses, so the HTTPS client and this take turns on its lock). Measured on a 509-byte
-/// cell: 101 us, against 525 us (AES-128) and 686 us (AES-256) for the software cipher. The
-/// driver holds a spinlock with interrupts off on this core for the length of one call,
-/// about 100 us per cell; the radio runs on the other core.
+/// cell, ESP32: 101 us, against 525 us (AES-128) and 686 us (AES-256) for the software
+/// cipher; the driver holds a spinlock with interrupts off on this core for one call. ESP32-S3:
+/// about 40 us through GDMA, against 866 us / 1174 us in software (`--features bench`).
 pub fn aes_ctr_hw(
     key: &[u8],
     offset: &mut usize,
@@ -284,8 +284,15 @@ fn open_nvs(nvs: &EspDefaultNvsPartition) -> Result<EspNvs<NvsDefault>> {
 }
 
 /// Read the stored Wi-Fi credentials; `None` if no SSID has been stored.
+/// Present while the Wi-Fi pair is being written (shared with the setup core).
+const KEY_WIFI_WIP: &str = "wifi_wip";
+
 pub fn wifi_credentials_load(nvs: &EspDefaultNvsPartition) -> Result<Option<WifiCredentials>> {
     let store = open_nvs(nvs)?;
+    // A pair whose write was cut short (see `wifi_credentials_store`) is no pair.
+    if store.str_len(KEY_WIFI_WIP)?.is_some() {
+        return Ok(None);
+    }
     let mut ssid = [0u8; 33];
     let mut pass = [0u8; 65];
     let Some(ssid) = store.get_str(KEY_SSID, &mut ssid)? else {
@@ -308,16 +315,23 @@ pub fn wifi_credentials_store(nvs: &EspDefaultNvsPartition, ssid: &str, pass: &s
     );
     ensure!(pass.len() <= 64, "password must be at most 64 bytes");
     let store = open_nvs(nvs)?;
-    store.set_str(KEY_SSID, ssid)?;
+    // The pair is written under a marker, so a power cut between the two writes reads as no
+    // credentials (setup mode, hotspot at once) instead of a name with the wrong password:
+    // marker, password, name, marker removed. The setup core writes it the same way.
+    store.set_str(KEY_WIFI_WIP, "1")?;
     store.set_str(KEY_PASS, pass)?;
+    store.set_str(KEY_SSID, ssid)?;
+    store.remove(KEY_WIFI_WIP)?;
     Ok(())
 }
 
 /// Erase the stored credentials. Returns whether there was anything to erase.
 pub fn wifi_credentials_clear(nvs: &EspDefaultNvsPartition) -> Result<bool> {
     let store = open_nvs(nvs)?;
+    // The name first: without it there are no credentials, whatever else is left.
     let had_ssid = store.remove(KEY_SSID)?;
     let had_pass = store.remove(KEY_PASS)?;
+    store.remove(KEY_WIFI_WIP)?;
     Ok(had_ssid || had_pass)
 }
 
@@ -443,9 +457,9 @@ pub fn sntp_wait_synced(sntp: &EspSntp<'static>, timeout: Duration) -> bool {
 
 const CONSOLE_STACK: usize = 6144;
 #[cfg(not(feature = "diag"))]
-const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | setup [unreachable] | reboot | help";
+const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | setup [unreachable] | status | reboot | help";
 #[cfg(feature = "diag")]
-const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | setup [unreachable] | reboot | help | diagnostics: heap-blocks | hog <KB> [<piece KB>] | publish | link-drop";
+const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | setup [unreachable] | status | reboot | help | diagnostics: heap-blocks | hog <KB> [<piece KB>] | publish | link-drop";
 
 /// The operator's drain switch (`drain on` / `drain off`), read by the node loop. Not stored:
 /// a reboot clears it.
@@ -477,7 +491,7 @@ pub static DIAG_LINK_DROP: core::sync::atomic::AtomicBool =
 /// Node settings the console may store (see `node.rs` for what each means), and the keys of
 /// setup mode (`crates/setup/src/platform.rs`), so the setup page's repair instructions
 /// (`unset bond_tx` and so on) work. Values take effect at the next boot.
-const SETTING_KEYS: [&str; 25] = [
+const SETTING_KEYS: [&str; 31] = [
     "members",
     "roots",
     "epoch",
@@ -506,11 +520,28 @@ const SETTING_KEYS: [&str; 25] = [
     "setup_wip",
     crate::mode::KEY_SETUP_BOOT,
     crate::mode::KEY_SETUP_TRY,
+    // Reverted bonds so far (bounds the unattended retry; the bench may reset it).
+    "bond_fails",
+    // The bench tool's mark (no field deadline while set), the wallet's public address as
+    // stored when it was made, and the Wi-Fi pair's write marker.
+    "bench",
+    "wallet_addr",
+    "wifi_wip",
+    // A field session gave registration up for the bench to finish (the board runs as a node).
+    "reg_deferred",
+    // Field setup-mode boots with registration unfinished (the fourth defers at once).
+    "field_boots",
 ];
+/// The onion this board publishes, set by the main task (setup mode at start, node mode when
+/// the service is made) for the console's `status`.
+pub static ONION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 /// Settings that are secrets: `get` says whether they are set, never what they are.
 const SECRET_KEYS: [&str; 2] = ["slash_key", "ap_pass"];
 
-/// Start the line-based command console on UART0 in its own small thread.
+/// Start the line-based command console in its own small thread, on whichever port the
+/// sdkconfig made the console: UART0 (the ESP32 board, through its USB bridge) or the USB
+/// Serial/JTAG controller (the ESP32-S3 board).
 ///
 /// Commands (one per line):
 ///   `wifi <ssid> [password]`  store credentials in NVS and reboot (no spaces in either)
@@ -518,22 +549,7 @@ const SECRET_KEYS: [&str; 2] = ["slash_key", "ap_pass"];
 ///   `heap`                    print heap statistics
 ///   `reboot`                  restart the chip
 pub fn console_start(nvs: EspDefaultNvsPartition) -> Result<()> {
-    // Without a UART driver, stdin reads never block (they return 0 bytes immediately) and
-    // input is limited to whatever fits the hardware FIFO between polls. Install the driver
-    // with a small RX ring buffer and route the VFS through it: reads then block the console
-    // thread until a line arrives, at no CPU cost.
-    unsafe {
-        sys::esp!(sys::uart_driver_install(
-            sys::uart_port_t_UART_NUM_0,
-            2048,
-            0,
-            0,
-            core::ptr::null_mut(),
-            0
-        ))
-        .context("install UART0 driver")?;
-        sys::uart_vfs_dev_use_driver(sys::uart_port_t_UART_NUM_0 as _);
-    }
+    console_driver_install()?;
 
     let previous = ThreadSpawnConfiguration::get().unwrap_or_default();
     ThreadSpawnConfiguration {
@@ -549,6 +565,47 @@ pub fn console_start(nvs: EspDefaultNvsPartition) -> Result<()> {
     previous.set()?;
     spawned.context("spawn console thread")?;
     println!("CONSOLE ready {CONSOLE_HELP}");
+    Ok(())
+}
+
+/// Without a driver, console reads never block (they return 0 bytes immediately) and input is
+/// limited to whatever fits the hardware FIFO between polls. Install the driver with a small
+/// RX ring buffer and route the VFS through it: reads then block the console thread until a
+/// line arrives, at no CPU cost.
+#[cfg(esp_idf_esp_console_uart)]
+fn console_driver_install() -> Result<()> {
+    unsafe {
+        sys::esp!(sys::uart_driver_install(
+            sys::uart_port_t_UART_NUM_0,
+            2048,
+            0,
+            0,
+            core::ptr::null_mut(),
+            0
+        ))
+        .context("install UART0 driver")?;
+        sys::uart_vfs_dev_use_driver(sys::uart_port_t_UART_NUM_0 as _);
+    }
+    Ok(())
+}
+
+/// The same for the USB Serial/JTAG controller. Through the driver, a write waits at most
+/// once for 50 ms when the host is not reading, then drops output until the host reads again;
+/// with no USB host at all (power only), reads and writes return at once. Either way the node
+/// never blocks on its console.
+#[cfg(esp_idf_esp_console_usb_serial_jtag)]
+fn console_driver_install() -> Result<()> {
+    let mut config = sys::usb_serial_jtag_driver_config_t {
+        tx_buffer_size: 1024,
+        rx_buffer_size: 1024,
+    };
+    unsafe {
+        sys::esp!(sys::usb_serial_jtag_driver_install(&mut config))
+            .context("install USB Serial/JTAG driver")?;
+        // `usb_serial_jtag_vfs_use_driver` under its ESP-IDF 5 name (the bindings include
+        // `esp_vfs_usb_serial_jtag.h` before ESP-IDF 6).
+        sys::esp_vfs_usb_serial_jtag_use_driver();
+    }
     Ok(())
 }
 
@@ -776,6 +833,36 @@ fn console_command(command: &str, nvs: &EspDefaultNvsPartition) -> Result<()> {
             reboot();
         }
         "help" => println!("CONSOLE ok cmd=help {CONSOLE_HELP}"),
+        "status" => {
+            // Stored values only: nothing is derived on this thread (6 KB of stack; deriving
+            // the wallet address from the key took 8.6 KB on a desktop). The onion is the one
+            // the main task worked out at boot; the address is the one stored when the wallet
+            // was made. Never the key.
+            let onion = ONION.get().map_or("unknown", String::as_str);
+            match crate::setup::status_line() {
+                Some(line) => println!("CONSOLE ok cmd=status mode=setup onion={onion} {line}"),
+                None => {
+                    let store = open_nvs(nvs)?;
+                    let mut buf = [0u8; 48];
+                    let wallet = store
+                        .get_str("wallet_addr", &mut buf)
+                        .ok()
+                        .flatten()
+                        .unwrap_or("none")
+                        .to_owned();
+                    let set = |k: &str| store.str_len(k).ok().flatten().is_some() as u8;
+                    println!(
+                        "CONSOLE ok cmd=status mode=node onion={onion} wallet={wallet} consent={} bench={} deferred={} bond_tx={} operator={} operator_sig={}",
+                        set("bond_ok"),
+                        set("bench"),
+                        set("reg_deferred"),
+                        set("bond_tx"),
+                        set("operator"),
+                        set("operator_sig")
+                    );
+                }
+            }
+        }
         other => bail!("unknown command {other:?}; {CONSOLE_HELP}"),
     }
     Ok(())

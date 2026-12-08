@@ -3,10 +3,12 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>ShadeNet node setup</title>
+<meta name="color-scheme" content="light">
+<title>Set up your ShadeNet device</title>
 <style>
 [hidden]{display:none!important}
-body{margin:0;font:16px/1.45 -apple-system,system-ui,sans-serif;color:#1b1b1b;background:#f4f3ef}
+:root{color-scheme:light}
+body{margin:0;font:100%/1.45 -apple-system,system-ui,sans-serif;color:#1b1b1b;background:#f4f3ef;overflow-wrap:break-word}
 main{max-width:34rem;margin:0 auto;padding:1rem}
 h1{font-size:1.35rem;margin:.3rem 0 1rem}
 h2{font-size:1.1rem;margin:0 0 .5rem}
@@ -14,333 +16,247 @@ section{background:#fff;border-radius:10px;padding:1rem;margin:0 0 1rem;box-shad
 .callout{border:2px solid #c78a00;background:#fff8e5}
 .err{color:#b3261e;font-weight:600}
 .ok{color:#1d6b2f;font-weight:600}
+.warn{border-left:4px solid #c78a00;padding:.4rem .6rem;background:#fff8e5}
 .small{font-size:.9rem;color:#555}
-.mono{font-family:ui-monospace,Menlo,monospace;word-break:break-all}
-.key{white-space:pre-line;font-family:ui-monospace,Menlo,monospace;font-size:1.15rem;line-height:1.8;letter-spacing:.05em}
+.detail{font-size:.85rem;color:#555}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 label{display:block;margin:.6rem 0 .2rem;font-weight:600}
-input[type=text],input[type=password]{box-sizing:border-box;width:100%;font-size:1rem;padding:.6rem;border:1px solid #999;border-radius:6px}
-.pw{display:flex;gap:.4rem}.pw input{flex:1}
-button{font-size:1rem;padding:.65rem 1rem;border-radius:6px;border:0;background:#1d4f91;color:#fff;margin:.4rem 0}
+input[type=text],input[type=password]{box-sizing:border-box;width:100%;min-width:0;font-size:1rem;padding:.6rem;border:1px solid #767676;border-radius:6px}
+.pw{display:flex;flex-wrap:wrap;gap:.4rem}.pw input{flex:1 1 9rem}.pw button{margin:0}
+button{font-size:1rem;padding:.65rem 1rem;border-radius:6px;border:0;background:#1d4f91;color:#fff;margin:.4rem 0;max-width:100%}
 button.alt{background:#e4e4e4;color:#1b1b1b}
 button:disabled{opacity:.5}
+button.link,button.link:hover,button.link:active{background:none;color:inherit;box-shadow:none;transform:none;border:0;padding:.3rem 0;text-decoration:underline}
+:focus-visible{outline:3px solid #c78a00;outline-offset:2px}
 .wide{width:100%}
-#nets button{display:flex;justify-content:space-between;width:100%;text-align:left;background:#eef2f8;color:#1b1b1b}
+#nets{display:grid;gap:.4rem}
+#nets.reserve{min-height:13rem}
+#nets button{display:flex;flex-direction:column;align-items:flex-start;gap:.1rem;width:100%;margin:0;text-align:left;background:#eef2f8;color:#1b1b1b}
+#nets button b{max-width:100%;overflow-wrap:anywhere}
 #nets button span{color:#555;font-size:.9rem}
 ol.steps{display:flex;gap:.4rem;padding:0;list-style:none;margin:0 0 1rem}
 .steps li{flex:1;text-align:center;padding:.35rem;border-radius:6px;background:#e4e4e4;font-size:.9rem}
 .steps li.on{background:#1d4f91;color:#fff}
 .steps li.done{background:#cfe3d4}
-img{display:block;margin:.5rem auto;width:200px;height:200px}
+/*@brand-style*/
 </style>
 </head>
 <body>
 <main>
-<h1>Set up your ShadeNet node</h1>
-<p id="lost" class="err" hidden>Lost contact with the board. If your phone left its Wi-Fi network, join it again. Trying again every few seconds.</p>
-<p id="loading">Talking to the board.</p>
-
-<section id="login" hidden>
-<h2>Log in</h2>
-<p>Enter the password printed on the board's sticker. It is the same password as for the board's own Wi-Fi network<span id="login-ap"></span>.</p>
-<form id="login-form">
-<label for="login-pass">Sticker password</label>
-<div class="pw"><input id="login-pass" type="password" maxlength="63" autocomplete="off" autocapitalize="off" spellcheck="false"><button type="button" class="alt" data-show="login-pass">Show</button></div>
-<p id="login-err" class="err" hidden></p>
-<button class="wide" type="submit">Log in</button>
-</form>
-</section>
+<!--@brand-header-->
+<h1>Connect your ShadeNet device to Wi-Fi</h1>
+<p id="live" class="sr" aria-live="polite"></p>
+<p id="lost" class="warn" hidden></p>
+<p id="loading">Loading…</p>
 
 <div id="app" hidden>
-<ol class="steps"><li id="s-wifi">1. Wi-Fi</li><li id="s-bond">2. Bond</li><li id="s-done">3. Finish</li></ol>
-<p id="fault" class="err" hidden></p>
-<p id="settings-err" class="err" hidden></p>
+<ol class="steps"><li id="s-wifi">1. Wi-Fi</li><li id="s-done">2. Done</li></ol>
 
-<section id="next" class="callout" hidden>
-<h2>Wi-Fi works. Next:</h2>
-<ol>
-<li>Open your phone's Wi-Fi settings and switch back to <b id="next-ssid"></b>.</li>
-<li>Then open this page at <a id="next-local"></a> or at <a id="next-link"></a>. Both are the board; use whichever opens.</li>
-<li>Log in there with the password on the sticker.</li>
-</ol>
-<p class="small">Your phone has no internet while it is on the board's own network, so sending the board test ETH has to happen from there.</p>
+<section id="fault" hidden>
+<p id="fault-text" class="err"></p>
+<p id="fault-detail" class="detail"></p>
+</section>
+
+<section id="done" class="callout" hidden>
+<h2 id="done-head" tabindex="-1">All set</h2>
+<p id="done-text" class="ok"></p>
+<p id="done-later" class="small"></p>
+<p id="done-gone" class="small" hidden></p>
 </section>
 
 <section id="wifi">
 <h2>Wi-Fi</h2>
-<p id="wifi-status"></p>
+<p id="wifi-status" tabindex="-1"></p>
+<p id="joining-note" class="small" hidden></p>
+<p id="reg" hidden></p>
+<p id="net" class="err" hidden></p>
+<button id="keep" class="alt" type="button" hidden>Keep this network anyway</button>
 <p id="wifi-fail" class="err" hidden></p>
+<button id="retry-trim" class="alt" type="button" hidden>Try again without the spaces</button>
 <p id="wifi-save" class="err" hidden></p>
+<p id="settings-err" class="detail" hidden></p>
+<div id="stay-box" hidden>
+<button id="stay" class="wide" type="button"></button>
+<p id="stay-note" class="small"></p>
+</div>
 <div id="wifi-form">
 <p id="scan-status" class="small"></p>
 <div id="nets"></div>
 <button id="rescan" class="alt" type="button">Look for networks again</button>
-<form id="join">
+<form id="join" novalidate>
 <label for="ssid">Network name</label>
-<input id="ssid" type="text" maxlength="32" autocomplete="off" autocapitalize="off" spellcheck="false">
+<input id="ssid" type="text" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false">
+<p id="suggest" class="small" hidden></p>
+<button id="use-listed" class="alt" type="button" hidden></button>
 <label for="pass">Password</label>
-<div class="pw"><input id="pass" type="password" maxlength="63" autocomplete="off" autocapitalize="off" spellcheck="false"><button type="button" class="alt" data-show="pass">Show</button></div>
-<p class="small">Leave it empty for an open network. The board can only use 2.4 GHz Wi-Fi.</p>
-<p id="before" class="small"></p>
+<div class="pw"><input id="pass" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"><button type="button" class="alt" id="show">Show</button></div>
+<p class="small">No password on your Wi-Fi? Leave this empty. If your Wi-Fi is not listed, look for one with “2.4” or “2G” in its name.</p>
 <p id="join-err" class="err" hidden></p>
-<button class="wide" type="submit">Connect</button>
+<button id="connect" class="wide" type="submit">Connect</button>
+<button id="cancel" class="alt wide" type="button" hidden>Cancel</button>
+<p id="before" class="small"></p>
 </form>
 </div>
-<button id="change" class="alt" type="button" hidden>Use a different network</button>
+<button id="change" class="link" type="button" hidden>Wrong network? Change it</button>
 </section>
-
-<section id="wallet" hidden>
-<h2>Operator bond</h2>
-<div id="intro">
-<p>To be listed on the network, this board posts a bond of <b class="bond-amt"></b> on the Sepolia test network, from a wallet of its own, plus a network fee of at most <b id="intro-fee"></b>.</p>
-<p>After you tap the button, the board shows its wallet address and posts the bond <b>by itself</b> as soon as enough test ETH has arrived, even if you have closed this page.</p>
-<p>The bond stays locked in the gateway registry while the board runs as a node. To get it back later, import the board's backup key into a wallet and use the registry's exit: start the exit, wait out the unbonding period, then withdraw.</p>
-<p id="refused" class="err" hidden></p>
-<button id="start" class="wide" type="button">Set this board up as a node</button>
-</div>
-<div id="fund">
-<p id="fund-send"><b>Send Sepolia test ETH</b> (the Sepolia test network, not real ETH) to this address:</p>
-<p id="fund-kept" hidden><b>The board's wallet.</b> When the board catches a client spending a proof twice, it pays the network fee of the slash transaction from here. Keep a little Sepolia test ETH in it; you can top it up at this address at any time:</p>
-<img id="qr" alt="QR code of the board's wallet address">
-<p id="addr-groups" class="key"></p>
-<input id="addr" class="mono" type="text" readonly>
-<button id="copy" class="alt" type="button">Copy address</button>
-<p id="copy-msg" class="small" hidden></p>
-<p class="small">Check the first and last groups in your wallet before you send.</p>
-<p id="bal"></p>
-<p class="small">Sent it and the page still shows 0? Look in your wallet that it went out on <b>Sepolia</b>. If it went out on another network (Ethereum, Base, ...), it is not lost: the same address exists there and the board's backup key controls it, so import that key into a wallet on that network to move it.</p>
-</div>
-<p id="notice" class="callout" hidden></p>
-<p id="bond-status"></p>
-<p id="chain-err" class="err" hidden></p>
-<button id="retry" type="button" hidden>Try again</button>
-<button id="cancel" class="alt" type="button" hidden>Do not bond after all</button>
-<p id="explore" class="small" hidden></p>
-</section>
-
-<section id="done" hidden>
-<h2>Finish</h2>
-<p id="done-text"></p>
-<button id="finish" class="wide" type="button" hidden>Restart the board as a node</button>
-</section>
-
-<section id="backup" hidden>
-<h2>Backup key</h2>
-<p>The wallet key exists only on this board. If the board breaks, it is the only way to get the bond and the ETH back. Write it on paper and keep it somewhere safe. <b>Do not take a screenshot, and do not paste it into a chat, email or notes app</b>: anyone who sees it can take the board's ETH.</p>
-<p><b>Press the BOOT button on the board</b>, then tap Show backup key within 3 minutes.</p>
-<div id="backup-ask">
-<label><input id="backup-ok" type="checkbox"> I understand, and nobody else can see my screen</label>
-<button id="backup-show" type="button" disabled>Show backup key</button>
-</div>
-<div id="backup-out" hidden>
-<p id="backup-key" class="key"></p>
-<p class="small">16 groups of four, digits 0 to 9 and letters a to f only, after the 0x. Copy them in order and check each group.</p>
-<button id="backup-hide" class="alt" type="button">Hide key</button>
-</div>
-<p id="backup-err" class="err" hidden></p>
-</section>
-<p id="backup-lan" class="small" hidden></p>
-<button id="logout" class="alt" type="button" hidden>Log out</button>
 </div>
 </main>
+<!--@brand-footer-->
 <script>
 "use strict";
 var $=function(id){return document.getElementById(id)};
-var st=null,lost=0,changing=false,netsKey="",qrFor="";
+var st=null,netsKey="",changing=false,editing=false,pending=null,joinT0=0,
+    fail=null,dismissed="",lastPass="",lastSsid="",suggestFor="",suggestTo="",liveKey="",gone=false;
 function show(id,on){$(id).hidden=!on}
 function text(id,t){$(id).textContent=t||""}
 function say(id,t){text(id,t);show(id,!!t)}
-function api(path,body){
+function q(s){return "“"+s+"”"}
+function hs(){return q(st&&st.hotspot?st.hotspot:"ShadeNode")}
+function who(){return "whoever gave you this device"+(st&&st.contact?" ("+st.contact+")":"")}
+function live(k,t){if(k!=liveKey){liveKey=k;text("live",t)}}
+function api(path,body,ms){
   var o={cache:"no-store",credentials:"same-origin",headers:{"X-Shade-Setup":"1"}};
   if(body!==undefined){o.method="POST";o.headers["Content-Type"]="application/json";o.body=JSON.stringify(body)}
-  return new Promise(function(ok,fail){
-    var t=setTimeout(function(){fail(new Error("timeout"))},8000);
+  return new Promise(function(ok,no){
+    var t=setTimeout(function(){no(new Error("timeout"))},ms||8000);
     fetch(path,o).then(function(r){return r.json().catch(function(){return{}}).then(function(j){j._status=r.status;return j})})
-      .then(function(j){clearTimeout(t);ok(j)},function(e){clearTimeout(t);fail(e)});
+      .then(function(j){clearTimeout(t);ok(j)},function(e){clearTimeout(t);no(e)});
   });
 }
-// SHA-256 and HMAC for the login, so the sticker password never crosses the network.
-function sha(b){
-  var K=[],H=[],n=0,c=2,i,j;
-  while(n<64){for(i=2;i*i<=c;i++)if(c%i==0)break;if(i*i>c){if(n<8)H[n]=Math.pow(c,1/2)%1*4294967296|0;K[n++]=Math.pow(c,1/3)%1*4294967296|0}c++}
-  var l=b.length*8;b=b.concat([128]);while(b.length%64!=56)b.push(0);
-  b.push(0,0,0,0,l>>>24&255,l>>>16&255,l>>>8&255,l&255);
-  var w=[],h=H.slice();
-  for(i=0;i<b.length;i+=64){
-    var s=h.slice();
-    for(j=0;j<64;j++){
-      if(j<16)w[j]=b[i+4*j]<<24|b[i+4*j+1]<<16|b[i+4*j+2]<<8|b[i+4*j+3];
-      else{var x=w[j-15],y=w[j-2];w[j]=((x>>>7|x<<25)^(x>>>18|x<<14)^x>>>3)+w[j-7]+((y>>>17|y<<15)^(y>>>19|y<<13)^y>>>10)+w[j-16]|0}
-      var a=s[0],e=s[4];
-      var t1=s[7]+((e>>>6|e<<26)^(e>>>11|e<<21)^(e>>>25|e<<7))+(e&s[5]^~e&s[6])+K[j]+w[j]|0;
-      var t2=((a>>>2|a<<30)^(a>>>13|a<<19)^(a>>>22|a<<10))+(a&s[1]^a&s[2]^s[1]&s[2])|0;
-      s.unshift(t1+t2|0);s[4]=s[4]+t1|0;s.pop();
-    }
-    for(j=0;j<8;j++)h[j]=h[j]+s[j]|0;
-  }
-  var out=[];for(i=0;i<32;i++)out.push(h[i>>2]>>>24-8*(i&3)&255);return out;
-}
-function hmac(k,m){if(k.length>64)k=sha(k);var a=[],o=[];for(var j=0;j<64;j++){var x=k[j]||0;a.push(x^54);o.push(x^92)}return sha(o.concat(sha(a.concat(m))))}
-function bytes(s){return Array.from(new TextEncoder().encode(s))}
-function hex(b){return b.map(function(x){return(x<16?"0":"")+x.toString(16)}).join("")}
-function groups(s,per){var g=s.slice(2).match(/.{1,4}/g)||[];var out="0x ";for(var i=0;i<g.length;i++)out+=g[i]+((i+1)%per?" ":"\n");return out.trim()}
-
 function poll(){
-  api("/api/state").then(function(j){
-    lost=0;show("lost",false);show("loading",false);
-    if(j.login){st=null;showLogin(j);return}
+  api("/api/state",undefined,3500).then(function(j){
+    show("lost",false);show("loading",false);gone=false;
     st=j;render(j);
   }).catch(function(){
-    if(++lost>1)show("lost",!(st&&st.finishing));
-  }).then(function(){setTimeout(poll,2000)});
+    show("loading",false);
+    if(st&&(st.finished||st.restarting)){
+      // The expected end: the device restarted. Nothing alarming, one calm line.
+      gone=true;show("lost",false);say("done-gone","The device has restarted and is working. You can close this page.");
+      live("gone","The device has restarted. You can close this page.");
+    }else if(st&&st.wifi&&st.wifi.status=="joining"||pending){
+      say("lost","Lost contact with the device. That is normal while it joins your Wi-Fi: see the note below.");
+      live("lost-j","Lost contact with the device while it joins.");
+    }else{
+      say("lost","Lost contact with the device. If your phone left "+hs()+", join it again. Trying again every few seconds.");
+      live("lost","Lost contact with the device.");
+    }
+  }).then(function(){setTimeout(poll,gone?4000:1500)});
 }
-function showLogin(j){
-  show("app",false);show("login",true);
-  text("login-ap",j.hotspot?" ("+j.hotspot+")":"");
-  if(j.error)say("login-err",j.error);
-}
-function login(pw,again){
-  return api("/api/challenge",{}).then(function(c){
-    if(!c.nonce)return c;
-    return api("/api/login",{nonce:c.nonce,proof:hex(hmac(bytes(pw),bytes("shadenode-setup-login\n"+c.nonce)))});
-  }).then(function(j){return j.retry&&again?login(pw,false):j});
-}
-$("login-form").onsubmit=function(e){
-  e.preventDefault();
-  login($("login-pass").value,true).then(function(j){
-    if(j.ok){$("login-pass").value="";say("login-err","");show("login",false);poll1()}
-    else say("login-err",j.error||"That did not work. Try again.");
-  }).catch(function(){say("login-err","Could not reach the board.")});
-};
-function poll1(){api("/api/state").then(function(j){if(!j.login){st=j;render(j)}}).catch(function(){})}
-function eth(v){return v==null?"?":v+" ETH"}
-function mins(s){return s<90?"less than 2 minutes":Math.round(s/60)+" minutes"}
+function poll1(){api("/api/state",undefined,3500).then(function(j){st=j;render(j)}).catch(function(){})}
+function signal(n){return (n.rssi>-60?"strong":n.rssi>-72?"good":"weak")+" signal · "+(n.secure?"needs password":"no password")}
+function listed(name){var n=st&&st.scan?st.scan.networks:[];for(var i=0;i<n.length;i++)if(n[i].ssid==name)return n[i];return null}
+function connecting(name){var s=joinT0?Math.round((Date.now()-joinT0)/1000):0;return "Connecting to "+q(name)+"…"+(s>=2?" "+s+" s":"")}
 function render(s){
-  show("login",false);show("app",true);
-  var w=s.wifi,c=s.chain,step=s.step,conn=w.status=="connected",wl=s.wallet;
-  var cls={wifi:0,wallet:1,bonding:1,authorized:2,configured:2}[step];
-  ["s-wifi","s-bond","s-done"].forEach(function(id,i){$(id).className=i<cls?"done":i==cls?"on":""});
-  say("fault",s.fault);say("settings-err",s.settings_error);
+  show("app",true);
+  var w=s.wifi,r=s.registration||{},conn=w.status=="connected",fin=s.finished||s.restarting;
+  var jn=w.status=="joining"||!!pending,name=pending||w.ssid||"";
+  if(jn&&!joinT0)joinT0=Date.now();if(!jn)joinT0=0;
+  $("s-wifi").className=fin?"done":"on";$("s-done").className=fin?"on":"";
+  // A fault: a plain sentence for the reader, the bench's text small underneath.
+  show("fault",!!s.fault);
+  if(s.fault){text("fault-text","Something in this device needs fixing by "+who()+". Please tell them. It is not your fault.");text("fault-detail","Details for them: "+s.fault);live("fault","This device needs fixing.")}
+  say("settings-err",s.settings_error?"The device is retrying a step by itself ("+s.settings_error+")":"");
+  // Finished
+  var wasDone=!$("done").hidden;show("done",fin);
+  if(fin){
+    text("done-text","Your device is on "+q(w.ssid||w.saved||"")+" and working. Leave it plugged in.");
+    text("done-later",(s.internet=="kept"?"It could not reach the internet when it checked; it keeps trying by itself. ":"")+"To change its Wi-Fi later, hold the small button marked BOOT or PRG for about 5 seconds, then scan the sticker again. You can close this page.");
+    live("done","All set. Your device is on "+(w.ssid||w.saved||"")+".");
+    if(!wasDone&&$("wifi").contains(document.activeElement))$("done-head").focus();
+  }
+  show("wifi",!fin&&!s.fault);
+  if(fin||s.fault)return;
   // Wi-Fi
-  var t;
-  if(w.status=="joining")t="Connecting to “"+w.ssid+"”. This takes up to 45 seconds. If your phone drops off the board's network meanwhile, join it again.";
-  else if(w.status=="reconnecting")t="The board lost its connection to “"+w.ssid+"” and is reconnecting by itself. Nothing else needs doing; anything in progress carries on once it is back.";
-  else if(conn)t="Connected to “"+w.ssid+"”. On that network the board is at "+s.local+" and at "+w.url+".";
-  else t="The board is not on a Wi-Fi network. Choose yours below.";
+  var moving=s.set_up&&!jn&&w.saved&&s.internet==null,off=conn&&s.internet=="unreachable",t;
+  if(jn)t=connecting(name);
+  else if(moving)t="This device is set up and on "+q(w.saved)+". To move it to another network, choose one below.";
+  else if(w.status=="reconnecting")t="Going back to "+q(w.ssid)+"…";
+  else if(conn&&s.internet=="checking")t="Connected to "+q(w.ssid)+". Checking that it reaches the internet…";
+  else if(conn)t="Connected to "+q(w.ssid)+".";
+  else t="Choose the Wi-Fi network for this device.";
   text("wifi-status",t);
-  say("wifi-fail",w.failure?"Could not connect to “"+w.failure.ssid+"”. "+w.failure.reason:"");
+  if(jn)live("j"+name,"Connecting to "+name+".");else if(conn)live("c"+w.ssid,"Connected to "+w.ssid+".");
+  var warn="This page may close by itself. That is normal. Wait a minute, then look at your phone's Wi-Fi settings: if "+hs()+" is gone, you are done. If it is still there, scan the sticker again.";
+  say("joining-note",jn?warn:"");
+  var rt="";
+  if(r.status=="failed"&&!conn)rt="You can still set up this device: choose Wi-Fi below. One step it does by itself did not finish; please tell "+who()+".";
+  else if(r.status=="failed")rt="One step the device does by itself did not finish. It is not your fault, and the device still works on your Wi-Fi. Please tell "+who()+".";
+  else if(conn&&!moving&&!off&&s.internet!="checking")rt=r.status=="running"?"Your device is finishing getting ready by itself. Leave it plugged in; it can take up to an hour. You can close this page.":"Saving the settings…";
+  say("reg",jn?"":rt);
+  say("net",off?"The device joined "+q(w.ssid)+", but this network does not seem to reach the internet, which the device needs. It keeps checking every 30 seconds. Choose another network below, or keep this one if you know it works.":"");
+  show("keep",off);
+  // A failed join stays on screen until the reader does something.
+  if(w.failure){var k=w.failure.ssid+"|"+w.failure.reason;if(k!=dismissed){
+    var sp=w.failure.ssid==lastSsid&&lastPass&&lastPass!=lastPass.trim();
+    fail={text:"Could not connect to "+q(w.failure.ssid)+". "+w.failure.reason+(sp?" Your password starts or ends with a space. If the space is not part of it, try again without it.":""),trim:sp,key:k};}}
+  if(fail){say("wifi-fail",fail.text);show("retry-trim",fail.trim&&!jn);live("f"+fail.key,fail.text)}else{say("wifi-fail","");show("retry-trim",false)}
   say("wifi-save",w.save_error);
-  show("wifi-form",!conn&&w.status!="reconnecting"||changing);show("change",(conn||w.status=="reconnecting")&&!changing&&!s.finishing);
-  text("before",s.via=="hotspot"?"Once the board has joined, switch your phone back to that network and open "+s.local+" to continue. The board's address there is shown here too.":"");
-  text("scan-status",s.scan.running?"Looking for networks nearby.":s.scan.error?"The scan failed: "+s.scan.error:s.scan.networks.length?"Networks the board can see (tap one):":"The board sees no networks. Type the name below.");
-  var k=JSON.stringify(s.scan.networks);
-  if(k!=netsKey){netsKey=k;var box=$("nets");box.textContent="";
-    s.scan.networks.forEach(function(n){
+  // The stay button for a set-up board brought back to move it.
+  show("stay-box",moving&&!changing);
+  if(moving){text("stay","Keep "+q(w.saved)+" and finish");text("stay-note","If you close this page instead, the device stays on "+q(w.saved)+" and goes back to work by itself in about 15 minutes.")}
+  // The form: never hidden or rebuilt while the reader may be typing.
+  var want=!jn&&(moving||off||!conn&&w.status!="reconnecting")||changing;
+  var keep=!jn&&editing&&!$("wifi-form").hidden;
+  var form=want||keep,had=!$("wifi-form").hidden,focusIn=$("wifi-form").contains(document.activeElement);
+  show("wifi-form",form);
+  if(had&&!form&&focusIn)$("wifi-status").focus();
+  show("cancel",changing);show("change",!form&&!jn&&(conn||w.status=="reconnecting"));
+  $("connect").disabled=!!pending||jn;
+  text("before",warn);show("before",form&&!jn);
+  var nets=s.scan.networks;
+  text("scan-status",s.scan.running&&!nets.length?"Looking for networks…":s.scan.error?"The search for networks failed: "+s.scan.error:nets.length?"Networks your device can see (tap one):":"Your device sees no networks. Type the name below.");
+  $("nets").className=s.scan.running&&!nets.length?"reserve":"";
+  var k2=JSON.stringify(nets);
+  if(k2!=netsKey){netsKey=k2;var box=$("nets");box.textContent="";
+    nets.forEach(function(n){
       var b=document.createElement("button");b.type="button";
       var a=document.createElement("b");a.textContent=n.ssid;
-      var q=document.createElement("span");q.textContent=(n.rssi>-60?"strong":n.rssi>-72?"good":"weak")+(n.secure?", password":", open");
-      b.appendChild(a);b.appendChild(q);
-      b.onclick=function(){$("ssid").value=n.ssid;$("pass").value="";if(n.secure)$("pass").focus()};
+      var p=document.createElement("span");p.textContent=signal(n);
+      b.appendChild(a);b.appendChild(p);
+      b.onclick=function(){act();$("ssid").value=n.ssid;$("pass").value="";editing=true;if(n.secure)$("pass").focus()};
       box.appendChild(b)});
   }
-  var lanStep=s.via=="hotspot"&&conn&&step!="configured"&&step!="authorized";
-  show("next",lanStep);
-  if(lanStep){text("next-ssid",w.ssid);var l=$("next-link");l.href=w.url;l.textContent=w.url;l=$("next-local");l.href=s.local;l.textContent=s.local}
-  // Bond
-  var bonded=step=="authorized"||step=="configured";
-  var showW=step=="wallet"||step=="bonding"||step=="authorized"||step=="configured"&&wl.status=="ready";
-  show("wallet",showW);
-  if(showW){
-    document.querySelectorAll(".bond-amt").forEach(function(e){e.textContent=eth(c.bond)});
-    text("intro-fee",eth(c.ceiling)+(c.fee?" (about "+eth(c.fee)+" at today's prices)":""));
-    say("notice",c.notice);
-    show("intro",!s.consent&&!bonded);
-    say("refused",s.start_refused);$("start").disabled=!!s.start_refused;
-    var ready=wl.status=="ready"&&s.consent&&!bonded,kept=bonded&&wl.status=="ready";
-    show("fund",kept||ready&&(c.status=="funding"||c.status=="fees_high"||c.status=="sending"||c.status=="checking"));
-    show("fund-send",!kept);show("fund-kept",kept);
-    if(wl.status=="ready"){
-      if(qrFor!=wl.address){qrFor=wl.address;$("qr").src="/wallet.svg?a="+wl.address;$("addr").value=wl.address;text("addr-groups",groups(wl.address,5))}
-    }
-    var b="";
-    if(step=="configured")b="";
-    else if(wl.status=="broken")b=wl.error;
-    else if(c.status=="blocked")b=c.reason;
-    else if(c.status=="checking")b="Checking the gateway registry.";
-    else if(c.status=="ready")b=c.balance&&c.balance!="0"?"The board's wallet already holds "+eth(c.balance)+".":"";
-    else if(c.status=="funding")b="Send at least "+eth(c.needed)+": "+eth(c.bond)+" for the bond and up to "+eth(c.ceiling)+" for the network fee, the most the board will ever pay for it. What is not used stays in the board's wallet and pays for its later transactions.";
-    else if(c.status=="fees_high")b="Sepolia's fees are high right now: the bond would be allowed "+eth(c.fee)+" of fees, over the board's limit of "+eth(c.ceiling)+". The board waits for them to come down and then posts the bond by itself.";
-    else if(c.status=="sending")b="Enough has arrived. The board is posting the bond now.";
-    else if(c.status=="pending"&&c.unseen)b="The board sent its bond "+mins(c.pending_seconds)+" ago, but no network endpoint has seen it yet. It may still be on its way; the board keeps sending it again and watching. Nothing more is needed from you.";
-    else if(c.status=="pending"){b="The board sent its bond of "+eth(c.bond)+" "+mins(c.pending_seconds)+" ago. ";
-      b+=c.pending_seconds<120?"It is usually confirmed within a minute.":"The network is slow to confirm it. "+(c.attempts>1?"The board has raised the fee "+(c.attempts-1)+" time"+(c.attempts>2?"s":"")+" (always under "+eth(c.ceiling)+"). ":"")+(c.capped?"It cannot raise it further without passing its limit, so it keeps waiting.":"It raises the fee by itself every 5 minutes if needed.");
-      if(c.unsure)b+=" The network's last reply was lost; the board is checking that the transaction went out.";}
-    if(c.status=="pending"&&c.nonce_disagree)b+=" The network endpoints disagree about this wallet's transactions; the board is asking again.";
-    if(c.status=="pending"&&c.silent&&c.silent.length)b+=" Not answering at the moment: "+c.silent.join(", ")+".";
-    else if(c.status=="confirming")b="The bond transaction is confirmed; waiting for the registry to list the board.";
-    else if(c.status=="failed")b="The bond did not go through. "+c.reason;
-    else if(c.status=="staked")b=s.consent?"The board is bonded. Saving the operator authorization.":"This board's wallet is already bonded. Tap the button to sign its operator authorization.";
-    else if(c.status=="authorized")b="The bond is posted and the operator authorization is signed.";
-    text("bond-status",b);
-    $("bond-status").className=c.status=="failed"||c.status=="blocked"||wl.status=="broken"?"err":c.status=="authorized"?"ok":"";
-    var bal="";
-    if(ready&&c.balance!=null&&c.status!="sending"){bal="Received so far: "+eth(c.balance)+". "+(c.more&&c.more!="0"?"Still needed: "+eth(c.more)+". ":"")+"The board checks every 10 seconds; this page updates by itself.";
-      if(s.via=="hotspot")bal+=" Your phone has no internet on the board's network: send from another device, or from your own Wi-Fi.";}
-    if(kept)bal=c.balance!=null?"Balance: "+eth(c.balance)+".":"Reading the balance.";
-    text("bal",bal);
-    say("chain-err",c.error?"Trouble talking to the Sepolia network: "+c.error+" The board keeps trying.":"");
-    show("retry",c.status=="failed");show("cancel",s.can_cancel);
-    var ex=$("explore");ex.textContent="";
-    if(c.tx){ex.appendChild(document.createTextNode("Transaction: "));
-      var a=document.createElement(s.via=="lan"?"a":"span");a.className="mono";a.textContent=c.tx;
-      if(s.via=="lan")a.href="https://sepolia.etherscan.io/tx/"+c.tx;ex.appendChild(a)}
-    show("explore",!!c.tx);
-  }
-  // Finish
-  var d="";
-  if(s.finishing)d="The board is restarting as a node. Its setup network goes away; the node is reachable in about a minute. You can close this page.";
-  else if(step=="configured")d="This board is already set up"+(s.operator?" as operator "+s.operator:"")+"."+(conn?" You can change its Wi-Fi above, or restart it as a node.":" Connect it to Wi-Fi, then restart it as a node.");
-  else if(step=="authorized")d=conn?"Everything is ready. Restart the board to run it as a node.":"Everything is ready. Connect the board to Wi-Fi to finish.";
-  else if(s.complete&&conn)d="This board already has what a node needs. You can restart it as a node now.";
-  if(d&&!s.finishing&&wl.status=="ready")d+=" Take the backup key first"+(s.via=="hotspot"?" (below)":": join the board's own Wi-Fi network ("+s.hotspot+") and open this page there")+". Once the board runs as a node this page is gone, and the key is shown nowhere else.";
-  if(d&&s.restart_in!=null&&!s.finishing)d+=" If nobody uses this page, it restarts as a node by itself in "+mins(s.restart_in)+".";
-  show("done",!!d);text("done-text",d);show("finish",s.can_finish);
-  // Backup
-  show("backup",s.backup&&!s.finishing);
-  var bl=s.via=="lan"&&wl.status=="ready";show("backup-lan",bl);
-  if(bl)text("backup-lan","To see the wallet's backup key, join the board's own Wi-Fi network ("+s.hotspot+") with the sticker password, open this page there, and press the BOOT button on the board. It is never shown over the home network.");
-  show("logout",s.via=="lan");
 }
-document.querySelectorAll("[data-show]").forEach(function(b){b.onclick=function(){
-  var i=$(b.getAttribute("data-show")),h=i.type=="password";i.type=h?"text":"password";b.textContent=h?"Hide":"Show"}});
-function act(path,body,err){return api(path,body||{}).then(function(j){if(j.error&&err)say(err,j.error);poll1();return j}).catch(function(){if(err)say(err,"Could not reach the board.")})}
-$("rescan").onclick=function(){act("/api/scan")};
-$("change").onclick=function(){changing=true;if(st)render(st)};
-$("join").onsubmit=function(e){
-  e.preventDefault();
-  var ssid=$("ssid").value,pass=$("pass").value;
+// The reader did something: an old failure message goes.
+function act(){if(fail){dismissed=fail.key;fail=null}say("join-err","");say("suggest","");show("use-listed",false);if(st)render(st)}
+setInterval(function(){if(joinT0&&st&&!$("wifi").hidden)text("wifi-status",connecting(pending||st.wifi.ssid||""))},1000);
+$("show").addEventListener("pointerdown",function(e){e.preventDefault()});
+$("show").onclick=function(){var i=$("pass"),h=i.type=="password";i.type=h?"text":"password";this.textContent=h?"Hide":"Show";i.focus()};
+["ssid","pass"].forEach(function(id){$(id).addEventListener("input",function(){editing=true;say("join-err","");if(id=="ssid"){say("suggest","");show("use-listed",false);suggestFor=""}})});
+function post(path,body,err){return api(path,body||{}).then(function(j){if(j.error&&err)say(err,j.error);poll1();return j}).catch(function(){if(err)say(err,"Could not reach the device. Check that your phone is still on "+hs()+", then try again.")})}
+$("rescan").onclick=function(){post("/api/scan")};
+$("keep").onclick=function(){post("/api/keep",{},"net")};
+$("stay").onclick=function(){this.disabled=true;post("/api/stay",{},"wifi-fail").then(function(){$("stay").disabled=false})};
+$("change").onclick=function(){changing=true;act();$("ssid").focus()};
+$("cancel").onclick=function(){changing=false;editing=false;act();$("wifi-status").focus()};
+$("use-listed").onclick=function(){$("ssid").value=suggestTo;say("suggest","");show("use-listed",false);$("pass").focus()};
+$("retry-trim").onclick=function(){$("ssid").value=lastSsid;$("pass").value=lastPass.trim();submit()};
+function submit(){
+  if(pending)return;
+  var ssid=$("ssid").value.trim(),pass=$("pass").value,n;
+  act();
   if(!ssid)return say("join-err","Choose a network or type its name.");
-  if(pass&&(pass.length<8||pass.length>63))return say("join-err","A Wi-Fi password is 8 to 63 characters.");
-  if(st&&st.via=="lan"&&!confirm("Changing the Wi-Fi from here disconnects this page if the board moves to another network. Continue?"))return;
-  act("/api/wifi",{ssid:ssid,password:pass},"join-err").then(function(j){if(j&&j.ok){say("join-err","");$("pass").value="";changing=false}});
-};
-$("copy").onclick=function(){
-  var a=$("addr"),done=function(m){say("copy-msg",m)};
-  var fallback=function(){a.focus();a.select();var ok=false;try{ok=document.execCommand("copy")}catch(e){}
-    done(ok?"Copied. Check the first and last groups after pasting.":"Could not copy here. Press and hold the address box to copy it, or type it from the groups above.")};
-  if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(a.value).then(function(){done("Copied. Check the first and last groups after pasting.")},fallback);else fallback();
-};
-$("start").onclick=function(){act("/api/start",{},"refused")};
-$("cancel").onclick=function(){act("/api/cancel",{},"chain-err")};
-$("retry").onclick=function(){act("/api/retry")};
-$("finish").onclick=function(){$("finish").disabled=true;act("/api/finish",{},"done-text").then(function(j){if(!j||!j.ok)$("finish").disabled=false})};
-$("backup-ok").onchange=function(){$("backup-show").disabled=!this.checked};
-$("backup-show").onclick=function(){
-  api("/api/backup",{confirm:"show-backup-key"}).then(function(j){
-    if(j.key){text("backup-key",groups(j.key,4));show("backup-out",true);show("backup-ask",false);say("backup-err","")}else say("backup-err",j.error||"The board refused.");
-  }).catch(function(){say("backup-err","Could not reach the board.")});
-};
-$("backup-hide").onclick=function(){text("backup-key","");show("backup-out",false);show("backup-ask",true);$("backup-ok").checked=false;$("backup-show").disabled=true};
-$("logout").onclick=function(){api("/api/logout",{}).then(function(){location.reload()})};
+  if(!listed(ssid)){var norm=function(x){return x.replace(/\s+/g,"").toLowerCase()},nets=st?st.scan.networks:[];
+    for(var i=0;i<nets.length;i++)if(norm(nets[i].ssid)==norm(ssid)&&suggestFor!=ssid){
+      suggestFor=ssid;suggestTo=nets[i].ssid;
+      say("suggest","Did you mean "+q(suggestTo)+"? That one is in the list. Tap Connect again to use what you typed.");
+      text("use-listed","Use "+q(suggestTo));show("use-listed",true);return}}
+  if(new TextEncoder().encode(ssid).length>32)return say("join-err","A network name is at most 32 letters. Check the name.");
+  n=listed(ssid);
+  if(n&&n.secure&&!pass)return say("join-err",q(ssid)+" needs a password. Type it above.");
+  if(pass){var bad=/[^\x20-\x7e]/.exec(pass);
+    if(bad)return say("join-err","The password has a character this device cannot use ("+q(bad[0])+"). Wi-Fi passwords here are plain letters, digits, spaces and symbols.");
+    if(pass.length<8)return say("join-err","This password is "+pass.length+" characters. Wi-Fi passwords have at least 8.");
+    if(pass.length>63)return say("join-err","This password is "+pass.length+" characters. Wi-Fi passwords have at most 63; check that nothing extra was pasted.")}
+  pending=ssid;lastSsid=ssid;lastPass=pass;editing=false;changing=false;
+  if(st)render(st);
+  api("/api/wifi",{ssid:ssid,password:pass}).then(function(j){
+    if(j.ok){$("pass").value="";dismissed="";
+      api("/api/state",undefined,3500).then(function(j2){pending=null;st=j2;render(j2)}).catch(function(){pending=null});return}
+    pending=null;say("join-err",j.error||"That did not work. Try again.");if(st)render(st);
+  }).catch(function(){pending=null;say("join-err","Could not reach the device. Check that your phone is still on "+hs()+", then tap Connect again.");if(st)render(st)});
+}
+$("join").onsubmit=function(e){e.preventDefault();submit()};
 poll();
 </script>
 </body>

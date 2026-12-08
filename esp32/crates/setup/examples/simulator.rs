@@ -4,20 +4,36 @@
 //! cd esp32
 //! cargo run -p shadenode-setup --example simulator             # http://127.0.0.1:8080/
 //! cargo run -p shadenode-setup --example simulator -- --ip 192.168.1.20 --port 8080
+//! cargo run -p shadenode-setup --example simulator -- --scenario prefunded
+//! ```
+//!
+//! `--scenario` picks the board on the bench's way out (default `fresh`):
+//!
+//! ```text
+//! fresh       no settings at all: Wi-Fi only; after the Wi-Fi it finishes as an unlisted node
+//! unlisted    contract set at flash time, no consent: Wi-Fi only, nothing else written
+//! prefunded   consent stored and the wallet funded: after the Wi-Fi the page says it is
+//!             finishing its registration, the bond goes out and is mined, then finished
+//! unfunded    consent stored, no ETH: registration runs (and gives up 20 min after the
+//!             Wi-Fi was set; `fund 0.002` to let it bond)
+//! failed      consent stored but three bonds already reverted: registration failed
+//! set-up      already set up and on Home Wi-Fi, entered with the BOOT button: the page
+//!             offers to move it to another network
 //! ```
 //!
 //! Use `--ip` with this computer's address to click through it from a phone on the same
 //! network. The pretend networks: `Home Wi-Fi` (password `correct-horse`) works,
 //! `Neighbours` refuses every password, `Cafe Guest` (open) never hands out an address,
 //! `Mesh` uses addresses that overlap the hotspot's, and any other name is not found. Blocks
-//! are mined every 12 seconds. The board starts in setup mode as if the BOOT button had been
-//! held, so it does not leave setup mode by itself.
+//! are mined every 12 seconds. A finished board "restarts" (the simulator prints its
+//! settings; `reboot` brings it back into setup mode).
 //!
 //! Requests count as arriving over the hotspot until you switch (`mode lan`). Commands on
 //! standard input, or the same as debug URLs (`/debug/fund?eth=0.002`, `/debug/mode?via=lan`,
 //! `/debug/mine`, `/debug/button`) for a phone:
 //!
 //! ```text
+//! consent             store bond_ok, as the bench's console would
 //! fund <eth>          send the board's wallet this much pretend ETH
 //! button              press the BOOT button (the backup key needs a recent press)
 //! fees <gwei>         the tip the endpoints quote (5000 shows the fee ceiling at work)
@@ -25,6 +41,7 @@
 //! mine                mine a block now
 //! rpc down|up         every RPC endpoint fails, or works again
 //! revert              the next bond transaction reverts
+//! revert-all on|off   every bond transaction reverts (the bounded retry)
 //! wifi-drop           the home network goes away for a moment
 //! reboot              restart the board into setup mode (as if BOOT was held)
 //! settings            print the stored settings (secrets masked)
@@ -38,7 +55,7 @@ use std::time::{Duration, Instant};
 
 use num_bigint::BigUint;
 use shadenode_setup::fake::{demo_networks, Clock, FakePlatform};
-use shadenode_setup::platform::{Platform, KEY_SLASH};
+use shadenode_setup::platform::{Platform, KEY_BOND_FAILS, KEY_CONSENT, KEY_SLASH};
 use shadenode_setup::{read_request, Config, Method, Response, Setup, SetupReason, Via};
 
 type Shared = Arc<Mutex<Arc<Setup<FakePlatform>>>>;
@@ -85,15 +102,30 @@ impl Sim {
                     )
                 }
                 (None, _) => "usage: fund <eth>, for example fund 0.002".into(),
-                (_, None) => "the board has no wallet yet (tap Set this board up first)".into(),
+                (_, None) => "the board has no wallet yet (store consent first: consent)".into(),
             },
+            (Some("consent"), _) => {
+                self.platform.set(KEY_CONSENT, "1").expect("store");
+                "bond_ok stored; the board notices it within 5 s".into()
+            }
+            (Some("revert-all"), Some(state @ ("on" | "off"))) => {
+                self.platform
+                    .chain
+                    .revert_all
+                    .store(state == "on", Ordering::SeqCst);
+                format!("every bond reverts: {state}")
+            }
             (Some("button"), _) => {
                 self.platform.press_button();
                 "BOOT button pressed".into()
             }
             (Some("fees"), Some(tip)) => match tip.parse() {
                 Ok(tip) => {
-                    self.platform.chain.tip_gwei.store(tip, Ordering::SeqCst);
+                    let tip: u64 = tip;
+                    self.platform
+                        .chain
+                        .tip_mgwei
+                        .store(tip.saturating_mul(1000), Ordering::SeqCst);
                     format!("endpoints now quote a {tip} gwei tip")
                 }
                 Err(_) => "usage: fees <gwei>".into(),
@@ -138,7 +170,7 @@ impl Sim {
                     .collect::<Vec<_>>()
                     .join("\n")
             }
-            _ => "commands: fund <eth> | button | fees <gwei> | mode hotspot|lan | mine | rpc down|up | revert | wifi-drop | reboot | settings".into(),
+            _ => "commands: consent | fund <eth> | button | fees <gwei> | mode hotspot|lan | mine | rpc down|up | revert | revert-all on|off | wifi-drop | reboot | settings".into(),
         }
     }
 }
@@ -156,6 +188,7 @@ fn parse_eth(text: &str) -> Option<BigUint> {
 fn main() {
     let mut args = std::env::args().skip(1);
     let (mut ip, mut port) = (Ipv4Addr::LOCALHOST, 8080u16);
+    let mut scenario = "fresh".to_string();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--ip" => {
@@ -170,8 +203,9 @@ fn main() {
                     .and_then(|v| v.parse().ok())
                     .expect("--port <number>")
             }
+            "--scenario" => scenario = args.next().expect("--scenario <name>"),
             _ => {
-                eprintln!("usage: simulator [--ip <address>] [--port <port>]");
+                eprintln!("usage: simulator [--ip <address>] [--port <port>] [--scenario fresh|unlisted|prefunded|unfunded|failed|set-up]");
                 std::process::exit(2);
             }
         }
@@ -181,7 +215,37 @@ fn main() {
     // the board's real hotspot address (never contacted), and in hotspot mode the address in
     // `Host` and `Origin` is swapped for it, as if the phone had resolved it.
     let platform = FakePlatform::new(Clock::Real(Instant::now()), demo_networks(ip), None);
-    *platform.reason.lock().unwrap() = SetupReason::Button;
+    let set = |key: &str, value: &str| platform.set(key, value).expect("store");
+    let mut reason = SetupReason::NoCredentials;
+    match scenario.as_str() {
+        "fresh" => {}
+        "unlisted" => set("contract", shadenode_setup::network::STAKING_CONTRACT),
+        "prefunded" | "unfunded" | "failed" => {
+            // A fixed pretend key, so the wallet can be funded before the board boots.
+            let secret = [0x11u8; 32];
+            set(KEY_SLASH, &microtor::util::hex_encode(&secret));
+            set(KEY_CONSENT, "1");
+            if scenario == "prefunded" {
+                let address = shadenode::chain::Wallet::from_secret(&secret)
+                    .expect("key")
+                    .address_hex();
+                platform
+                    .chain
+                    .fund(&address, &parse_eth("0.01").expect("amount"));
+            }
+            if scenario == "failed" {
+                set(KEY_BOND_FAILS, "3");
+            }
+        }
+        "set-up" => {
+            set("ssid", "Home Wi-Fi");
+            set("pass", "correct-horse");
+            set("contract", shadenode_setup::network::STAKING_CONTRACT);
+            reason = SetupReason::Button;
+        }
+        other => panic!("unknown scenario {other}"),
+    }
+    *platform.reason.lock().unwrap() = reason;
     let config = Config {
         http_port: port,
         ..Config::default()
@@ -195,9 +259,9 @@ fn main() {
         setup: Arc::new(Mutex::new(Arc::new(first))),
         lan: AtomicBool::new(false),
     });
-    println!("setup page: http://{ip}:{port}/");
+    println!("setup page: http://{ip}:{port}/ (scenario {scenario})");
     println!(
-        "pretend hotspot {} (the password on the sticker, and the LAN login: {})",
+        "pretend hotspot {} (the password on the sticker: {})",
         hotspot.ssid, hotspot.password
     );
     println!("Home Wi-Fi password: correct-horse. Type `help` for commands.");

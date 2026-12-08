@@ -257,6 +257,13 @@ pub struct Response {
     pub html: bool,
 }
 
+/// The page's Content-Security-Policy. The branded page carries its logo inline as a `data:`
+/// PNG, which is the one thing it adds (`img-src ... data:`); nothing else changes.
+#[cfg(not(feature = "brand-decentralpark"))]
+pub(crate) const CSP: &str = "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\n";
+#[cfg(feature = "brand-decentralpark")]
+pub(crate) const CSP: &str = "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\n";
+
 impl Response {
     pub fn new(status: u16, content_type: &'static str, body: Body) -> Self {
         Self {
@@ -305,7 +312,7 @@ impl Response {
         if self.html {
             // Nothing may load from anywhere: there is no internet on the hotspot, and
             // nothing on the page should talk to anyone but the board.
-            head.push_str("Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\n");
+            head.push_str(CSP);
         }
         if self.gzip {
             head.push_str("Content-Encoding: gzip\r\nVary: Accept-Encoding\r\n");
