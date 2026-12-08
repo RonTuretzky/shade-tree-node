@@ -50,6 +50,18 @@ pub const BOND_GAS_MARGIN_QUARTERS: u64 = 5;
 /// conservative.
 pub const BOND_GAS_CAP: u64 = 400_000;
 
+/// The lowest gas estimate for `register()` the board accepts. Both boards' bonds used 268,137
+/// gas on Sepolia on 2026-12-07; an estimate a quarter below that is wrong, and a bond signed
+/// for it would fail out of gas and cost a try (an estimate of 21,000 once led to three such
+/// bonds). Below this the board refuses to bond and says why. Stored bond records with an
+/// explicit gas limit below it are unreadable (a record without one predates the estimate and
+/// was signed with [`OLD_BOND_GAS_LIMIT`], which a rebroadcast must reproduce).
+pub const BOND_GAS_FLOOR: u64 = 200_000;
+
+/// The bond this firmware is built for (the registry's `BOND()` on 2026-12-07): 0.001 ETH. A
+/// registry that answers anything else is refused; no other value is ever signed.
+pub const BOND_WEI: u64 = 1_000_000_000_000_000;
+
 /// The gas limit a bond record written before the limit followed the estimate was signed
 /// with: a rebroadcast of such a record must use it to reproduce the same transaction.
 pub const OLD_BOND_GAS_LIMIT: u64 = 120_000;

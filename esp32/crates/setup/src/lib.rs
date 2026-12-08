@@ -33,9 +33,10 @@
 //! - The wallet key is shown only over the board's own hotspot, after a press of its BOOT
 //!   button. That press opens a 3-minute window for every hotspot client, not just the
 //!   owner's phone.
-//! - The bond transaction may spend at most 0.0005 ETH on fees. With its 120,000 gas limit
-//!   that caps the fee per gas near 4.2 gwei, so when Sepolia's base fee is above roughly
-//!   1.5 gwei (twice the base fee plus the tip must fit) the board waits and says so.
+//! - The bond transaction may spend at most 0.0005 ETH on fees. Its gas limit follows the
+//!   larger of two endpoints' estimates (plus 25 %, between a floor and a cap; see
+//!   `network`), about 337,500 gas on Sepolia in December 2026: a fee per gas near 1.48 gwei,
+//!   so the board waits and says so while the base fee is above about 0.69 gwei.
 
 mod bond;
 pub mod device;
@@ -47,6 +48,7 @@ pub mod fake;
 pub mod http;
 pub mod mdns;
 pub mod network;
+pub mod operator;
 pub mod platform;
 pub mod qr;
 mod setup;

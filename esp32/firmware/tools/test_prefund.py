@@ -48,7 +48,9 @@ class Chain:
         self.lose_reply = False      # the broadcast lands, its reply is lost
         self.drop_broadcast = False  # the broadcast never lands, and errors
         self.auto_mine = False       # mine each transfer as soon as it arrives
-        self.lag_blocks = 0          # how far behind eth_blockNumber reports
+        self.lag_blocks = 0          # how far behind eth_blockNumber reports (balances stale too)
+        self.stale_balance = None    # what a lagging endpoint reads for the board's wallet
+        self.per = {}                # per endpoint ("a"/"b"): chain_id, estimate, estimate_error, forget
         self.block = 100
         self.sent, self.txs, self.receipts = [], {}, {}
         self.__dict__.update(kw)
@@ -89,12 +91,21 @@ def serve_rpc(chain, name):
             req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             m, p = req["method"], req["params"]
             result, error = None, None
+            mine = chain.per.get(name, {})
+            forget = mine.get("forget", False)  # knows no transfer and no balance for the board
             if m == "eth_chainId":
-                result = hex(chain.chain_id)
+                result = hex(mine.get("chain_id", chain.chain_id))
             elif m == "eth_blockNumber":
                 result = hex(chain.block - chain.lag_blocks)
             elif m == "eth_getBalance":
-                result = hex(chain.balances.get(p[0].lower(), 0))
+                who = p[0].lower()
+                bal = chain.balances.get(who, 0)
+                if who == ADDRESS.lower() and (forget or chain.lag_blocks and chain.stale_balance is not None):
+                    bal = 0 if forget else chain.stale_balance
+                elif p[1] == "pending" and not forget and not mine.get("no_pending_balance"):
+                    bal += sum(t["value"] for h, t in chain.txs.items()
+                               if t["to"] == who and h not in chain.receipts)
+                result = hex(bal)
             elif m == "eth_call":
                 data = p[0]["data"]
                 if data.startswith("0xc1c1d218"):
@@ -105,9 +116,12 @@ def serve_rpc(chain, name):
                     word = chain.stake
                 result = "0x" + hex(word)[2:].rjust(64, "0")
             elif m == "eth_estimateGas":
-                gas = chain.estimate if chain.estimate is not None else (
-                    PLAIN_GAS if chain.used(p[0]["to"]) else NEW_ACCOUNT_GAS + 1_000)
-                result = hex(gas)
+                if mine.get("estimate_error"):
+                    error = {"code": -32000, "message": "estimate failed"}
+                else:
+                    gas = mine.get("estimate", chain.estimate if chain.estimate is not None else (
+                        PLAIN_GAS if chain.used(p[0]["to"]) else NEW_ACCOUNT_GAS + 1_000))
+                    result = hex(gas)
             elif m == "eth_getTransactionCount":
                 who = p[0].lower()
                 pending = sum(1 for h, t in chain.txs.items()
@@ -118,10 +132,10 @@ def serve_rpc(chain, name):
             elif m == "eth_maxPriorityFeePerGas":
                 result = hex(chain.tip)
             elif m == "eth_getTransactionByHash":
-                tx = chain.txs.get(p[0])
+                tx = None if forget else chain.txs.get(p[0])
                 result = tx and {"gas": hex(tx["gas"])}
             elif m == "eth_getTransactionReceipt":
-                result = chain.receipts.get(p[0])
+                result = None if forget else chain.receipts.get(p[0])
             elif m == "eth_sendRawTransaction":
                 raw = bytes.fromhex(p[0][2:])
                 chain.sent.append(raw)
@@ -170,15 +184,24 @@ class FakeBoard(threading.Thread):
     line in two pieces with a pause, cutting inside the address; `extra` is appended to it."""
 
     def __init__(self, tmp, registration="none", consent=False, bench=False, mode="setup",
-                 split=False, wallet=ADDRESS, deferred=False, extra=""):
+                 split=False, wallet=ADDRESS, deferred=False, extra="", operator=None,
+                 operator_sig=None, bond_tx=0, blocked=None):
         super().__init__(daemon=True)
         self.fifo, self.logfile = os.path.join(tmp, "f"), os.path.join(tmp, "l")
         self.registration, self.consent, self.bench, self.mode = registration, consent, bench, mode
         self.split, self.wallet, self.deferred, self.extra = split, wallet, deferred, extra
+        self.operator, self.operator_sig, self.bond_tx, self.blocked = operator, operator_sig, bond_tx, blocked
+
         self.commands = []
         os.mkfifo(self.fifo)
         open(self.logfile, "w").close()
         self.start()
+
+    def operator_fields(self):
+        done = self.registration == "done"
+        operator = self.operator or (self.wallet if done else "none")
+        sig = self.operator_sig or ("ok" if done else "none")
+        return f"operator={operator} operator_sig={sig}"
 
     def run(self):
         fd = os.open(self.fifo, os.O_RDWR)
@@ -209,16 +232,16 @@ class FakeBoard(threading.Thread):
             self.write(f"CONSOLE ok cmd=unset key={words[1]}\n")
         elif line == "status" and self.mode == "node":
             wallet = self.wallet if self.registration == "done" else "none"
-            reg = int(self.registration == "done")
             self.write(f"CONSOLE ok cmd=status mode=node onion=abc.onion wallet={wallet} "
                        f"consent={int(self.consent)} bench={int(self.bench)} deferred={int(self.deferred)} "
-                       f"bond_tx=0 operator={reg} operator_sig={reg}\n")
+                       f"bond_tx={self.bond_tx} {self.operator_fields()}\n")
         elif line == "status":
             wallet = self.wallet if self.consent or self.registration == "done" else "none"
             out = (f"CONSOLE ok cmd=status mode={self.mode} onion=abc.onion wallet={wallet} "
                    f"registration={self.registration} consent={int(self.consent)} bench={int(self.bench)} "
-                   f"deferred={int(self.deferred)} bond_fails=0 finished=0 setup: bond "
-                   f"status=funding (\"waiting for funds\"){self.extra}\n")
+                   f"deferred={int(self.deferred)} bond_fails=0 finished=0 {self.operator_fields()}"
+                   + (f" blocked=\"{self.blocked}\"" if self.blocked else "")
+                   + f" setup: bond status=funding (\"waiting for funds\"){self.extra}\n")
             if self.split:
                 cut = out.index("wallet=") + 12
                 self.write(out[:cut])
@@ -284,7 +307,8 @@ def without_fund_prints_marks_sends_nothing_and_fails_loudly(tmp):
     assert "set bench 1" in board.commands and "set bond_ok 1" in board.commands
     assert f"SEND 0.0025 Sepolia ETH to {ADDRESS}" in r.out, r.out
     assert chain.sent == [] and "printed_address" in ledger(tmp)
-    assert "bench mark" in r.out.splitlines()[-1], r.out  # says what the board is left in
+    last = r.out.splitlines()[-1]
+    assert "board now:" in last and "bench=1" in last and "on the bench" in last, r.out
 
 
 def a_new_account_transfer_gets_the_gas_it_needs(tmp):
@@ -530,11 +554,14 @@ def the_ship_ready_rule_itself(tmp):
 
         def chain_view(self, _):
             return {"staked": self.staked}
-    good = {"registration": "done", "consent": "0", "bench": "0", "deferred": "0"}
+    good = {"registration": "done", "consent": "0", "bench": "0", "deferred": "0",
+            "operator": ADDRESS, "operator_sig": "ok"}
     both = [Endpoint(True), Endpoint(True)]
     assert prefund.ship_ready(good, both, ADDRESS) == []
     for key, bad in [("registration", "running"), ("registration", "failed"), ("consent", "1"),
-                     ("bench", "1"), ("deferred", "1")]:
+                     ("bench", "1"), ("deferred", "1"),
+                     ("operator", "0x" + "11" * 20), ("operator", "none"),
+                     ("operator_sig", "bad"), ("operator_sig", "none")]:
         assert prefund.ship_ready({**good, key: bad}, both, ADDRESS), (key, bad)
     assert prefund.ship_ready(good, [Endpoint(True), Endpoint(False)], ADDRESS)
     assert prefund.ship_ready(good, [Endpoint(False), Endpoint(True)], ADDRESS)
@@ -554,6 +581,206 @@ def a_bench_mark_that_will_not_clear_is_not_ready(tmp):
     board.answer = answer
     r = run(tmp, chain, board)
     assert "bench mark is still set" in r.out and r.returncode != 0, r.out
+
+
+def a_forgetful_endpoint_never_causes_a_second_transfer(tmp):
+    """The first endpoint forgets a mined transfer (balance 0, no record of the hash)."""
+    chain, board = Chain(auto_mine=True), FakeBoard(tmp)
+    run(tmp, chain, board, *FUND)
+    assert len(chain.sent) == 1
+    chain.per["a"] = {"forget": True}
+    for _ in range(3):
+        r = run(tmp, chain, board, *FUND)
+    assert len(chain.sent) == 1, r.out
+
+
+def a_pending_transfer_from_another_state_dir_is_seen_on_chain(tmp):
+    """Two key files and two state directories: the chain's pending balance stops the second."""
+    chain, board = Chain(), FakeBoard(tmp)
+    run(tmp, chain, board, *FUND)
+    assert len(chain.sent) == 1
+    other = os.path.join(tmp, "elsewhere")
+    os.makedirs(other)
+    board2 = FakeBoard(other)
+    r = run(other, chain, board2, *FUND, key=KEY2)
+    assert len(chain.sent) == 1, r.out
+
+
+def the_larger_estimate_with_its_margin_is_used(tmp):
+    chain, board = Chain(auto_mine=True), FakeBoard(tmp)
+    chain.per["a"] = {"estimate": 150_000}  # the first endpoint under-estimates
+    chain.per["b"] = {"estimate": 207_000}
+    run(tmp, chain, board, *FUND)
+    assert len(chain.sent) == 1
+    tx = check_transfer(chain.sent[0], DEFAULT)
+    assert tx["gas"] == int(207_000 * 1.2), tx
+
+
+def an_estimate_error_on_either_endpoint_sends_nothing(tmp):
+    for name in ("a", "b"):
+        sub = os.path.join(tmp, name)
+        os.makedirs(sub)
+        chain, board = Chain(), FakeBoard(sub)
+        chain.per[name] = {"estimate_error": True}
+        r = run(sub, chain, board, *FUND)
+        assert chain.sent == [] and "could not estimate" in r.out, (name, r.out)
+
+
+def an_unseen_transfer_from_another_funder_blocks(tmp):
+    chain, board = Chain(drop_broadcast=True), FakeBoard(tmp)
+    run(tmp, chain, board, *FUND)  # recorded, never landed
+    chain.drop_broadcast = False
+    r = run(tmp, chain, board, *FUND, key=KEY2)
+    assert len(chain.sent) == 1 and r.returncode != 0, r.out
+
+
+def fund_itself_refuses_a_pending_transfer(tmp):
+    """`fund()` checks again under its lock (the run's own check is earlier, without it)."""
+    sys.path.insert(0, HERE)
+    import prefund
+    chain = Chain()
+    a, b = serve_rpc(chain, "a"), serve_rpc(chain, "b")
+    keyfile = os.path.join(tmp, "key.json")
+    with open(keyfile, "w") as f:
+        json.dump({"private_key": KEY}, f)
+    os.chmod(keyfile, 0o600)
+    state = os.path.join(tmp, "state")
+    os.makedirs(state)
+    pending = "0x" + "44" * 32
+    chain.txs[pending] = {"from": FUNDER.lower(), "to": ADDRESS.lower(), "value": DEFAULT, "gas": 250000}
+    prefund.record_intent(state, {"from": FUNDER, "to": ADDRESS, "value": DEFAULT, "nonce": 7,
+                                  "hash": pending})
+    rpcs = [prefund.Rpc(f"http://127.0.0.1:{a.server_port}"),
+            prefund.Rpc(f"http://127.0.0.1:{b.server_port}")]
+    got = prefund.fund(rpcs, keyfile, ADDRESS, DEFAULT, "t", state)
+    a.shutdown()
+    b.shutdown()
+    assert got == pending and len(chain.sent) == 0
+
+
+def fund_itself_refuses_an_unseen_transfer_from_another_funder(tmp):
+    sys.path.insert(0, HERE)
+    import prefund
+    chain = Chain()
+    a, b = serve_rpc(chain, "a"), serve_rpc(chain, "b")
+    keyfile = os.path.join(tmp, "key.json")
+    with open(keyfile, "w") as f:
+        json.dump({"private_key": KEY}, f)
+    os.chmod(keyfile, 0o600)
+    state = os.path.join(tmp, "state")
+    os.makedirs(state)
+    # Never seen, FUNDER2's nonce 7 unused, and the same number as FUNDER's next nonce: only
+    # the other-funder rule stops a second transfer here.
+    prefund.record_intent(state, {"from": FUNDER2, "to": ADDRESS, "value": DEFAULT, "nonce": 7,
+                                  "hash": "0x" + "55" * 32})
+    rpcs = [prefund.Rpc(f"http://127.0.0.1:{a.server_port}"),
+            prefund.Rpc(f"http://127.0.0.1:{b.server_port}")]
+    try:
+        prefund.fund(rpcs, keyfile, ADDRESS, DEFAULT, "t", state)
+        refused = False
+    except prefund.Stop:
+        refused = True
+    a.shutdown()
+    b.shutdown()
+    assert refused and chain.sent == []
+
+
+def the_larger_balance_counts_without_any_record(tmp):
+    """No recorded transfer here (another bench machine sent it): only the balance protects,
+    and the first endpoint has forgotten it."""
+    chain, board = Chain(), FakeBoard(tmp)
+    chain.balances[ADDRESS.lower()] = DEFAULT
+    chain.per["a"] = {"forget": True}
+    r = run(tmp, chain, board, *FUND)
+    assert chain.sent == [] and "nothing to send" in r.out, r.out
+
+
+def both_endpoints_are_asked_about_each_recorded_transfer(tmp):
+    """The first endpoint has forgotten a pending transfer the second still sees, and no
+    endpoint counts it in a pending balance: only asking both about the hash protects."""
+    chain, board = Chain(), FakeBoard(tmp)
+    run(tmp, chain, board, *FUND)
+    assert len(chain.sent) == 1
+    chain.per["a"] = {"forget": True, "no_pending_balance": True}
+    chain.per["b"] = {"no_pending_balance": True}
+    r = run(tmp, chain, board, *FUND)
+    assert len(chain.sent) == 1 and "disagree" in r.out, r.out
+
+
+def a_stale_balance_is_not_trusted_before_the_block(tmp):
+    chain, board = Chain(), FakeBoard(tmp)
+    run(tmp, chain, board, *FUND)
+    chain.mine()
+    chain.lag_blocks, chain.stale_balance = 1, 0  # reads 0 until it has the block
+    threading.Timer(3.0, lambda: setattr(chain, "lag_blocks", 0)).start()
+    r = run(tmp, chain, board, *FUND)
+    assert len(chain.sent) == 1, r.out
+
+
+def an_unquoted_second_wallet_field_does_not_win(tmp):
+    chain, board = Chain(), FakeBoard(tmp, extra=" wallet=0x0000000000000000000000000000000000000001")
+    run(tmp, chain, board, *FUND)
+    assert len(chain.sent) == 1
+    check_transfer(chain.sent[0], DEFAULT)
+
+
+def the_node_check_needs_operator_signature_and_no_bond_record(tmp):
+    chain = Chain(staked=True)
+    for name, kw in [("op", {"operator": "0x" + "11" * 20}), ("sig", {"operator_sig": "bad"}),
+                     ("tx", {"bond_tx": 1})]:
+        sub = os.path.join(tmp, name)
+        os.makedirs(sub)
+        board = FakeBoard(sub, mode="node", registration="done", **kw)
+        r = run(sub, chain, board)
+        assert r.returncode != 0 and "result: ready_to_ship" not in r.out, (name, r.out)
+
+
+def the_chain_id_is_checked_on_both_endpoints(tmp):
+    chain, board = Chain(), FakeBoard(tmp)
+    chain.per["b"] = {"chain_id": 1}
+    r = run(tmp, chain, board, *FUND)
+    assert r.returncode != 0 and "not Sepolia" in r.out and chain.sent == [] and board.commands == []
+
+
+def a_board_that_defers_after_the_mark_gets_nothing(tmp):
+    chain, board = Chain(), FakeBoard(tmp)
+    original = board.answer
+
+    def answer(line):
+        original(line)
+        if line == "set bench 1":
+            board.deferred = True  # as a board past its old 12-hour bound did
+    board.answer = answer
+    r = run(tmp, chain, board, *FUND)
+    assert chain.sent == [] and "deferring" in r.out and r.returncode != 0, r.out
+
+
+def a_blocked_board_stops_the_run_with_its_reason(tmp):
+    chain, board = Chain(auto_mine=True), FakeBoard(tmp, blocked="the bond needs more gas than the board allows")
+    r = run(tmp, chain, board, *FUND, "--wait", "30")
+    assert r.returncode != 0 and "more gas than the board allows" in r.out, r.out
+
+
+def a_sent_transfer_is_not_called_nothing_sent(tmp):
+    chain, board = Chain(), FakeBoard(tmp)
+    r = run(tmp, chain, board, *FUND)
+    assert len(chain.sent) == 1 and "nothing was sent" not in r.out and "was sent" in r.out, r.out
+
+
+def an_unexpected_error_still_ends_with_the_board_state(tmp):
+    chain, board = Chain(), FakeBoard(tmp)
+    keyfile_bad = os.path.join(tmp, "bad.json")
+    with open(keyfile_bad, "w") as f:
+        f.write("{not json")
+    os.chmod(keyfile_bad, 0o600)
+    r = run(tmp, chain, board, "--fund", "--key-file", keyfile_bad)
+    assert r.returncode != 0 and "Traceback" not in r.out and "NOT READY TO SHIP" in r.out, r.out
+
+
+def endpoints_are_told_apart_by_host(tmp):
+    chain, board = Chain(), FakeBoard(tmp)
+    r = run(tmp, chain, board, *FUND, same_rpc=True)
+    assert "different hosts" in r.out and chain.sent == []
 
 
 def other_chains_are_refused(tmp):
@@ -603,7 +830,7 @@ if __name__ == "__main__":
                 try:
                     fn(tmp)
                     print(f"ok {name}")
-                except AssertionError as e:
+                except Exception as e:  # an unexpected exception is a failure too
                     failed += 1
-                    print(f"FAIL {name}: {str(e)[:800]}")
+                    print(f"FAIL {name}: {type(e).__name__}: {str(e)[:800]}")
     sys.exit(1 if failed else 0)

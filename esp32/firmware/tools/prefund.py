@@ -245,8 +245,13 @@ class Rpc:
     def chain_view(self, address):
         staked = self.address_word(SEL_IS_STAKED, address) != 0
         stake = self.address_word(SEL_STAKES, address)
+        latest = int(self.call("eth_getBalance", [address, "latest"]), 16)
+        try:  # the pending state includes transfers still in the endpoint's pool
+            pending = int(self.call("eth_getBalance", [address, "pending"]), 16)
+        except Exception:
+            pending = latest
         return {
-            "balance": int(self.call("eth_getBalance", [address, "latest"]), 16),
+            "balance": max(latest, pending),
             "staked": staked,
             "stake": stake,
             # A bond still held while isStaked says no: the operator is exiting.
@@ -347,6 +352,32 @@ def intents_to(rpc, intents, address):
     return ("mined", newest_block) if newest_block else (None, None)
 
 
+def intents_both(rpcs, intents, address):
+    """`intents_to` asked of every endpoint. They must agree; if they do not (one has forgotten
+    a transfer the other sees, one still lags), the answer is ("disagree", details) and nothing
+    is sent."""
+    answers = [intents_to(r, intents, address) for r in rpcs]
+    kinds = {a[0] for a in answers}
+    if len(kinds) == 1:
+        if answers[0][0] == "mined":
+            return "mined", max(a[1] for a in answers)
+        return answers[0]
+    return "disagree", ", ".join(f"{r.url}: {a[0] or 'nothing'}" for r, a in zip(rpcs, answers))
+
+
+def wallet_view(rpcs, address):
+    """The wallet as every endpoint sees it: the LARGEST balance (latest or pending), staked or
+    exiting if any endpoint says so. A forgetful endpoint can then only make the tool send less,
+    never more."""
+    views = [r.chain_view(address) for r in rpcs]
+    return {
+        "balance": max(v["balance"] for v in views),
+        "staked": any(v["staked"] for v in views),
+        "stake": max(v["stake"] for v in views),
+        "exiting": any(v["exiting"] for v in views),
+    }
+
+
 # ---------------------------------------------------------------------------------------------
 # Funding
 
@@ -364,6 +395,14 @@ def funder_address(args):
     """The funding wallet's address (the key is read, used for this, and dropped)."""
     from eth_account import Account
     return Account.from_key(load_key(args.key_file)).address
+
+
+def endpoint_host(url):
+    """host:port of an endpoint URL, for telling two endpoints apart."""
+    from urllib.parse import urlsplit
+    parts = urlsplit(url.strip())
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return f"{(parts.hostname or '').lower()}:{port}"
 
 
 def transfer_gas(rpcs, funder, address, value):
@@ -399,7 +438,10 @@ def fund(rpcs, key_file, address, shortfall, label, state_dir):
     try:
         latest = int(rpc.call("eth_getTransactionCount", [funder, "latest"]), 16)
         pending = int(rpc.call("eth_getTransactionCount", [funder, "pending"]), 16)
-        state, earlier = intents_to(rpc, read_intents(state_dir), address)
+        state, earlier = intents_both(rpcs, read_intents(state_dir), address)
+        if state == "disagree":
+            raise Stop(f"the endpoints disagree about earlier transfers to this address ({earlier}); "
+                       "nothing sent, run again later")
         if state == "pending":
             log(f"a transfer to this address is on its way: {earlier['hash']}; not sending another")
             return earlier["hash"]
@@ -444,14 +486,18 @@ def fund(rpcs, key_file, address, shortfall, label, state_dir):
         lock.close()
 
 
-def balance_after(rpc, address, block, timeout=60):
-    """The balance, read only once the endpoint's latest block includes `block`."""
-    deadline = time.time() + timeout
-    while block and rpc.block_number() < block:
-        if time.time() > deadline:
-            raise Stop(f"{rpc.url} is still behind block {block}, which holds a funding transfer")
-        time.sleep(2)
-    return int(rpc.call("eth_getBalance", [address, "latest"]), 16)
+def balance_after(rpcs, address, block, timeout=60):
+    """The largest balance over the endpoints, each read only once its latest block includes
+    `block` (the block holding a mined transfer)."""
+    balances = []
+    for rpc in rpcs:
+        deadline = time.time() + timeout
+        while block and rpc.block_number() < block:
+            if time.time() > deadline:
+                raise Stop(f"{rpc.url} is still behind block {block}, which holds a funding transfer")
+            time.sleep(2)
+        balances.append(int(rpc.call("eth_getBalance", [address, "latest"]), 16))
+    return max(balances)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -468,6 +514,11 @@ def ship_ready(st, rpcs, address):
         missing.append("the bench mark is still set")
     if st.get("deferred", "0") != "0":
         missing.append("registration was deferred to the bench (reg_deferred)")
+    if (st.get("operator") or "").lower() != address.lower():
+        missing.append(f"the stored operator ({st.get('operator')}) is not the board's wallet")
+    if st.get("operator_sig") != "ok":
+        missing.append(f"the operator signature does not check out for this onion "
+                       f"(operator_sig={st.get('operator_sig')})")
     for rpc in rpcs:
         try:
             if not rpc.chain_view(address)["staked"]:
@@ -478,14 +529,28 @@ def ship_ready(st, rpcs, address):
 
 
 def board_state_line(console):
-    """The board's state as the last line of a run that did not end ready to ship."""
+    """The board's state, read now, and what it means, for the last line of a run that did not
+    end ready to ship."""
     try:
         st = status(console)
     except Exception as e:
         return f"the board's state could not be read ({e})"
-    return (f"board: mode={st.get('mode')} registration={st.get('registration')} "
+    line = (f"board now: mode={st.get('mode')} registration={st.get('registration')} "
             f"consent={st.get('consent')} bench={st.get('bench')} deferred={st.get('deferred', '0')} "
             f"wallet={st.get('wallet')}")
+    if st.get("mode") == "node":
+        meaning = "it runs as a node."
+    elif st.get("deferred", "0") != "0" or st.get("registration") == "deferred":
+        meaning = "it deferred registration and will run as an unlisted node: `set bench 1`, `reboot`, run this again."
+    elif st.get("bench") == "1":
+        meaning = ("it stays in setup mode on the bench (the mark lapses by itself after 12 hours or "
+                   "10 boots). Fix the cause above and run this again, or `unset bench` and "
+                   "`unset bond_ok` before it leaves the bench.")
+    elif st.get("consent") == "1":
+        meaning = "consent is stored without the bench mark: in the field it would give up after its deadline."
+    else:
+        meaning = "nothing pending on the board."
+    return f"{line} -> {meaning}"
 
 
 def verify_node(args, console, st, rpcs):
@@ -496,7 +561,7 @@ def verify_node(args, console, st, rpcs):
     if address is None:
         raise Stop(f"the node reports no valid wallet (wallet={st.get('wallet')}); it is not "
                    "registered. To register it, send `setup` on its console and run this again")
-    registered = st.get("operator") == "1" and st.get("operator_sig") == "1" and st.get("bond_tx") == "0"
+    registered = st.get("bond_tx") == "0" and (st.get("operator") or "none") != "none"
     view = {**st, "registration": "done" if registered else "not registered"}
     missing = ship_ready(view, rpcs, address)
     result = "ready_to_ship" if not missing else "not_ready:" + "; ".join(missing)
@@ -531,6 +596,9 @@ def main():
     except Stop as e:
         result = None
         reason = str(e)
+    except Exception as e:  # an endpoint dying mid-wait, a malformed reply or key file, ...
+        result = None
+        reason = f"unexpected error: {type(e).__name__}: {e}"
     if result is not None:
         return result
     # Not ready to ship: say why, what the board is left in, and what to do.
@@ -538,10 +606,6 @@ def main():
     console = getattr(args, "_console", None)
     if console is not None:
         log("NOT READY TO SHIP. " + board_state_line(console))
-        if getattr(args, "_touched", False):
-            log("The board was given the bench mark (and consent): it stays in setup mode on the "
-                "bench. Fix the cause above and run this again, or `unset bench` and `unset bond_ok` "
-                "on its console before it leaves the bench.")
     else:
         log("NOT READY TO SHIP. Nothing was changed on the board.")
     return 1
@@ -552,8 +616,8 @@ def run(args):
         raise Stop("--fund needs --key-file")
     if args.fund:
         load_key(args.key_file)  # refuse a loosely protected key before touching the board
-    if args.rpc.rstrip("/").lower() == args.rpc2.rstrip("/").lower():
-        raise Stop("--rpc and --rpc2 must be two different endpoints")
+    if endpoint_host(args.rpc) == endpoint_host(args.rpc2):
+        raise Stop("--rpc and --rpc2 must be two different endpoints (different hosts)")
     rpcs = [Rpc(args.rpc), Rpc(args.rpc2)]
     rpc = rpcs[0]
     for r in rpcs:
@@ -599,6 +663,19 @@ def run(args):
         if st.get("consent") != "1":
             set_setting(console, "bond_ok", "1")
             log("bench mark and consent stored")
+        # Nothing is sent until the board itself says it has the mark and is not deferring:
+        # setup mode takes a console change on its next settings check.
+        settle = time.time() + 20
+        st = status(console)
+        while not (st.get("bench") == "1" and st.get("deferred", "0") == "0"
+                   and st.get("registration") != "deferred") and time.time() < settle:
+            time.sleep(1)
+            st = status(console)
+        if st.get("deferred", "0") != "0" or st.get("registration") == "deferred":
+            raise Stop("the board is deferring registration although the bench mark was just set; "
+                       "nothing sent")
+        if st.get("bench") != "1":
+            raise Stop("the board does not show the bench mark 20 s after it was set; nothing sent")
 
     deadline = time.time() + 120
     address = checked_address(st.get("wallet"))
@@ -614,7 +691,7 @@ def run(args):
         address = checked_address(st.get("wallet"))
     log(f"wallet address {address}")
 
-    view = rpc.chain_view(address)
+    view = wallet_view(rpcs, address)
     funding_tx = ""
     if view["exiting"]:
         raise Stop(f"the registry shows {address} as exiting (bond {eth(view['stake'])} held, not "
@@ -622,9 +699,12 @@ def run(args):
     if view["staked"] or registered:
         log("already staked or registered: nothing to send")
     else:
-        state, block = intents_to(rpc, read_intents(args.state_dir), address)  # block: see below
+        state, block = intents_both(rpcs, read_intents(args.state_dir), address)  # block: see below
+        if state == "disagree":
+            raise Stop(f"the endpoints disagree about earlier transfers to this address ({block}); "
+                       "nothing sent, run again later")
         if state == "mined":
-            view["balance"] = balance_after(rpc, address, block)
+            view["balance"] = max(view["balance"], balance_after(rpcs, address, block))
         log(f"chain: balance={eth(view['balance'])} staked={view['staked']}; the wallet should "
             f"hold {eth(amount)}")
         mine = state == "unseen" and args.fund and block["from"].lower() == funder_address(args).lower()
@@ -647,7 +727,7 @@ def run(args):
     funding_seen = False
     while True:
         if funding_tx and not funding_seen:
-            got = receipt_of(rpc, funding_tx)
+            got = next((g for g in (receipt_of(r, funding_tx) for r in rpcs) if g is not None), None)
             if got is not None:
                 ok, used, limit, _ = got
                 funding_seen = True
@@ -662,10 +742,15 @@ def run(args):
         if st.get("tx", "").startswith("0x"):
             bond_tx = st["tx"]
         reg = st.get("registration")
-        view = rpc.chain_view(address)
+        view = wallet_view(rpcs, address)
         log(f"registration={reg} bond={st.get('status')} balance={eth(view['balance'])} "
             f"staked={view['staked']}" + (f" tx={bond_tx}" if bond_tx else "")
+            + (f" waiting={st['waiting']}" if st.get("waiting") else "")
             + (f" why={st['why']}" if st.get("why") else ""))
+        if st.get("blocked"):
+            raise Stop(f"the board cannot register without help: {st['blocked']}")
+        if reg == "deferred" or st.get("deferred", "0") != "0":
+            raise Stop("the board deferred registration during the run")
         if reg in ("done", "failed") or time.time() >= end:
             break
         time.sleep(args.poll)
@@ -685,6 +770,8 @@ def run(args):
     elif reg == "done":
         missing = ship_ready(st, rpcs, address)
         result = "ready_to_ship" if not missing else "not_ready:" + "; ".join(missing)
+    elif funding_tx:
+        result = "funding_sent"
     else:
         result = "waiting" if args.wait else "printed_address"
     ledger_append(args.ledger, [now(), args.label, address, onion, funding_tx, bond_tx, result])
@@ -694,6 +781,7 @@ def run(args):
             "in hotspot mode.")
         return 0
     raise Stop({"waiting": "registration has not finished yet (still waiting for funds or the bond)",
+                "funding_sent": "the funding transfer was sent; registration has not finished yet",
                 "printed_address": "the address was printed; nothing was sent"}.get(result, result))
 
 
