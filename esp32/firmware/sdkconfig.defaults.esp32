@@ -1,0 +1,9 @@
+# ESP32 (ESP32-D0WD-V3 dev board: 4 MB flash, no PSRAM, CP2102 USB bridge on UART0).
+# Read by esp-idf-sys after `sdkconfig.defaults` when the target is xtensa-esp32-espidf.
+
+# The module has 4 MB of flash (IDF default is 2 MB, which would reject our partition table).
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
+# Console on UART0 @ 115200 (the IDF default, stated so nobody moves it by accident).
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200

@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Set up your ShadeNet device</title>
+<style>
+[hidden]{display:none!important}
+:root{color-scheme:light}
+body{margin:0;font:100%/1.45 -apple-system,system-ui,sans-serif;color:#1b1b1b;background:#f4f3ef;overflow-wrap:break-word}
+main{max-width:34rem;margin:0 auto;padding:1rem}
+h1{font-size:1.35rem;margin:.3rem 0 1rem}
+h2{font-size:1.1rem;margin:0 0 .5rem}
+section{background:#fff;border-radius:10px;padding:1rem;margin:0 0 1rem;box-shadow:0 1px 2px #0002}
+.callout{border:2px solid #c78a00;background:#fff8e5}
+.err{color:#b3261e;font-weight:600}
+.ok{color:#1d6b2f;font-weight:600}
+.warn{border-left:4px solid #c78a00;padding:.4rem .6rem;background:#fff8e5}
+.small{font-size:.9rem;color:#555}
+.detail{font-size:.85rem;color:#555}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+label{display:block;margin:.6rem 0 .2rem;font-weight:600}
+input[type=text],input[type=password]{box-sizing:border-box;width:100%;min-width:0;font-size:1rem;padding:.6rem;border:1px solid #767676;border-radius:6px}
+.pw{display:flex;flex-wrap:wrap;gap:.4rem}.pw input{flex:1 1 9rem}.pw button{margin:0}
+button{font-size:1rem;padding:.65rem 1rem;border-radius:6px;border:0;background:#1d4f91;color:#fff;margin:.4rem 0;max-width:100%}
+button.alt{background:#e4e4e4;color:#1b1b1b}
+button:disabled{opacity:.5}
+button.link,button.link:hover,button.link:active{background:none;color:inherit;box-shadow:none;transform:none;border:0;padding:.3rem 0;text-decoration:underline}
+:focus-visible{outline:3px solid #c78a00;outline-offset:2px}
+.wide{width:100%}
+#nets{display:grid;gap:.4rem}
+#nets.reserve{min-height:13rem}
+#nets button{display:flex;flex-direction:column;align-items:flex-start;gap:.1rem;width:100%;margin:0;text-align:left;background:#eef2f8;color:#1b1b1b}
+#nets button b{max-width:100%;overflow-wrap:anywhere}
+#nets button span{color:#555;font-size:.9rem}
+ol.steps{display:flex;gap:.4rem;padding:0;list-style:none;margin:0 0 1rem}
+.steps li{flex:1;text-align:center;padding:.35rem;border-radius:6px;background:#e4e4e4;font-size:.9rem}
+.steps li.on{background:#1d4f91;color:#fff}
+.steps li.done{background:#cfe3d4}
+/* Decentral Park (decentralpark-ui-kit theme.css colours; the kit's own font fallback stack,
+   no font files). Contrast (WCAG): ink #14211a on paper #f0fdf4 15.9, on white 16.6; white on
+   green-1 #15803d 5.0; ink on paper-1 #dcfce7 15.2; grey-2 #595959 on white 7.0; red #df0b00
+   on white 5.0, on paper 4.8; green-2 #166534 on paper-1 6.5, on paper 6.8; focus sky-1
+   #0369a1 on white 5.9. The kit's core green #16a34a is 3.3 with white text, so buttons use
+   its darker green-1. Light only: the kit defines no dark palette. */
+body{font-family:ui-sans-serif,system-ui,sans-serif;color:#14211a;background:#f0fdf4}
+h1,h2,.brand-name{font-family:ui-sans-serif,system-ui,sans-serif;font-weight:700;letter-spacing:-.01em}
+.brand{display:flex;align-items:center;gap:.6rem;margin:.2rem 0 .6rem}
+.brand img{width:44px;height:44px;margin:0}
+.brand-name{font-size:1.15rem;color:#166534;text-transform:uppercase}
+section{border-radius:0;border:1px solid #bbf7d0;box-shadow:none}
+.callout{border:2px solid #15803d;background:#dcfce7}
+.err{color:#df0b00}
+.ok{color:#166534}
+.small,#nets button span{color:#595959}
+input[type=text],input[type=password]{border:1px solid #595959;border-radius:0;background:#fff;color:#14211a}
+button{border-radius:0;background:#15803d;color:#fff;box-shadow:3px 3px 0 #595959;transform:translate(-1px,-1px);transition:transform .1s,box-shadow .1s}
+button:active{transform:translate(1px,1px);box-shadow:1px 1px 0 #595959}
+button:hover{background:#166534}
+button.alt{background:#dcfce7;color:#14211a}
+button.alt:hover{background:#bbf7d0}
+#nets button{background:#f0fdf4;color:#14211a;box-shadow:none;transform:none;border:1px solid #bbf7d0}
+#nets button:hover{background:#dcfce7}
+:focus-visible{outline:3px solid #0369a1;outline-offset:2px}
+.steps li{border-radius:0;background:#dcfce7;color:#14211a}
+.steps li.on{background:#15803d;color:#fff}
+.steps li.done{background:#bbf7d0;color:#14211a}
+.brand-foot{max-width:34rem;margin:0 auto;padding:0 1rem 1.5rem;font-size:.85rem;color:#595959}
+</style>
+</head>
+<body>
+<main>
+<header class="brand"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAHAAAABwCAMAAADxPgR5AAAAYFBMVEUAAABCky0CeTsHeyNapGEZmVgVg0kAamoA/wANfUIAAAAAAABKmjVPnTsQgkb19fUKfUAHgDoPfkR0dABUqAl/f38Fez+d4JkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4i7jvAAAAGHRSTlMA/fcDEBdiAgGi/lmjYpICz/5zAgcCWQZAc+4OAAAERklEQVR42u2bf5ubIAyA0QTEO6y21vb7f9MFf1Q9W0nQ2u3ZZX/s1hVfEwgJIaeUSDKlT+lETpo+eqcQMJ3JG4Aa+EDQ23Hzf1qFeZ5fjLndjLnQj0gfrQ2Q40pz4n//ZMotSG8sszRbBg/JFuauTD9QLhZIOz9N51wBZwCo/Oy/T1qCjbKmqbqFYZhvOAzwWmq5eoPDGRSM65HknmIlzYjLpJPOt8pDsFPvhELj6HGoZJzFyk9/rhVvucyXjtJ5O5OCqcja5UlWiVltNP2tXS9lJnnNnKwDkdskeaeucqlxUG7N6QsjRu0zr18HbfzgSLmqA6UsCjwQh8olSeLQ2mN4FBMTL66GrY8CpoJFB+SuY9j8Wh0wWUR7maFoP+PtuFfrkoFY80LIs+nWPnzmyFJ/ABYMawHmPoTrJa+NKwwg9GuGDazaffkHEUAzs8xhyXihsMLNZDXAj4/z9j1AwiMNr1eAJmQRb7t8roruPwzyaosjj3y/W0UYCj2tMrPUr2QatH4smB7pXHCT641awlJrYOQCyVIcKpaKMHlMt0KtVMHk4ZC4mgN0z7dzBddXjEW40v8XT3m0y9XhdTMFMF1QYfJCUDXrztjO4myJripofUii5VG8Aga2AFCXifdn6pSe07WdGF+rNu4BgY2aEKfBCyyl9WbdJVyAV6yblB5uKDNmBhdb38O8WhabMm3XsiUXNGg4o7I646dnQWChds2p4H408aXDTx3R7psYYhDY7JwcHquhqsEF5hD21a9Zt6lTu1sU133DIXuZZhnLIRuLoUncD/YjOdy4bLTWKDhQbNpQkWA+3WAdx68hxwhuN9CxljljpCeS3Ov1EOVzKcVK1xp1dWFewknePPASBDJmMHyc6vIMxcrwgQlM1ootXe7GA3ImsJOSA7yFC3ilYwJXNlWtbnwgQ0Vsk0jHAZo9Fo3rvhfMv/cDNqHUfQSG3YK2yWRbKjxzi/wo4LjTZEHePTyHEDyYtkDW5m3DhwvH2D1aFjM8UcCfueI5PUvOpJPwFJm5pV9f6XjQTxw/i+JGfaA/bmLAr69vVRSFryrc1V3xwr0gxegOeYj06Dv9pb49cPIyb6/XeiD2d2zvq9PaNlGytlFzDY+QX+B/D1wtKuwDFBQV9teQURjaCpwVhvrSl+xiRwak8DYpfXXFvYvs0CwDDvXLITiV3PJlNLAtXypJgXYTcAFgl6DjgIsStKDIHgVcFtn51wgxwCfXCN5NhCoKgIOCOuoqSA58ehUkuOySAl9cdvXeX+HOJbPBBc2zC0T+haUM+PzC0ieByqi3yPMr2Y8I/FOP/ZW/T7JjB+PWFiXpgLza1oSlRNE1Ky/b28yMpM2s7Z/Y1kh3rlDytnp7qyBGNkMqWTMkRjZDju2elWTogItp9xwbWglpRVaJaWj9QMvu0J9ayZqSU7Npkzq47foDjeUfaJ3/wC8H7PzrD38AaiMoeMHNUOEAAAAASUVORK5CYII=" width="44" height="44" alt=""><span class="brand-name">Decentral Park</span></header>
+<h1>Connect your ShadeNet device to Wi-Fi</h1>
+<p id="live" class="sr" aria-live="polite"></p>
+<p id="lost" class="warn" hidden></p>
+<p id="loading">Loading…</p>
+
+<div id="app" hidden>
+<ol class="steps"><li id="s-wifi">1. Wi-Fi</li><li id="s-done">2. Done</li></ol>
+
+<section id="fault" hidden>
+<p id="fault-text" class="err"></p>
+<p id="fault-detail" class="detail"></p>
+</section>
+
+<section id="done" class="callout" hidden>
+<h2 id="done-head" tabindex="-1">All set</h2>
+<p id="done-text" class="ok"></p>
+<p id="done-later" class="small"></p>
+<p id="done-gone" class="small" hidden></p>
+</section>
+
+<section id="wifi">
+<h2>Wi-Fi</h2>
+<p id="wifi-status" tabindex="-1"></p>
+<p id="joining-note" class="small" hidden></p>
+<p id="reg" hidden></p>
+<p id="net" class="err" hidden></p>
+<button id="keep" class="alt" type="button" hidden>Keep this network anyway</button>
+<p id="wifi-fail" class="err" hidden></p>
+<button id="retry-trim" class="alt" type="button" hidden>Try again without the spaces</button>
+<p id="wifi-save" class="err" hidden></p>
+<p id="settings-err" class="detail" hidden></p>
+<div id="stay-box" hidden>
+<button id="stay" class="wide" type="button"></button>
+<p id="stay-note" class="small"></p>
+</div>
+<div id="wifi-form">
+<p id="scan-status" class="small"></p>
+<div id="nets"></div>
+<button id="rescan" class="alt" type="button">Look for networks again</button>
+<form id="join" novalidate>
+<label for="ssid">Network name</label>
+<input id="ssid" type="text" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false">
+<p id="suggest" class="small" hidden></p>
+<button id="use-listed" class="alt" type="button" hidden></button>
+<label for="pass">Password</label>
+<div class="pw"><input id="pass" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"><button type="button" class="alt" id="show">Show</button></div>
+<p class="small">No password on your Wi-Fi? Leave this empty. If your Wi-Fi is not listed, look for one with “2.4” or “2G” in its name.</p>
+<p id="join-err" class="err" hidden></p>
+<button id="connect" class="wide" type="submit">Connect</button>
+<button id="cancel" class="alt wide" type="button" hidden>Cancel</button>
+<p id="before" class="small"></p>
+</form>
+</div>
+<button id="change" class="link" type="button" hidden>Wrong network? Change it</button>
+</section>
+</div>
+</main>
+<footer class="brand-foot">Decentral Park</footer>
+<script>
+"use strict";
+var $=function(id){return document.getElementById(id)};
+var st=null,netsKey="",changing=false,editing=false,pending=null,joinT0=0,
+    fail=null,dismissed="",lastPass="",lastSsid="",suggestFor="",suggestTo="",liveKey="",gone=false;
+function show(id,on){$(id).hidden=!on}
+function text(id,t){$(id).textContent=t||""}
+function say(id,t){text(id,t);show(id,!!t)}
+function q(s){return "“"+s+"”"}
+function hs(){return q(st&&st.hotspot?st.hotspot:"ShadeNode")}
+function who(){return "whoever gave you this device"+(st&&st.contact?" ("+st.contact+")":"")}
+function live(k,t){if(k!=liveKey){liveKey=k;text("live",t)}}
+function api(path,body,ms){
+  var o={cache:"no-store",credentials:"same-origin",headers:{"X-Shade-Setup":"1"}};
+  if(body!==undefined){o.method="POST";o.headers["Content-Type"]="application/json";o.body=JSON.stringify(body)}
+  return new Promise(function(ok,no){
+    var t=setTimeout(function(){no(new Error("timeout"))},ms||8000);
+    fetch(path,o).then(function(r){return r.json().catch(function(){return{}}).then(function(j){j._status=r.status;return j})})
+      .then(function(j){clearTimeout(t);ok(j)},function(e){clearTimeout(t);no(e)});
+  });
+}
+function poll(){
+  api("/api/state",undefined,3500).then(function(j){
+    show("lost",false);show("loading",false);gone=false;
+    st=j;render(j);
+  }).catch(function(){
+    show("loading",false);
+    if(st&&(st.finished||st.restarting)){
+      // The expected end: the device restarted. Nothing alarming, one calm line.
+      gone=true;show("lost",false);say("done-gone","The device has restarted and is working. You can close this page.");
+      live("gone","The device has restarted. You can close this page.");
+    }else if(st&&st.wifi&&st.wifi.status=="joining"||pending){
+      say("lost","Lost contact with the device. That is normal while it joins your Wi-Fi: see the note below.");
+      live("lost-j","Lost contact with the device while it joins.");
+    }else{
+      say("lost","Lost contact with the device. If your phone left "+hs()+", join it again. Trying again every few seconds.");
+      live("lost","Lost contact with the device.");
+    }
+  }).then(function(){setTimeout(poll,gone?4000:1500)});
+}
+function poll1(){api("/api/state",undefined,3500).then(function(j){st=j;render(j)}).catch(function(){})}
+function signal(n){return (n.rssi>-60?"strong":n.rssi>-72?"good":"weak")+" signal · "+(n.secure?"needs password":"no password")}
+function listed(name){var n=st&&st.scan?st.scan.networks:[];for(var i=0;i<n.length;i++)if(n[i].ssid==name)return n[i];return null}
+function connecting(name){var s=joinT0?Math.round((Date.now()-joinT0)/1000):0;return "Connecting to "+q(name)+"…"+(s>=2?" "+s+" s":"")}
+function render(s){
+  show("app",true);
+  var w=s.wifi,r=s.registration||{},conn=w.status=="connected",fin=s.finished||s.restarting;
+  var jn=w.status=="joining"||!!pending,name=pending||w.ssid||"";
+  if(jn&&!joinT0)joinT0=Date.now();if(!jn)joinT0=0;
+  $("s-wifi").className=fin?"done":"on";$("s-done").className=fin?"on":"";
+  // A fault: a plain sentence for the reader, the bench's text small underneath.
+  show("fault",!!s.fault);
+  if(s.fault){text("fault-text","Something in this device needs fixing by "+who()+". Please tell them. It is not your fault.");text("fault-detail","Details for them: "+s.fault);live("fault","This device needs fixing.")}
+  say("settings-err",s.settings_error?"The device is retrying a step by itself ("+s.settings_error+")":"");
+  // Finished
+  var wasDone=!$("done").hidden;show("done",fin);
+  if(fin){
+    text("done-text","Your device is on "+q(w.ssid||w.saved||"")+" and working. Leave it plugged in.");
+    text("done-later",(s.internet=="kept"?"It could not reach the internet when it checked; it keeps trying by itself. ":"")+"To change its Wi-Fi later, hold the small button marked BOOT or PRG for about 5 seconds, then scan the sticker again. You can close this page.");
+    live("done","All set. Your device is on "+(w.ssid||w.saved||"")+".");
+    if(!wasDone&&$("wifi").contains(document.activeElement))$("done-head").focus();
+  }
+  show("wifi",!fin&&!s.fault);
+  if(fin||s.fault)return;
+  // Wi-Fi
+  var moving=s.set_up&&!jn&&w.saved&&s.internet==null,off=conn&&s.internet=="unreachable",t;
+  if(jn)t=connecting(name);
+  else if(moving)t="This device is set up and on "+q(w.saved)+". To move it to another network, choose one below.";
+  else if(w.status=="reconnecting")t="Going back to "+q(w.ssid)+"…";
+  else if(conn&&s.internet=="checking")t="Connected to "+q(w.ssid)+". Checking that it reaches the internet…";
+  else if(conn)t="Connected to "+q(w.ssid)+".";
+  else t="Choose the Wi-Fi network for this device.";
+  text("wifi-status",t);
+  if(jn)live("j"+name,"Connecting to "+name+".");else if(conn)live("c"+w.ssid,"Connected to "+w.ssid+".");
+  var warn="This page may close by itself. That is normal. Wait a minute, then look at your phone's Wi-Fi settings: if "+hs()+" is gone, you are done. If it is still there, scan the sticker again.";
+  say("joining-note",jn?warn:"");
+  var rt="";
+  if(r.status=="failed"&&!conn)rt="You can still set up this device: choose Wi-Fi below. One step it does by itself did not finish; please tell "+who()+".";
+  else if(r.status=="failed")rt="One step the device does by itself did not finish. It is not your fault, and the device still works on your Wi-Fi. Please tell "+who()+".";
+  else if(conn&&!moving&&!off&&s.internet!="checking")rt=r.status=="running"?"Your device is finishing getting ready by itself. Leave it plugged in; it can take up to an hour. You can close this page.":"Saving the settings…";
+  say("reg",jn?"":rt);
+  say("net",off?"The device joined "+q(w.ssid)+", but this network does not seem to reach the internet, which the device needs. It keeps checking every 30 seconds. Choose another network below, or keep this one if you know it works.":"");
+  show("keep",off);
+  // A failed join stays on screen until the reader does something.
+  if(w.failure){var k=w.failure.ssid+"|"+w.failure.reason;if(k!=dismissed){
+    var sp=w.failure.ssid==lastSsid&&lastPass&&lastPass!=lastPass.trim();
+    fail={text:"Could not connect to "+q(w.failure.ssid)+". "+w.failure.reason+(sp?" Your password starts or ends with a space. If the space is not part of it, try again without it.":""),trim:sp,key:k};}}
+  if(fail){say("wifi-fail",fail.text);show("retry-trim",fail.trim&&!jn);live("f"+fail.key,fail.text)}else{say("wifi-fail","");show("retry-trim",false)}
+  say("wifi-save",w.save_error);
+  // The stay button for a set-up board brought back to move it.
+  show("stay-box",moving&&!changing);
+  if(moving){text("stay","Keep "+q(w.saved)+" and finish");text("stay-note","If you close this page instead, the device stays on "+q(w.saved)+" and goes back to work by itself in about 15 minutes.")}
+  // The form: never hidden or rebuilt while the reader may be typing.
+  var want=!jn&&(moving||off||!conn&&w.status!="reconnecting")||changing;
+  var keep=!jn&&editing&&!$("wifi-form").hidden;
+  var form=want||keep,had=!$("wifi-form").hidden,focusIn=$("wifi-form").contains(document.activeElement);
+  show("wifi-form",form);
+  if(had&&!form&&focusIn)$("wifi-status").focus();
+  show("cancel",changing);show("change",!form&&!jn&&(conn||w.status=="reconnecting"));
+  $("connect").disabled=!!pending||jn;
+  text("before",warn);show("before",form&&!jn);
+  var nets=s.scan.networks;
+  text("scan-status",s.scan.running&&!nets.length?"Looking for networks…":s.scan.error?"The search for networks failed: "+s.scan.error:nets.length?"Networks your device can see (tap one):":"Your device sees no networks. Type the name below.");
+  $("nets").className=s.scan.running&&!nets.length?"reserve":"";
+  var k2=JSON.stringify(nets);
+  if(k2!=netsKey){netsKey=k2;var box=$("nets");box.textContent="";
+    nets.forEach(function(n){
+      var b=document.createElement("button");b.type="button";
+      var a=document.createElement("b");a.textContent=n.ssid;
+      var p=document.createElement("span");p.textContent=signal(n);
+      b.appendChild(a);b.appendChild(p);
+      b.onclick=function(){act();$("ssid").value=n.ssid;$("pass").value="";editing=true;if(n.secure)$("pass").focus()};
+      box.appendChild(b)});
+  }
+}
+// The reader did something: an old failure message goes.
+function act(){if(fail){dismissed=fail.key;fail=null}say("join-err","");say("suggest","");show("use-listed",false);if(st)render(st)}
+setInterval(function(){if(joinT0&&st&&!$("wifi").hidden)text("wifi-status",connecting(pending||st.wifi.ssid||""))},1000);
+$("show").addEventListener("pointerdown",function(e){e.preventDefault()});
+$("show").onclick=function(){var i=$("pass"),h=i.type=="password";i.type=h?"text":"password";this.textContent=h?"Hide":"Show";i.focus()};
+["ssid","pass"].forEach(function(id){$(id).addEventListener("input",function(){editing=true;say("join-err","");if(id=="ssid"){say("suggest","");show("use-listed",false);suggestFor=""}})});
+function post(path,body,err){return api(path,body||{}).then(function(j){if(j.error&&err)say(err,j.error);poll1();return j}).catch(function(){if(err)say(err,"Could not reach the device. Check that your phone is still on "+hs()+", then try again.")})}
+$("rescan").onclick=function(){post("/api/scan")};
+$("keep").onclick=function(){post("/api/keep",{},"net")};
+$("stay").onclick=function(){this.disabled=true;post("/api/stay",{},"wifi-fail").then(function(){$("stay").disabled=false})};
+$("change").onclick=function(){changing=true;act();$("ssid").focus()};
+$("cancel").onclick=function(){changing=false;editing=false;act();$("wifi-status").focus()};
+$("use-listed").onclick=function(){$("ssid").value=suggestTo;say("suggest","");show("use-listed",false);$("pass").focus()};
+$("retry-trim").onclick=function(){$("ssid").value=lastSsid;$("pass").value=lastPass.trim();submit()};
+function submit(){
+  if(pending)return;
+  var ssid=$("ssid").value.trim(),pass=$("pass").value,n;
+  act();
+  if(!ssid)return say("join-err","Choose a network or type its name.");
+  if(!listed(ssid)){var norm=function(x){return x.replace(/\s+/g,"").toLowerCase()},nets=st?st.scan.networks:[];
+    for(var i=0;i<nets.length;i++)if(norm(nets[i].ssid)==norm(ssid)&&suggestFor!=ssid){
+      suggestFor=ssid;suggestTo=nets[i].ssid;
+      say("suggest","Did you mean "+q(suggestTo)+"? That one is in the list. Tap Connect again to use what you typed.");
+      text("use-listed","Use "+q(suggestTo));show("use-listed",true);return}}
+  if(new TextEncoder().encode(ssid).length>32)return say("join-err","A network name is at most 32 letters. Check the name.");
+  n=listed(ssid);
+  if(n&&n.secure&&!pass)return say("join-err",q(ssid)+" needs a password. Type it above.");
+  if(pass){var bad=/[^\x20-\x7e]/.exec(pass);
+    if(bad)return say("join-err","The password has a character this device cannot use ("+q(bad[0])+"). Wi-Fi passwords here are plain letters, digits, spaces and symbols.");
+    if(pass.length<8)return say("join-err","This password is "+pass.length+" characters. Wi-Fi passwords have at least 8.");
+    if(pass.length>63)return say("join-err","This password is "+pass.length+" characters. Wi-Fi passwords have at most 63; check that nothing extra was pasted.")}
+  pending=ssid;lastSsid=ssid;lastPass=pass;editing=false;changing=false;
+  if(st)render(st);
+  api("/api/wifi",{ssid:ssid,password:pass}).then(function(j){
+    if(j.ok){$("pass").value="";dismissed="";
+      api("/api/state",undefined,3500).then(function(j2){pending=null;st=j2;render(j2)}).catch(function(){pending=null});return}
+    pending=null;say("join-err",j.error||"That did not work. Try again.");if(st)render(st);
+  }).catch(function(){pending=null;say("join-err","Could not reach the device. Check that your phone is still on "+hs()+", then tap Connect again.");if(st)render(st)});
+}
+$("join").onsubmit=function(e){e.preventDefault();submit()};
+poll();
+</script>
+</body>
+</html>

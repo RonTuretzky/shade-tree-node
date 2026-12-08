@@ -6,22 +6,23 @@
 //! - the radio in AP+STA mode: the WPA2 hotspot at 10.231.83.1/24, whose DHCP server hands
 //!   out the board as DNS server, and the station that scans and joins (three association
 //!   attempts per join, failure reasons in the page's terms) while the hotspot stays up;
-//! - two HTTP listeners on port 80, one per interface: each socket is bound to its
-//!   interface's address and, with `SO_BINDTODEVICE`, to that interface itself, so lwIP only
-//!   hands it packets that arrived on that interface (lwIP otherwise accepts a packet for any
-//!   of the board's addresses on any interface). One request at a time per listener, a 2 s
-//!   read timeout and a 5 s deadline per request;
+//! - one HTTP listener on port 80, on the hotspot only: the socket is bound to the hotspot's
+//!   address and, with `SO_BINDTODEVICE`, to that interface itself, so lwIP only hands it
+//!   packets that arrived on the hotspot (lwIP otherwise accepts a packet for any of the
+//!   board's addresses on any interface). One request at a time, a 2 s read timeout and a 5 s
+//!   deadline per request. The page is not served on the home network at all (no listener
+//!   there, no mDNS name): a recipient's whole setup happens in the captive-portal sheet, and
+//!   the bench uses the serial console. The core's login and session code, which only the
+//!   home-network side used, is unreachable on the device;
 //! - DNS on UDP 53 of the hotspot interface only, every name answered with the board
 //!   (`shadenode_setup::dns`), which is what makes phones raise the captive-portal sheet;
-//! - mDNS on UDP 5353 of the station interface only (`shadenode_setup::mdns`), so
-//!   `shadenode-xxxx.local` works on the home network;
 //! - the worker, which calls `Setup::poll` on the main task (its 32 KB stack is the 32 KB the
 //!   contract asks for, and costs no extra heap).
 //!
 //! Nothing of the node runs: no Tor, no proof checks. Setup mode ends with a restart.
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,7 +45,8 @@ use shadenode::chain::Http;
 use shadenode_setup::device::Phase;
 use shadenode_setup::platform::MAX_VALUE_BYTES;
 use shadenode_setup::{
-    dns, mdns, read_request, Config, JoinStatus, Method, Network, Platform, Setup, SetupReason, Via,
+    dns, read_request, Config, JoinFailure, JoinStatus, Method, Network, Platform, Setup,
+    SetupReason, Via,
 };
 
 use crate::{mode, platform};
@@ -53,14 +55,8 @@ use crate::{mode, platform};
 const HTTP_STACK: usize = 8 * 1024;
 /// DNS: one datagram at a time, buffers on the heap, no logging.
 const UDP_STACK: usize = 3 * 1024;
-/// mDNS also logs and sets up its socket when the station's address changes. Setup mode is
-/// not short of memory.
-const MDNS_STACK_SIZE: usize = 6 * 1024;
 /// How long the access point and both interfaces may take to come up.
 const INTERFACES_WAIT: Duration = Duration::from_secs(10);
-/// Consecutive failures to bind the home-network listener (one try per 500 ms) after which
-/// setup mode gives up, so a set-up board goes back to node mode instead of sitting deaf.
-const LAN_BIND_TRIES: u32 = 20;
 /// Per connection: no read waits longer, and the whole request must arrive within this.
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
@@ -75,18 +71,26 @@ const HOTSPOT_CLIENTS: u16 = 4;
 
 // Never-touched stack bytes of each thread, lowest seen, for the status line.
 static HTTP_AP_STACK: AtomicUsize = AtomicUsize::new(usize::MAX);
-static HTTP_LAN_STACK: AtomicUsize = AtomicUsize::new(usize::MAX);
 static DNS_STACK: AtomicUsize = AtomicUsize::new(usize::MAX);
-static MDNS_STACK: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 // Set by the Wi-Fi event handler (which only stores), read by the worker.
 static AP_STARTED: AtomicBool = AtomicBool::new(false);
 /// The reason the station lost its network, plus one (0: nothing new).
 static LOST_REASON: AtomicU32 = AtomicU32::new(0);
 static CLIENTS_JOINED: AtomicU32 = AtomicU32::new(0);
+/// Station disconnect events so far, and the last one's reason plus one (logged by the worker).
+static ATTEMPTS_ENDED: AtomicU32 = AtomicU32::new(0);
+static ATTEMPT_REASON: AtomicU32 = AtomicU32::new(0);
 static CLIENTS_LEFT: AtomicU32 = AtomicU32::new(0);
-/// The home-network listener could not be bound [`LAN_BIND_TRIES`] times in a row.
-static LAN_DEAF: AtomicBool = AtomicBool::new(false);
+
+/// The running setup, for the console's `status` command (set once setup mode serves).
+static RUNNING: std::sync::OnceLock<Arc<Setup<Board>>> = std::sync::OnceLock::new();
+
+/// One line on the wallet and registration, for the console: the wallet's ADDRESS (public),
+/// never its key. `None` outside setup mode or before it serves.
+pub fn status_line() -> Option<String> {
+    RUNNING.get().map(|setup| setup.status_line())
+}
 
 fn note_stack(slot: &AtomicUsize) {
     slot.fetch_min(platform::stack_high_water(), Ordering::Relaxed);
@@ -116,6 +120,9 @@ struct Inner {
     http: Arc<dyn Http>,
     /// The current join's failure has been logged.
     failure_logged: AtomicBool,
+    /// From the last scan: each network name with the channel of its strongest access point,
+    /// so a join can start its (fast) scan there.
+    channels: Mutex<Vec<(String, u8)>>,
 }
 
 // SAFETY: `sta_netif` is only passed to ESP-IDF's netif getters, which take their own lock;
@@ -150,7 +157,10 @@ impl Platform for Board {
     fn scan(&self) -> Result<Vec<Network>, String> {
         let watch = platform::HeapDipWatch::start();
         let started = Instant::now();
-        let found = scan_now();
+        let found = scan_now().map(|(networks, channels)| {
+            *self.0.channels.lock().unwrap_or_else(|e| e.into_inner()) = channels;
+            networks
+        });
         println!(
             "SETUP scan ms={} found={} heap_free={} heap_low={}",
             started.elapsed().as_millis(),
@@ -184,8 +194,22 @@ impl Platform for Board {
             } else {
                 sys::wifi_auth_mode_t_WIFI_AUTH_WPA2_PSK
             };
-            sta.scan_method = sys::wifi_scan_method_t_WIFI_ALL_CHANNEL_SCAN;
-            sta.sort_method = sys::wifi_sort_method_t_WIFI_CONNECT_AP_BY_SIGNAL;
+            // One access point per attempt. With an all-channel scan the driver tries every
+            // access point of the name before it raises one disconnect event (ESP-IDF
+            // wifi.rst, WIFI_EVENT_STA_DISCONNECTED), so on a network of several access points
+            // three "attempts" were up to a dozen handshakes and outlasted the page's 45 s,
+            // and a wrong password read as no answer (seen on a two-AP mesh, 2026-12-07). A
+            // fast scan stops at the first match; starting on the channel where the last scan
+            // saw the name strongest makes that its best access point in the usual case.
+            sta.scan_method = sys::wifi_scan_method_t_WIFI_FAST_SCAN;
+            sta.channel = self
+                .0
+                .channels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .find(|c| c.0 == ssid)
+                .map_or(0, |c| c.1);
             sta.pmf_cfg.capable = true;
         }
         *self.lock_phase() = Phase::joining();
@@ -211,7 +235,15 @@ impl Platform for Board {
         phase.check(self.sta_ip_info().is_some(), self.now());
         if let Phase::Failed(failure) = &*phase {
             if !self.0.failure_logged.swap(true, Ordering::Relaxed) {
-                println!("SETUP wifi=join_failed failure={failure:?}");
+                let words = match failure {
+                    JoinFailure::WrongPassword => {
+                        "the network did not accept the password (3 attempts)"
+                    }
+                    JoinFailure::NotFound => "no network with that name answered (2.4 GHz only)",
+                    JoinFailure::NoAddress => "joined but got no address from DHCP within 20 s",
+                    JoinFailure::Other(_) => "other",
+                };
+                println!("SETUP wifi=join_failed failure={failure:?} msg=\"{words}\"");
             }
         }
         match &*phase {
@@ -297,7 +329,9 @@ impl Platform for Board {
 }
 
 /// One blocking scan of all channels (the hotspot stays up; its clients may see a gap).
-fn scan_now() -> Result<Vec<Network>, String> {
+/// Also returns each name with the channel of its strongest access point.
+#[allow(clippy::type_complexity)]
+fn scan_now() -> Result<(Vec<Network>, Vec<(String, u8)>), String> {
     // SAFETY: a zeroed scan config means all channels, active scan, default dwell times;
     // the record buffer has room for the count passed.
     unsafe {
@@ -315,18 +349,34 @@ fn scan_now() -> Result<Vec<Network>, String> {
         sys::esp_wifi_clear_ap_list();
         read.map_err(|e| e.to_string())?;
         records.truncate(take as usize);
-        Ok(records
+        let mut channels: Vec<(String, u8, i8)> = Vec::new();
+        let networks = records
             .iter()
             .filter_map(|r| {
                 let end = r.ssid.iter().position(|b| *b == 0).unwrap_or(r.ssid.len());
                 let ssid = std::str::from_utf8(&r.ssid[..end]).ok()?;
-                (!ssid.is_empty()).then(|| Network {
+                if ssid.is_empty() {
+                    return None;
+                }
+                match channels.iter_mut().find(|c| c.0 == ssid) {
+                    Some(c) if c.2 >= r.rssi => {}
+                    Some(c) => (c.1, c.2) = (r.primary, r.rssi),
+                    None => channels.push((ssid.to_string(), r.primary, r.rssi)),
+                }
+                Some(Network {
                     ssid: ssid.to_string(),
                     rssi: r.rssi,
                     secure: r.authmode != sys::wifi_auth_mode_t_WIFI_AUTH_OPEN,
                 })
             })
-            .collect())
+            .collect();
+        Ok((
+            networks,
+            channels
+                .into_iter()
+                .map(|(name, ch, _)| (name, ch))
+                .collect(),
+        ))
     }
 }
 
@@ -482,6 +532,7 @@ fn serve_connection(setup: &Setup<Board>, mut stream: TcpStream, peer: SocketAdd
         Ok(request) => {
             let head_only = request.method == Method::Head;
             let response = setup.handle(&request);
+            log_request(via, &request.path, response.status);
             let _ = response.write_to(&mut stream, head_only);
             return;
         }
@@ -490,7 +541,44 @@ fn serve_connection(setup: &Setup<Board>, mut stream: TcpStream, peer: SocketAdd
             None => return,
         },
     };
+    log_request(via, "(unreadable)", response.status);
     let _ = response.write_to(&mut stream, false);
+}
+
+/// Per side: when `/api/state` was last logged, and how many polls since (the page asks for
+/// the state every 2 s; one line per side every 30 s is enough to see it is in use).
+static STATE_POLLS: [Mutex<(Option<Instant>, u32)>; 2] =
+    [Mutex::new((None, 0)), Mutex::new((None, 0))];
+const STATE_POLL_LOG_EVERY: Duration = Duration::from_secs(30);
+
+/// One line per page request: the side it came over, its path and the answer's status. The
+/// path comes from the client: only printable ASCII is kept, and at most 48 bytes of it.
+fn log_request(via: Via, path: &str, status: u16) {
+    let side = match via {
+        Via::Hotspot => "hotspot",
+        Via::Lan => "lan",
+    };
+    if path == "/api/state" {
+        let mut slot = STATE_POLLS[via as usize]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        slot.1 += 1;
+        if slot.0.is_some_and(|at| at.elapsed() < STATE_POLL_LOG_EVERY) {
+            return;
+        }
+        println!(
+            "SETUP http=request via={side} path=/api/state status={status} polls={}",
+            slot.1
+        );
+        *slot = (Some(Instant::now()), 0);
+        return;
+    }
+    let shown: String = path
+        .chars()
+        .take(48)
+        .map(|c| if c.is_ascii_graphic() { c } else { '?' })
+        .collect();
+    println!("SETUP http=request via={side} path={shown} status={status}");
 }
 
 fn serve_hotspot(setup: Arc<Setup<Board>>, listener: TcpListener) {
@@ -508,55 +596,8 @@ fn serve_hotspot(setup: Arc<Setup<Board>>, listener: TcpListener) {
     }
 }
 
-/// The home-network listener: bound to the station's address while it has one, rebound when
-/// it changes, closed while the station is not connected.
-fn serve_lan(setup: Arc<Setup<Board>>, board: Board, netif: String, port: u16) {
-    let mut bound: Option<(Ipv4Addr, TcpListener)> = None;
-    let mut checked = Instant::now() - Duration::from_secs(1);
-    let mut failures = 0;
-    loop {
-        if checked.elapsed() >= Duration::from_millis(500) {
-            checked = Instant::now();
-            let ip = board.lan_ip();
-            if bound.as_ref().map(|b| b.0) != ip {
-                bound = None;
-                if let Some(ip) = ip {
-                    match bound_listener(ip, port, &netif) {
-                        Ok(listener) => {
-                            println!("SETUP http=listening side=lan ip={ip} port={port}");
-                            bound = Some((ip, listener));
-                            failures = 0;
-                        }
-                        Err(e) => {
-                            failures += 1;
-                            println!("SETUP http=bind_failed side=lan msg=\"{e}\"");
-                            if failures >= LAN_BIND_TRIES {
-                                LAN_DEAF.store(true, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let Some((_, listener)) = &bound else {
-            std::thread::sleep(Duration::from_millis(200));
-            continue;
-        };
-        match listener.accept() {
-            Ok((stream, peer)) => {
-                serve_connection(&setup, stream, peer, Via::Lan);
-                note_stack(&HTTP_LAN_STACK);
-            }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(50))
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(200)),
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------------------------
-// DNS and mDNS
+// DNS
 
 fn serve_dns(socket: UdpSocket, hotspot_ip: Ipv4Addr) {
     let mut query = vec![0u8; dns::MAX_MESSAGE].into_boxed_slice();
@@ -571,74 +612,6 @@ fn serve_dns(socket: UdpSocket, hotspot_ip: Ipv4Addr) {
         }
         note_stack(&DNS_STACK);
     }
-}
-
-fn serve_mdns(board: Board, name: String, netif: String) {
-    let mut packet = vec![0u8; 1500].into_boxed_slice();
-    let mut out = Box::new([0u8; mdns::MAX_REPLY]);
-    let group = SocketAddrV4::new(mdns::GROUP, mdns::PORT);
-    let mut bound: Option<(Ipv4Addr, UdpSocket)> = None;
-    // Announcements still to send for the current address, and when the next one is due.
-    let mut announcements = 0u8;
-    let mut announce_at = Instant::now();
-    let mut checked = Instant::now() - Duration::from_secs(1);
-    loop {
-        if checked.elapsed() >= Duration::from_millis(500) {
-            checked = Instant::now();
-            let ip = board.lan_ip();
-            if bound.as_ref().map(|b| b.0) != ip {
-                bound = None;
-                if let Some(ip) = ip {
-                    match mdns_socket(ip, &netif) {
-                        Ok(socket) => {
-                            println!("SETUP mdns=up name={name} ip={ip}");
-                            bound = Some((ip, socket));
-                            // Twice, a second apart (RFC 6762 section 8.3).
-                            announcements = 2;
-                            announce_at = Instant::now();
-                        }
-                        Err(e) => println!("SETUP mdns=bind_failed msg=\"{e}\""),
-                    }
-                }
-            }
-        }
-        let Some((ip, socket)) = &bound else {
-            std::thread::sleep(Duration::from_millis(200));
-            continue;
-        };
-        if announcements > 0 && Instant::now() >= announce_at {
-            if let Some(len) = mdns::announcement(&name, ip.octets(), &mut out) {
-                let _ = socket.send_to(&out[..len], group);
-            }
-            announcements -= 1;
-            announce_at = Instant::now() + Duration::from_secs(1);
-        }
-        match socket.recv_from(&mut packet) {
-            Ok((n, SocketAddr::V4(peer))) => {
-                if let Some((len, to)) =
-                    mdns::reply(&packet[..n], peer.port(), &name, ip.octets(), &mut out)
-                {
-                    let target = match to {
-                        mdns::Destination::Multicast => group,
-                        mdns::Destination::Unicast => peer,
-                    };
-                    let _ = socket.send_to(&out[..len], target);
-                }
-                note_stack(&MDNS_STACK);
-            }
-            Ok(_) => {}
-            Err(_) => {} // the 500 ms read timeout: look at the address again
-        }
-    }
-}
-
-fn mdns_socket(ip: Ipv4Addr, netif: &str) -> io::Result<UdpSocket> {
-    let socket = bound_udp(Ipv4Addr::UNSPECIFIED, mdns::PORT, netif)?;
-    socket.join_multicast_v4(&mdns::GROUP, &ip)?;
-    socket.set_multicast_ttl_v4(255)?;
-    socket.set_multicast_loop_v4(false)?;
-    socket.set_read_timeout(Some(Duration::from_millis(500)))?;
-    Ok(socket)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -686,6 +659,8 @@ pub fn run(
             .unwrap_or_else(|e| e.into_inner())
             .associated(Duration::from_micros(platform::now_us() as u64)),
         WifiEvent::StaDisconnected(info) => {
+            ATTEMPT_REASON.store(u32::from(info.reason()) + 1, Ordering::Relaxed);
+            ATTEMPTS_ENDED.fetch_add(1, Ordering::Relaxed);
             let mut phase = events.lock().unwrap_or_else(|e| e.into_inner());
             let was_connected = *phase == Phase::Connected;
             if phase.disconnected(info.reason()) {
@@ -726,6 +701,7 @@ pub fn run(
         reason,
         http: Arc::new(LoggedHttp(crate::http::EspHttp)),
         failure_logged: AtomicBool::new(false),
+        channels: Mutex::new(Vec::new()),
     }));
     let setup = Arc::new(Setup::new(board.clone(), config.clone()).map_err(|e| anyhow!(e))?);
     let hotspot = setup.hotspot().clone();
@@ -783,10 +759,16 @@ pub fn run(
         }
         std::thread::sleep(Duration::from_millis(100));
     };
-    let local = setup.local_name();
     let sta_name_bound = sta_name.clone();
+    match crate::node::identity_onion(&nvs) {
+        Ok(onion) => {
+            let _ = platform::ONION.set(onion);
+        }
+        Err(error) => println!("SETUP warning=\"onion unreadable: {error:#}\""),
+    }
+    let _ = RUNNING.set(setup.clone());
     println!(
-        "SETUP state=hotspot ssid={} ip={hotspot_ip} local={local} reason={reason:?} ap_netif={ap_name} sta_netif={sta_name} free={}",
+        "SETUP state=hotspot ssid={} ip={hotspot_ip} reason={reason:?} ap_netif={ap_name} sta_netif={sta_name} free={}",
         hotspot.ssid,
         platform::heap_free()
     );
@@ -800,24 +782,7 @@ pub fn run(
             serve_hotspot(setup, listener)
         })?;
     }
-    {
-        let (setup, board, netif, port) = (
-            setup.clone(),
-            board.clone(),
-            sta_name.clone(),
-            config.http_port,
-        );
-        spawn(c"http_lan", HTTP_STACK, move || {
-            serve_lan(setup, board, netif, port)
-        })?;
-    }
     spawn(c"dns", UDP_STACK, move || serve_dns(dns_socket, hotspot_ip))?;
-    {
-        let board = board.clone();
-        spawn(c"mdns", MDNS_STACK_SIZE, move || {
-            serve_mdns(board, local, sta_name)
-        })?;
-    }
     println!("SETUP state=serving http_port={}", config.http_port);
     // Setup mode got this far: it is not a start that never served (`mode.rs`).
     mode::served(&nvs);
@@ -828,11 +793,21 @@ pub fn run(
     let mut last_status = Instant::now();
     let mut heap_low = usize::MAX;
     let (mut joined, mut left) = (0, 0);
+    let mut last_station: Option<(Ipv4Addr, Ipv4Addr, Ipv4Addr)> = None;
+    let mut attempts_ended = 0;
     loop {
         let wait = setup.poll();
         heap_low = heap_low.min(platform::heap_free());
         mode::button_service(&nvs);
         // What the event handler noted, logged here where there is stack for it.
+        let ended = ATTEMPTS_ENDED.load(Ordering::Relaxed);
+        if ended != attempts_ended {
+            attempts_ended = ended;
+            println!(
+                "SETUP wifi=attempt_ended reason={} count={ended}",
+                ATTEMPT_REASON.load(Ordering::Relaxed).saturating_sub(1)
+            );
+        }
         let lost = LOST_REASON.swap(0, Ordering::Relaxed);
         if lost != 0 {
             println!("SETUP wifi=lost reason={}", lost - 1);
@@ -842,8 +817,29 @@ pub fn run(
             CLIENTS_LEFT.load(Ordering::Relaxed),
         );
         if (j, l) != (joined, left) {
+            for _ in joined..j {
+                println!("SETUP hotspot=client_joined");
+            }
+            for _ in left..l {
+                println!("SETUP hotspot=client_left");
+            }
             (joined, left) = (j, l);
-            println!("SETUP hotspot=clients joined={j} left={l}");
+            println!(
+                "SETUP hotspot=clients now={} joined_total={j} left_total={l}",
+                j.saturating_sub(l)
+            );
+        }
+        // The station's address, once per change: where the page is on the home network.
+        let station = board.sta_ip_info().filter(|_| board.lan_ip().is_some());
+        if station != last_station {
+            match station {
+                Some((ip, netmask, gateway)) => {
+                    println!("SETUP wifi=joined ip={ip} netmask={netmask} gateway={gateway}")
+                }
+                None if last_station.is_some() => println!("SETUP wifi=not_connected"),
+                None => {}
+            }
+            last_station = station;
         }
         mode::note_poll();
         if !AP_STARTED.load(Ordering::Relaxed) {
@@ -861,11 +857,6 @@ pub fn run(
                 names.1
             ));
         }
-        if LAN_DEAF.load(Ordering::Relaxed) {
-            return Err(anyhow!(
-                "the home-network listener cannot bind to the station's address"
-            ));
-        }
         if last_status.elapsed() >= STATUS_EVERY {
             last_status = Instant::now();
             // One lock at a time: `lan_ip` takes the phase lock too.
@@ -877,7 +868,7 @@ pub fn run(
             };
             let lan_ip = board.lan_ip().map_or("-".to_string(), |ip| ip.to_string());
             println!(
-                "SETUP_STATUS uptime_s={} wifi={wifi} lan_ip={lan_ip} ap_netif={ap_name} sta_netif={sta_name_bound} heap_free={} heap_largest={} heap_low={} heap_min={} worker_stack_free={} http_ap_stack_free={} http_lan_stack_free={} dns_stack_free={} mdns_stack_free={} event_stack_free={} timer_stack_free={}",
+                "SETUP_STATUS uptime_s={} wifi={wifi} lan_ip={lan_ip} ap_netif={ap_name} sta_netif={sta_name_bound} heap_free={} heap_largest={} heap_low={} heap_min={} worker_stack_free={} http_ap_stack_free={} dns_stack_free={} event_stack_free={} timer_stack_free={}",
                 platform::now_us() / 1_000_000,
                 platform::heap_free(),
                 platform::heap_largest(),
@@ -885,9 +876,7 @@ pub fn run(
                 platform::heap_min_free(),
                 platform::stack_high_water(),
                 stack_text(&HTTP_AP_STACK),
-                stack_text(&HTTP_LAN_STACK),
                 stack_text(&DNS_STACK),
-                stack_text(&MDNS_STACK),
                 task_stack_free(c"sys_evt"),
                 task_stack_free(c"esp_timer"),
             );

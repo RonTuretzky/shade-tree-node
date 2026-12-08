@@ -17,7 +17,9 @@ use crate::fake::{
 use crate::http::{Method, Request, Response, Via};
 use crate::network;
 use crate::platform::{
-    Platform, SetupReason, KEY_BOND_TX, KEY_CONSENT, KEY_HOTSPOT_PASS, KEY_IN_PROGRESS, KEY_SLASH,
+    Platform, SetupReason, KEY_BENCH, KEY_BOND_FAILS, KEY_BOND_TX, KEY_CONSENT, KEY_DEFERRED,
+    KEY_FIELD_BOOTS, KEY_HOTSPOT_PASS, KEY_IN_PROGRESS, KEY_PASS, KEY_SLASH, KEY_SSID,
+    KEY_WALLET_ADDR, KEY_WIFI_WIP,
 };
 use crate::setup::same;
 use crate::{
@@ -113,7 +115,17 @@ impl Board {
         self.call(Method::Post, target, via, body, session)
     }
 
+    /// The whole state (wallet, chain, steps), after asking for the page's state over the
+    /// hotspot as a phone would (which counts as use, and hands over a finished state).
     fn state(&self) -> Value {
+        self.get("/api/state", Via::Hotspot, None);
+        let now = self.p.now();
+        let s = self.setup.lock();
+        self.setup.state_json(&s, Via::Hotspot, now)
+    }
+
+    /// What the page itself gets.
+    fn page(&self) -> Value {
         body(&self.get("/api/state", Via::Hotspot, None))
     }
 
@@ -173,11 +185,18 @@ impl Board {
         assert_eq!(self.state()["wifi"]["status"], "connected");
     }
 
+    /// The bench's consent: stored over the console (here: in the store), noticed by the
+    /// worker within seconds.
     fn consent(&self) {
-        let r = self.post("/api/start", Via::Hotspot, json!({}), None);
-        assert_eq!(r.status, 200, "{:?}", body(&r));
-        self.run(1);
-        assert_eq!(self.p.setting(KEY_CONSENT).as_deref(), Some("1"));
+        self.p.set(KEY_CONSENT, "1").unwrap();
+        self.run(6);
+        assert_eq!(self.state()["consent"], true);
+    }
+
+    /// Consent stored without waiting to see it taken (it may be refused).
+    fn consent_unchecked(&self) {
+        self.p.set(KEY_CONSENT, "1").unwrap();
+        self.run(6);
     }
 
     fn address(&self) -> String {
@@ -202,6 +221,16 @@ impl Board {
             .count()
     }
 
+    fn rpc_total(&self) -> usize {
+        self.p
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("rpc "))
+            .count()
+    }
+
     fn sent(&self) -> usize {
         self.p.chain.accepted().len()
     }
@@ -219,15 +248,22 @@ fn wei(milli: u64) -> BigUint {
     BigUint::from(milli * MILLI_ETH)
 }
 
+/// Thousandths of a gwei.
+fn wei_mgwei(n: u64) -> BigUint {
+    BigUint::from(n * crate::fake::MGWEI)
+}
+
 fn gwei(n: u64) -> BigUint {
     BigUint::from(n * 1_000_000_000)
 }
 
-/// A board that already has the golden vector's key (funded) and these settings.
+/// A board on the bench (the `bench` mark: no field deadline) that already has the golden
+/// vector's key (funded) and these settings.
 fn board_with_key(seed: u64, settings: &[(&str, &str)]) -> Board {
     let p = Board::platform(seed);
     p.set(KEY_SLASH, vector()["operatorPriv"].as_str().unwrap())
         .unwrap();
+    p.set(KEY_BENCH, "1").unwrap();
     for (key, value) in settings {
         p.set(key, value).unwrap();
     }
@@ -258,25 +294,13 @@ fn full_setup_from_hotspot_to_node() {
         [HOME, "Neighbours", "Mesh", "Cafe Guest"],
         "strongest first, duplicates merged"
     );
-    b.join_home();
-    assert_eq!(b.p.setting("ssid").as_deref(), Some(HOME));
-    assert_eq!(b.p.setting("pass").as_deref(), Some(HOME_PASS));
-
-    // Before the tap: no wallet made and nothing signed or written, but the real bond and
-    // fee are on the page (item C).
+    // Before consent: no wallet made, nothing signed or written, no request to the chain.
     b.run(30);
-    let s = b.state();
-    assert_eq!(s["wallet"]["status"], "none");
-    assert_eq!(
-        (s["chain"]["bond"].clone(), s["chain"]["ceiling"].clone()),
-        (json!("0.001"), json!("0.0005"))
-    );
+    assert_eq!(b.state()["wallet"]["status"], "none");
     assert_eq!(b.p.setting(KEY_SLASH), None);
-    assert_eq!(
-        b.rpc("eth_estimateGas") + b.rpc("eth_sendRawTransaction"),
-        0
-    );
+    assert_eq!(b.rpc_total(), 0);
 
+    // The bench stores consent over the console: the wallet is made at once.
     b.consent();
     let secret: [u8; 32] = microtor::util::hex_fixed(&b.secret()).unwrap();
     let wallet = Wallet::from_secret(&secret).unwrap();
@@ -291,17 +315,26 @@ fn full_setup_from_hotspot_to_node() {
         s["wallet"]["uri"],
         format!("ethereum:{}@11155111", checksum_address(&address))
     );
+    let page = b.page();
+    assert_eq!(page["registration"]["status"], "running");
+    assert!(
+        page.get("wallet").is_none() && page.get("chain").is_none(),
+        "{page}"
+    );
 
+    b.join_home();
+    assert_eq!(b.p.setting("ssid").as_deref(), Some(HOME));
+    assert_eq!(b.p.setting("pass").as_deref(), Some(HOME_PASS));
     b.run(3);
     let c = b.chain();
     assert_eq!(c["status"], "funding");
-    // 0.001 ETH bond plus the 0.0005 ETH fee ceiling; the current fee is 120,000 gas at
-    // 2 * 1 gwei base + 1 gwei tip.
+    // 0.001 ETH bond plus the 0.0005 ETH fee ceiling; before its estimate the board plans
+    // with the 400,000 gas cap at 2 * 0.1 gwei base + 0.1 gwei tip.
     assert_eq!(
         (c["bond"].clone(), c["needed"].clone(), c["ceiling"].clone()),
         (json!("0.001"), json!("0.0015"), json!("0.0005"))
     );
-    assert_eq!(c["fee"], "0.00036");
+    assert_eq!(c["fee"], "0.00012");
 
     b.fund(1);
     b.run(15);
@@ -322,7 +355,8 @@ fn full_setup_from_hotspot_to_node() {
     assert_eq!(tx.data, shadenode::chain::register_calldata());
     assert_eq!(
         (tx.gas, tx.max_fee.clone(), tx.priority.clone()),
-        (120_000, gwei(3), gwei(1))
+        // The estimate (270,000, as Sepolia's) plus 25 %.
+        (337_500, wei_mgwei(300), wei_mgwei(100))
     );
     assert!(&tx.max_fee * tx.gas <= BigUint::from(network::FEE_CEILING_WEI));
     // Item 31: saved before it was broadcast.
@@ -336,6 +370,7 @@ fn full_setup_from_hotspot_to_node() {
         assert!(saved < sent, "bond_tx is saved before the broadcast");
     }
     assert!(b.p.setting(KEY_BOND_TX).unwrap().ends_with(&tx.hash));
+    assert_eq!(b.page()["finished"], false, "not while the bond is out");
 
     b.run(60);
     assert_eq!(b.sent(), 1, "never a second bond while one is pending");
@@ -360,7 +395,8 @@ fn full_setup_from_hotspot_to_node() {
             "pass",
             "rpc",
             "slash_key",
-            "ssid"
+            "ssid",
+            "wallet_addr"
         ]
     );
     assert_eq!(store["epoch"], "60");
@@ -374,22 +410,124 @@ fn full_setup_from_hotspot_to_node() {
     );
     assert_eq!(setup_needed(&b.p), None);
 
+    // Finished, without a Finish button: the page is handed the finished state, and the
+    // board restarts a few seconds later.
+    let page = b.page();
     assert_eq!(
-        b.post("/api/finish", Via::Hotspot, json!({}), None).status,
-        200
+        (
+            page["finished"].clone(),
+            page["registration"]["status"].clone()
+        ),
+        (json!(true), json!("done"))
     );
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 0);
+    b.run(6);
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 1);
+    assert_eq!(b.page()["restarting"], true);
     assert_eq!(
         b.post("/api/scan", Via::Hotspot, json!({}), None).status,
         409
     );
-    b.run(3);
+}
+
+/// The prefunded flow's other half: a board nobody stored consent on is Wi-Fi-only. After
+/// the Wi-Fi it finishes as an unlisted node (its public node settings written if it had
+/// none) with not one request to the chain, and restarts by itself.
+#[test]
+fn a_wifi_only_board_finishes_as_an_unlisted_node_without_the_chain() {
+    let b = Board::new(40);
+    b.run(2);
+    b.join_home();
+    b.run(1);
+    let page = b.page();
+    assert_eq!(page["finished"], true, "{page}");
+    assert_eq!(page["registration"]["status"], "none");
+    assert_eq!(b.rpc_total(), 1, "only the internet check");
+    assert_eq!(b.rpc("eth_chainId"), 1);
+    assert_eq!(b.p.setting(KEY_SLASH), None, "no wallet");
+    assert_eq!(b.p.setting(KEY_CONSENT), None);
+    assert_eq!(
+        b.p.setting("contract").as_deref(),
+        Some(network::STAKING_CONTRACT)
+    );
+    assert_eq!(b.p.setting("operator"), None, "unlisted");
+    assert_eq!(setup_needed(&b.p), None);
+    b.run(6);
     assert_eq!(b.p.restarts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        b.rpc_total(),
+        b.rpc("eth_chainId"),
+        "nothing but the internet check"
+    );
+
+    // The same with the node settings already there (contract set at flash time): nothing
+    // is written but the Wi-Fi.
+    let p = Board::platform(41);
+    p.set("contract", network::STAKING_CONTRACT).unwrap();
+    p.set("epoch", "60").unwrap();
+    p.calls.lock().unwrap().clear();
+    let b = Board::boot(p);
+    b.run(2);
+    b.join_home();
+    b.run(1);
+    assert_eq!(b.page()["finished"], true);
+    let writes: Vec<String> =
+        b.p.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("set "))
+            .cloned()
+            .collect();
+    assert_eq!(writes, ["set wifi_wip", "set pass", "set ssid"]);
+    assert_eq!(
+        b.p.setting("elders"),
+        None,
+        "not added to a board that had settings"
+    );
+    b.run(6);
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        b.rpc_total(),
+        b.rpc("eth_chainId"),
+        "nothing but the internet check"
+    );
+}
+
+/// A finished board restarts even if no page fetched the finished state (the phone dropped
+/// off the hotspot during the join), but not before the cap.
+#[test]
+fn a_finished_board_restarts_by_the_cap_when_no_page_sees_it() {
+    let b = Board::new(42);
+    b.run(2);
+    b.post(
+        "/api/wifi",
+        Via::Hotspot,
+        json!({"ssid": HOME, "password": HOME_PASS}),
+        None,
+    );
+    b.run(80);
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 0, "waits for a page");
+    b.run(15);
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 1);
+    // A board on its saved network (not joined from the page) does not auto-finish.
+    let b = board_with_key(
+        43,
+        &[
+            ("ssid", HOME),
+            ("pass", HOME_PASS),
+            ("contract", network::STAKING_CONTRACT),
+        ],
+    );
+    b.run(200);
+    assert_eq!(b.state()["finished"], false);
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 0);
 }
 
 /// Item 2: a node set up by hand, with a funded wallet and no operator, that fell into setup
 /// mode: with nobody at the page nothing is sent and nothing is overwritten.
 #[test]
-fn a_funded_board_does_nothing_without_the_tap_and_keeps_its_settings() {
+fn a_funded_board_does_nothing_without_consent_and_keeps_its_settings() {
     let own = [
         ("ssid", HOME),
         ("pass", HOME_PASS),
@@ -404,14 +542,16 @@ fn a_funded_board_does_nothing_without_the_tap_and_keeps_its_settings() {
     b.run(10 * 60);
     assert_eq!(b.sent(), 0);
     assert_eq!(b.rpc("eth_estimateGas"), 0);
+    let mut after = b.p.store.lock().unwrap().clone();
+    // Only the wallet's public address, for the console.
     assert_eq!(
-        *b.p.store.lock().unwrap(),
-        before,
-        "no setting written without the tap"
+        after.remove(KEY_WALLET_ADDR),
+        Some(checksum_address(&vector_operator()))
     );
-    assert_eq!(b.chain()["status"], "ready");
+    assert_eq!(after, before, "no setting written without consent");
+    assert_eq!(b.rpc_total(), 0, "no chain work without consent");
 
-    // With the tap it bonds, and writes only what was missing.
+    // With consent stored it bonds, and writes only what was missing.
     b.consent();
     b.run(20);
     assert_eq!(b.sent(), 1);
@@ -431,10 +571,13 @@ fn a_funded_board_does_nothing_without_the_tap_and_keeps_its_settings() {
 }
 
 #[test]
-fn conflicting_settings_stop_setup_before_the_tap() {
+fn conflicting_settings_stop_setup_even_with_consent() {
     let b = board_with_key(
         3,
-        &[("contract", "0x000000000000000000000000000000000000dead")],
+        &[
+            ("contract", "0x000000000000000000000000000000000000dead"),
+            (KEY_CONSENT, "1"),
+        ],
     );
     b.p.chain.fund(&vector_operator(), &wei(1000));
     b.run(1);
@@ -448,18 +591,25 @@ fn conflicting_settings_stop_setup_before_the_tap() {
             .contains("not the public staking contract"),
         "{s}"
     );
-    let r = b.post("/api/start", Via::Hotspot, json!({}), None);
-    assert_eq!(r.status, 409);
+    let page = b.page();
+    assert_eq!(page["registration"]["status"], "failed");
+    assert!(page["registration"].get("reason").is_none(), "{page}");
+    assert!(b
+        .setup
+        .status_line()
+        .contains("not the public staking contract"));
+    assert_eq!(page["finished"], false);
     b.run(60);
-    assert_eq!(b.p.setting(KEY_CONSENT), None);
     assert_eq!(b.sent(), 0);
-    let b = board_with_key(4, &[("epoch", "120")]);
+    assert_eq!(b.rpc("eth_estimateGas"), 0);
+    let b = board_with_key(4, &[("epoch", "120"), (KEY_CONSENT, "1")]);
     b.run(1);
     b.join_home();
     assert!(b.state()["start_refused"]
         .as_str()
         .unwrap()
         .contains("epoch"));
+    assert_eq!(b.sent(), 0);
 }
 
 /// Item 3: a quote above the ceiling waits; the ask is the bond plus the ceiling.
@@ -467,9 +617,9 @@ fn conflicting_settings_stop_setup_before_the_tap() {
 fn fees_over_the_ceiling_wait() {
     let b = Board::new(5);
     b.run(1);
-    b.join_home();
     b.consent();
-    b.p.chain.tip_gwei.store(5000, Ordering::SeqCst);
+    b.join_home();
+    b.p.chain.tip_mgwei.store(5_000_000, Ordering::SeqCst);
     b.fund(1000);
     b.run(30);
     let c = b.chain();
@@ -477,7 +627,7 @@ fn fees_over_the_ceiling_wait() {
     assert_eq!(c["needed"], "0.0015");
     assert_eq!(b.sent(), 0);
     assert_eq!(b.rpc("eth_estimateGas"), 0, "not even prepared");
-    b.p.chain.tip_gwei.store(1, Ordering::SeqCst);
+    b.p.chain.tip_mgwei.store(100, Ordering::SeqCst);
     b.run(70);
     let txs = b.p.chain.accepted();
     assert_eq!(txs.len(), 1);
@@ -489,7 +639,7 @@ fn fees_over_the_ceiling_wait() {
 #[test]
 fn a_power_cut_during_the_settings_write_is_never_mistaken_for_done() {
     let mut completed_at = None;
-    for writes in 0..12 {
+    for writes in 0..16 {
         // The saved network is joined without writing anything, so every write counted is
         // the authorize step's.
         let b = board_with_key(
@@ -517,10 +667,11 @@ fn a_power_cut_during_the_settings_write_is_never_mistaken_for_done() {
         let b = b.reboot();
         b.run(20);
         // A cut at the very last write (removing bond_ok) leaves a set-up board that only
-        // tidies up on the next boot, so it shows as already configured.
+        // tidies up on the next boot, so it shows as already configured. (The last writes
+        // remove bond_fails, reg_deferred, field_boots and bond_ok.)
         let step = b.state()["step"].clone();
         assert!(
-            step == "authorized" || writes == 9 && step == "configured",
+            step == "authorized" || (10..=13).contains(&writes) && step == "configured",
             "after a cut at write {writes}: {step}"
         );
         assert_eq!(setup_needed(&b.p), None);
@@ -530,14 +681,15 @@ fn a_power_cut_during_the_settings_write_is_never_mistaken_for_done() {
         );
         assert_eq!(b.p.setting(KEY_IN_PROGRESS), None);
     }
-    // wip, 4 settings, operator, operator_sig, then removing bond_tx, bond_ok and wip.
-    assert_eq!(completed_at, Some(10));
+    // wallet_addr, wip, 4 settings, operator, operator_sig, then removing bond_tx, wip,
+    // bond_fails, reg_deferred, field_boots and bond_ok.
+    assert_eq!(completed_at, Some(14));
 }
 
 /// Item 1: an unreadable key is never replaced, and nothing goes ahead.
 #[test]
 fn an_unreadable_wallet_key_is_not_replaced() {
-    let b = board_with_key(7, &[]);
+    let b = board_with_key(7, &[(KEY_CONSENT, "1")]);
     b.p.faults.lock().unwrap().get.insert(KEY_SLASH.into());
     let b = b.reboot();
     b.run(1);
@@ -549,10 +701,7 @@ fn an_unreadable_wallet_key_is_not_replaced() {
         .as_str()
         .unwrap()
         .contains("could not read"));
-    assert_eq!(
-        b.post("/api/start", Via::Hotspot, json!({}), None).status,
-        409
-    );
+    assert_eq!(b.page()["registration"]["status"], "failed");
     assert_eq!(
         b.p.setting(KEY_SLASH).as_deref(),
         vector()["operatorPriv"].as_str(),
@@ -590,23 +739,13 @@ fn unreadable_settings_stop_the_flow_and_keep_the_node_off() {
 /// Items 1 and 32: failed writes.
 #[test]
 fn failed_writes_stop_the_step_that_needed_them() {
-    // The consent itself.
-    let b = Board::new(9);
-    b.run(1);
-    b.join_home();
-    b.p.faults.lock().unwrap().set.insert(KEY_CONSENT.into());
-    b.post("/api/start", Via::Hotspot, json!({}), None);
-    b.run(2);
-    assert!(b.state()["settings_error"]
-        .as_str()
-        .unwrap()
-        .contains("could not save"));
-    assert_eq!(b.state()["consent"], false);
+    // (The consent is no longer written by the board: the bench stores it. Dropping it at
+    // the field deadline is in `the_field_deadline_drops_consent_only_with_nothing_in_flight`.)
     // The wallet key: never used if it did not save, or saved differently.
     for fault in ["set", "lie"] {
         let b = Board::new(10);
+        b.p.set(KEY_BENCH, "1").unwrap();
         b.run(1);
-        b.join_home();
         let mut f = b.p.faults.lock().unwrap();
         if fault == "set" {
             f.set.insert(KEY_SLASH.into())
@@ -614,16 +753,20 @@ fn failed_writes_stop_the_step_that_needed_them() {
             f.lie.insert(KEY_SLASH.into())
         };
         drop(f);
-        b.post("/api/start", Via::Hotspot, json!({}), None);
-        b.run(2);
+        b.p.set(KEY_CONSENT, "1").unwrap();
+        b.run(7);
         assert_eq!(b.state()["wallet"]["status"], "broken", "{fault}");
         assert_eq!(b.get("/wallet.svg", Via::Hotspot, None).status, 404);
+        b.join_home();
+        b.run(10);
+        assert_eq!(b.page()["registration"]["status"], "failed", "{fault}");
+        assert_eq!(b.sent(), 0);
     }
     // The bond record: nothing is sent if it cannot be saved first.
     let b = Board::new(11);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.p.faults.lock().unwrap().set.insert(KEY_BOND_TX.into());
     b.fund(2);
     b.run(30);
@@ -702,7 +845,7 @@ fn only_a_real_clash_with_the_hotspot_subnet_is_refused() {
             s["wifi"]["failure"]["reason"]
                 .as_str()
                 .unwrap()
-                .contains("inside the board's own setup network"),
+                .contains("cannot use this network"),
             "{s}"
         );
         assert_eq!(b.p.setting("ssid"), None);
@@ -777,8 +920,8 @@ fn which_side_a_connection_came_from() {
 fn a_lost_broadcast_reply_is_followed_not_forgotten() {
     let b = Board::new(15);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.p.chain
         .broadcast
         .store(BROADCAST_LOSE_REPLY, Ordering::SeqCst);
@@ -808,8 +951,8 @@ fn a_lost_broadcast_reply_is_followed_not_forgotten() {
 fn a_receipt_is_not_trusted_without_is_staked() {
     let b = Board::new(16);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.p.chain.stake_lag.store(true, Ordering::SeqCst);
     b.fund(2);
     b.run(20);
@@ -829,8 +972,8 @@ fn a_receipt_is_not_trusted_without_is_staked() {
 fn staked_wins_over_a_stale_failure() {
     let b = Board::new(17);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.fund(3);
     b.run(20);
     b.p.chain.revert_next.store(true, Ordering::SeqCst);
@@ -852,8 +995,8 @@ fn staked_wins_over_a_stale_failure() {
 fn a_bond_no_endpoint_has_seen_is_sent_again_not_called_dropped() {
     let b = Board::new(18);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.p.chain
         .broadcast
         .store(BROADCAST_REFUSE, Ordering::SeqCst);
@@ -908,9 +1051,12 @@ fn a_bond_no_endpoint_has_seen_is_sent_again_not_called_dropped() {
 #[test]
 fn a_stuck_bond_is_replaced_at_higher_fees_under_the_ceiling() {
     let b = Board::new(19);
+    // A 0.5 gwei base fee: fee caps of 1.1, 1.24 and 1.39 gwei fit the ceiling at 337,500
+    // gas (1.48 gwei); the next, 1.57, would not.
+    b.p.chain.base_fee_mgwei.store(500, Ordering::SeqCst);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.fund(3);
     b.run(20);
     assert_eq!(b.sent(), 1);
@@ -923,7 +1069,7 @@ fn a_stuck_bond_is_replaced_at_higher_fees_under_the_ceiling() {
     assert_eq!(
         txs.len(),
         3,
-        "3 → 3.375 → 3.8 gwei; 4.27 would pass the ceiling"
+        "1.1 → 1.24 → 1.39 gwei; 1.57 would pass the ceiling"
     );
     assert!(txs.iter().all(|t| t.nonce == txs[0].nonce));
     assert!(txs.windows(2).all(|w| w[1].max_fee > w[0].max_fee));
@@ -1047,8 +1193,19 @@ fn a_bond_record_keeps_a_set_up_board_in_setup_mode() {
         ],
     );
     assert_eq!(setup_needed(&b.p), Some(SetupNeeded::Unfinished));
+    // In the field a record that cannot be followed defers to the bench at once: the board
+    // runs as a node, the record kept for the bench.
+    b.run(120);
+    assert_eq!(b.p.setting(KEY_DEFERRED).as_deref(), Some("1"));
+    assert_eq!(b.p.setting(KEY_BOND_TX).as_deref(), Some("not a record"));
+    assert_eq!(setup_needed(&b.p), None);
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 1);
+    // On the bench it keeps the board in setup mode.
+    b.p.set(KEY_BENCH, "1").unwrap();
+    assert_eq!(setup_needed(&b.p), Some(SetupNeeded::Unfinished));
+    let b = b.reboot();
     b.run(20 * 60);
-    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 0);
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 1);
     assert_eq!(b.state()["restart_in"], Value::Null);
 }
 
@@ -1109,8 +1266,8 @@ fn the_largest_reply_fits_the_firmware_s_cap() {
 fn one_network_call_per_poll_and_wifi_first() {
     let b = Board::new(21);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.fund(3);
     let rpcs = |b: &Board| {
         b.p.calls
@@ -1208,7 +1365,11 @@ fn lan_requests_need_the_sticker_password() {
     assert_eq!(b.get("/", Via::Lan, None).status, 200);
     let r = b.get("/api/state", Via::Lan, None);
     assert_eq!((r.status, body(&r)["login"].clone()), (401, json!(true)));
-    assert_eq!(b.get("/wallet.svg", Via::Lan, None).status, 401);
+    assert_eq!(
+        b.get("/wallet.svg", Via::Lan, None).status,
+        404,
+        "no such route"
+    );
     for path in [
         "/api/wifi",
         "/api/scan",
@@ -1285,8 +1446,8 @@ fn secrets_are_compared_in_full() {
 fn the_backup_needs_the_hotspot_the_button_and_a_confirmation() {
     let b = Board::new(24);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     let ask = |confirm: &str| {
         b.post(
             "/api/backup",
@@ -1409,8 +1570,8 @@ fn wifi_failures_are_explained_and_the_saved_network_comes_back() {
         assert_eq!(s["wifi"]["failure"]["ssid"], ssid, "{s}");
         s["wifi"]["failure"]["reason"].as_str().unwrap().to_string()
     };
-    assert!(fail("Neighbours", "some-password").contains("refused the password"));
-    assert!(fail("Cafe Guest", "").contains("did not get an address"));
+    assert!(fail("Neighbours", "some-password").contains("did not accept the password"));
+    assert!(fail("Cafe Guest", "").contains("did not finish connecting"));
     assert!(fail("Nowhere", "").contains("cannot see that network"));
     assert_eq!(
         b.p.setting("ssid"),
@@ -1419,7 +1580,7 @@ fn wifi_failures_are_explained_and_the_saved_network_comes_back() {
     );
     b.join_home();
     // A mistyped password for the saved network itself still leads back to it.
-    assert!(fail(HOME, "wrong-password").contains("refused the password"));
+    assert!(fail(HOME, "wrong-password").contains("did not accept the password"));
     b.run(10);
     assert_eq!(b.state()["wifi"]["status"], "connected");
     assert_eq!(b.p.setting("pass").as_deref(), Some(HOME_PASS));
@@ -1467,6 +1628,7 @@ fn inputs_are_bounded() {
     assert_eq!(join("ok", &"p".repeat(64)), 400);
     assert_eq!(join("ok", "pässwörter"), 400);
     assert_eq!(join(&"n".repeat(32), &"p".repeat(63)), 200);
+    b.run(60); // that join ends before the next is asked for (a join in flight refuses another)
     assert_eq!(join("open network", ""), 200);
     let mut r = Request::new(Method::Post, "/api/wifi", Via::Hotspot);
     r.host = Some(HOTSPOT.into());
@@ -1479,7 +1641,7 @@ fn inputs_are_bounded() {
 /// already an operator does no chain work at all, even with a funded key.
 #[test]
 fn exiting_and_configured_boards_are_caught_before_funding() {
-    let b = board_with_key(30, &[]);
+    let b = board_with_key(30, &[(KEY_CONSENT, "1")]);
     b.p.chain.set_exiting(&vector_operator());
     b.run(1);
     b.join_home();
@@ -1487,10 +1649,8 @@ fn exiting_and_configured_boards_are_caught_before_funding() {
     let s = b.state();
     assert_eq!(s["chain"]["status"], "blocked");
     assert!(s["start_refused"].as_str().unwrap().contains("leaving"));
-    assert_eq!(
-        b.post("/api/start", Via::Hotspot, json!({}), None).status,
-        409
-    );
+    assert_eq!(b.page()["registration"]["status"], "failed");
+    assert_eq!(b.rpc("eth_estimateGas"), 0);
 
     let b = board_with_key(
         31,
@@ -1505,26 +1665,16 @@ fn exiting_and_configured_boards_are_caught_before_funding() {
     b.run(120);
     let s = b.state();
     assert_eq!(s["step"], "configured");
-    // Only the wallet's balance is read, for the page (the owner tops it up for slash gas).
-    let calls: Vec<String> = b.p.calls.lock().unwrap().clone();
-    let rpc: Vec<&String> = calls.iter().filter(|c| c.starts_with("rpc")).collect();
-    assert!(!rpc.is_empty(), "the balance is read");
-    assert!(
-        rpc.iter().all(|c| *c == "rpc eth_getBalance"),
-        "no other chain work: {rpc:?}"
-    );
-    assert_eq!(s["chain"]["balance"], "1");
+    // No chain work at all (the page shows no balance any more): only the internet check.
+    assert_eq!(b.rpc_total(), 1);
+    assert_eq!(b.rpc("eth_chainId"), 1);
     assert_eq!(s["wallet"]["status"], "ready");
-    assert_eq!(
-        b.post("/api/start", Via::Hotspot, json!({}), None).status,
-        409
-    );
+    assert_eq!(b.page()["registration"]["status"], "done");
 }
 
-/// A bonded board reads its balance for the page: about every 10 s while the page is in use,
-/// and not at all once nobody has used it for a minute.
+/// A bonded board makes no requests to the chain, however long the page is used.
 #[test]
-fn a_bonded_board_reads_its_balance_at_the_page_rate() {
+fn a_bonded_board_makes_no_chain_requests() {
     let b = board_with_key(
         34,
         &[
@@ -1535,33 +1685,12 @@ fn a_bonded_board_reads_its_balance_at_the_page_rate() {
     b.p.chain.fund(&vector_operator(), &wei(1000));
     b.run(1);
     b.join_home();
-    let reads = |b: &Board| {
-        let mut calls = b.p.calls.lock().unwrap();
-        let n = calls.iter().filter(|c| *c == "rpc eth_getBalance").count();
-        assert!(calls
-            .iter()
-            .filter(|c| c.starts_with("rpc"))
-            .all(|c| c == "rpc eth_getBalance"));
-        calls.clear();
-        n
-    };
-    b.run(5);
-    reads(&b);
-    // Two minutes with the page open (it asks for the state every 2 s).
     for _ in 0..60 {
         b.run(2);
-        b.state();
+        b.page();
     }
-    let active = reads(&b);
-    assert!(
-        (11..=13).contains(&active),
-        "{active} reads in 120 s of use"
-    );
-    // Nobody on the page: it stops within the minute the page counts as in use.
-    b.run(60);
-    reads(&b);
-    b.run(600);
-    assert_eq!(reads(&b), 0, "no reads while nobody looks");
+    assert_eq!(b.rpc_total(), 1, "only the internet check");
+    assert_eq!(b.rpc("eth_chainId"), 1);
 }
 
 /// Item 31: isStaked is read again just before preparing a bond.
@@ -1569,8 +1698,8 @@ fn a_bonded_board_reads_its_balance_at_the_page_rate() {
 fn an_address_staked_meanwhile_gets_no_transaction() {
     let b = Board::new(32);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.run(12);
     b.p.chain.set_staked(&b.address());
     b.fund(3);
@@ -1738,9 +1867,10 @@ fn secrets_never_leave_the_board_except_the_confirmed_backup() {
     walk(&b, "joining");
     b.run(5);
     walk(&b, "join failed");
+    b.consent();
+    walk(&b, "consent stored");
     b.join_home();
     walk(&b, "on the home network");
-    b.consent();
     b.run(3);
     walk(&b, "funding");
     b.fund(3);
@@ -1780,8 +1910,8 @@ fn logs_never_carry_secrets() {
     });
     let b = Board::new(34);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.p.chain.down.store(true, Ordering::SeqCst);
     b.run(5);
     b.p.chain.down.store(false, Ordering::SeqCst);
@@ -1815,8 +1945,37 @@ fn logs_never_carry_secrets() {
     }
 }
 
+/// The neutral page (the source of every variant) and the branded one made from it.
 const PAGE: &[u8] = include_bytes!("../page/setup.html");
 const PAGE_GZ: &[u8] = include_bytes!("../page/setup.html.gz");
+const BRANDED: &[u8] = include_bytes!("../page/setup-decentralpark.html");
+const BRANDED_GZ: &[u8] = include_bytes!("../page/setup-decentralpark.html.gz");
+
+/// The Decentral Park page: `setup.html` with `page/brand/decentralpark/`'s style, header (the
+/// kit's logo, downscaled, and its name) and footer line put in at the three `@brand`
+/// markers. Nothing else differs, so the two pages cannot drift apart.
+fn branded_page() -> Vec<u8> {
+    let page = std::str::from_utf8(PAGE).unwrap();
+    let mut out = page.to_string();
+    for (marker, fragment) in [
+        (
+            "/*@brand-style*/",
+            include_str!("../page/brand/decentralpark/style.css"),
+        ),
+        (
+            "<!--@brand-header-->",
+            include_str!("../page/brand/decentralpark/header.html"),
+        ),
+        (
+            "<!--@brand-footer-->",
+            include_str!("../page/brand/decentralpark/footer.html"),
+        ),
+    ] {
+        assert_eq!(page.matches(marker).count(), 1, "{marker}");
+        out = out.replace(marker, fragment.trim_end());
+    }
+    out.into_bytes()
+}
 
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = !0u32;
@@ -1841,64 +2000,106 @@ fn gzip(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `page/setup.html.gz` is `page/setup.html`, gzipped. After editing the page, regenerate it
-/// with `SETUP_WRITE_PAGE=1 cargo test -p shadenode-setup page_gzip`.
+/// Each page file is what it is made from, and its `.gz` is it gzipped: `setup.html.gz` from
+/// `setup.html`, and `setup-decentralpark.html` (+ `.gz`) from `setup.html` and
+/// `page/brand/decentralpark/`. After editing any of them, regenerate with
+/// `SETUP_WRITE_PAGE=1 cargo test -p shadenode-setup page_gzip`.
 #[test]
 fn page_gzip_is_current() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/page/setup.html.gz");
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/page/");
+    let branded = branded_page();
     if std::env::var_os("SETUP_WRITE_PAGE").is_some() {
-        std::fs::write(path, gzip(PAGE)).unwrap();
+        std::fs::write(format!("{dir}setup.html.gz"), gzip(PAGE)).unwrap();
+        std::fs::write(format!("{dir}setup-decentralpark.html"), &branded).unwrap();
+        std::fs::write(format!("{dir}setup-decentralpark.html.gz"), gzip(&branded)).unwrap();
         return;
     }
-    let n = PAGE_GZ.len();
     assert!(
-        n > 18 && PAGE_GZ[..4] == [0x1f, 0x8b, 8, 0],
-        "regenerate {path}"
+        BRANDED == branded.as_slice(),
+        "page/setup-decentralpark.html is stale: run SETUP_WRITE_PAGE=1 cargo test -p shadenode-setup page_gzip"
     );
-    let inflated = miniz_oxide::inflate::decompress_to_vec(&PAGE_GZ[10..n - 8])
-        .expect("regenerate the gzipped page");
-    assert!(
-        inflated == PAGE,
-        "the gzipped page is stale: run SETUP_WRITE_PAGE=1 cargo test -p shadenode-setup page_gzip"
-    );
-    assert_eq!(PAGE_GZ[n - 8..n - 4], crc32(PAGE).to_le_bytes());
-    eprintln!(
-        "setup page: {} bytes, {} gzipped",
-        PAGE.len(),
-        PAGE_GZ.len()
-    );
+    for (name, page, gz) in [
+        ("setup.html", PAGE, PAGE_GZ),
+        ("setup-decentralpark.html", BRANDED, BRANDED_GZ),
+    ] {
+        let n = gz.len();
+        assert!(
+            n > 18 && gz[..4] == [0x1f, 0x8b, 8, 0],
+            "regenerate {name}.gz"
+        );
+        let inflated = miniz_oxide::inflate::decompress_to_vec(&gz[10..n - 8])
+            .expect("regenerate the gzipped page");
+        assert!(
+            inflated == page,
+            "{name}.gz is stale: run SETUP_WRITE_PAGE=1 cargo test -p shadenode-setup page_gzip"
+        );
+        assert_eq!(gz[n - 8..n - 4], crc32(page).to_le_bytes());
+        eprintln!("{name}: {} bytes, {} gzipped", page.len(), n);
+    }
+    // What the board serves is the variant its features chose.
+    if cfg!(feature = "brand-decentralpark") {
+        assert!(crate::setup::PAGE == BRANDED && crate::setup::PAGE_GZ == BRANDED_GZ);
+        assert!(crate::http::CSP.contains("img-src 'self' data:;"));
+    } else {
+        assert!(crate::setup::PAGE == PAGE && crate::setup::PAGE_GZ == PAGE_GZ);
+        assert!(crate::http::CSP.contains("img-src 'self';"));
+    }
 }
 
-/// Nothing on the page loads from anywhere: there is no internet on the hotspot.
+/// Nothing on either page loads from anywhere: there is no internet on the hotspot. The only
+/// `data:` URI is the branded page's logo, a PNG.
 #[test]
 fn the_page_is_self_contained() {
-    let page = std::str::from_utf8(PAGE).unwrap();
-    for forbidden in [
-        "<link",
-        "@import",
-        "url(",
-        "src=\"http",
-        "//cdn",
-        "localStorage",
-        "target=\"_blank\"",
-        "innerHTML",
-    ] {
-        assert!(!page.contains(forbidden), "{forbidden}");
+    for (variant, bytes, limit_gz) in [("neutral", PAGE, 10_000), ("branded", BRANDED, 40_000)] {
+        let page = std::str::from_utf8(bytes).unwrap();
+        for forbidden in [
+            "<link",
+            "@import",
+            "url(",
+            "src=\"http",
+            "//cdn",
+            "localStorage",
+            "target=\"_blank\"",
+            "innerHTML",
+            "@font-face",
+        ] {
+            assert!(!page.contains(forbidden), "{variant}: {forbidden}");
+        }
+        let data: Vec<&str> = page
+            .match_indices("data:")
+            .map(|(i, _)| &page[i..(i + 22).min(page.len())])
+            .collect();
+        match variant {
+            "neutral" => assert!(data.is_empty(), "{data:?}"),
+            _ => assert!(
+                data.len() == 1 && data[0] == "data:image/png;base64,",
+                "{data:?}"
+            ),
+        }
+        let urls: Vec<&str> = page
+            .match_indices("http")
+            .map(|(i, _)| &page[i..(i + 30).min(page.len())])
+            .collect();
+        assert!(
+            urls.iter()
+                .all(|u| u.starts_with("https://sepolia.etherscan.io/")),
+            "{variant}: {urls:?}"
+        );
+        // The page is the hotspot's only: no login, no wallet, no bond, no backup key, no
+        // home-network address.
+        for gone in [
+            "/api/login",
+            "/api/start",
+            "/api/finish",
+            "/api/backup",
+            "wallet",
+            ".local",
+            "ETH",
+        ] {
+            assert!(!page.contains(gone), "{variant}: {gone}");
+        }
+        assert!(gzip(bytes).len() < limit_gz, "{variant}");
     }
-    let urls: Vec<&str> = page
-        .match_indices("http")
-        .map(|(i, _)| &page[i..(i + 30).min(page.len())])
-        .collect();
-    assert!(
-        urls.iter()
-            .all(|u| u.starts_with("https://sepolia.etherscan.io/")),
-        "{urls:?}"
-    );
-    assert_eq!(LOGIN_CONTEXT, "shadenode-setup-login\n");
-    assert!(
-        page.contains(r#""shadenode-setup-login\n""#),
-        "the page signs the same context"
-    );
     assert!(PAGE.len() < 24_000);
 }
 
@@ -1921,8 +2122,8 @@ fn board_with(seed: u64, reason: SetupReason, settings: &[(&str, &str)]) -> Boar
 fn a_bond_in_flight_cannot_be_called_back_and_nothing_signs_without_consent() {
     let b = Board::new(40);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.fund(3);
     b.run(20);
     assert_eq!(b.p.chain.own().len(), 1);
@@ -1935,10 +2136,10 @@ fn a_bond_in_flight_cannot_be_called_back_and_nothing_signs_without_consent() {
         s["chain"]["status"], "pending",
         "known from the record, before any network"
     );
-    assert_eq!(s["can_cancel"], false);
     assert_eq!(
         b.post("/api/cancel", Via::Hotspot, json!({}), None).status,
-        409
+        404,
+        "no route calls a bond back"
     );
     b.run(2);
     assert_eq!(b.p.setting(KEY_CONSENT).as_deref(), Some("1"));
@@ -1977,8 +2178,8 @@ fn a_bond_whose_nonce_was_taken_is_sent_again_at_a_fresh_nonce() {
     for interrupted in [false, true] {
         let b = Board::new(42);
         b.run(1);
-        b.join_home();
         b.consent();
+        b.join_home();
         let address = b.address();
         b.p.chain.inject_foreign(&address, false);
         b.fund(3);
@@ -2055,8 +2256,8 @@ fn a_dead_endpoint_is_skipped() {
         .unwrap()
         .insert(network::RPC_URLS[0].to_string());
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.fund(3);
     b.run(60);
     assert_eq!(b.p.chain.own().len(), 1);
@@ -2065,30 +2266,26 @@ fn a_dead_endpoint_is_skipped() {
     assert_eq!(b.state()["step"], "authorized");
 }
 
-/// C: a power cut between the key and the consent leaves a key, no consent, and the button.
+/// C: a power cut at the key's write leaves no key and the consent; the next boot makes the
+/// key, and later boots keep it.
 #[test]
-fn the_consent_step_survives_a_power_cut_at_either_write() {
+fn the_wallet_key_survives_a_power_cut_at_its_write() {
     let b = Board::new(44);
     b.run(1);
-    b.join_home();
-    b.p.faults.lock().unwrap().writes_left = Some(1);
-    b.post("/api/start", Via::Hotspot, json!({}), None);
-    b.run(2);
-    let key = b.p.setting(KEY_SLASH).expect("the key is written first");
-    assert_eq!(b.p.setting(KEY_CONSENT), None);
+    b.p.set(KEY_CONSENT, "1").unwrap();
+    b.p.faults.lock().unwrap().writes_left = Some(0);
+    b.run(7);
+    assert_eq!(b.p.setting(KEY_SLASH), None, "the write was cut");
+    assert_eq!(b.state()["wallet"]["status"], "broken");
     b.p.faults.lock().unwrap().writes_left = None;
     let b = b.reboot();
     b.run(1);
-    b.join_home();
-    let s = b.state();
-    assert_eq!(
-        (s["consent"].clone(), s["start_refused"].clone()),
-        (json!(false), Value::Null)
-    );
-    assert_eq!(s["wallet"]["status"], "ready");
-    b.consent();
+    let key = b.p.setting(KEY_SLASH).expect("made on the next boot");
+    assert_eq!(b.state()["wallet"]["status"], "ready");
+    let b = b.reboot();
+    b.run(2);
     assert_eq!(b.p.setting(KEY_SLASH), Some(key), "the same key");
-    // The other order (an older version): consent stored, no key. The key is made.
+    // Consent stored before the board's first boot: the key is made, then the bond waits.
     let b = board_with(45, SetupReason::NotConfigured, &[(KEY_CONSENT, "1")]);
     b.run(1);
     b.join_home();
@@ -2264,8 +2461,8 @@ fn hostile_rpc_replies_do_not_panic() {
         for (result, raw) in cases {
             let b = Board::new(50);
             b.run(1);
-            b.join_home();
             b.consent();
+            b.join_home();
             *b.p.chain.hostile.lock().unwrap() = result.map(|r| (method.to_string(), r));
             *b.p.chain.hostile_raw.lock().unwrap() =
                 raw.map(|r| (method.to_string(), r.to_string()));
@@ -2310,8 +2507,8 @@ fn a_lying_endpoint_cannot_end_setup_without_a_bond() {
     let b = Board::new(52);
     *b.p.chain.staked_liar.lock().unwrap() = Some((network::RPC_URLS[0].to_string(), true));
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.run(30);
     assert!(b.p.setting("operator_sig").is_none());
     assert_ne!(b.state()["step"], "authorized");
@@ -2326,28 +2523,28 @@ fn a_lying_endpoint_cannot_end_setup_without_a_bond() {
 
 /// G: a signature without an operator is a conflict before the tap.
 #[test]
-fn a_stray_operator_signature_stops_setup_before_the_tap() {
-    let b = board_with_key(53, &[("operator_sig", "0x01")]);
+fn a_stray_operator_signature_stops_registration() {
+    let b = board_with_key(53, &[("operator_sig", "0x01"), (KEY_CONSENT, "1")]);
+    b.p.chain.fund(&vector_operator(), &wei(5));
     b.run(1);
     b.join_home();
+    b.run(30);
     assert!(b.state()["start_refused"]
         .as_str()
         .unwrap()
         .contains("unset operator_sig"));
-    assert_eq!(
-        b.post("/api/start", Via::Hotspot, json!({}), None).status,
-        409
-    );
+    assert_eq!(b.page()["registration"]["status"], "failed");
+    assert_eq!(b.sent(), 0);
 }
 
 /// K: an empty latest block (a zero median tip) still gets a tip.
 #[test]
 fn a_zero_tip_quote_gets_the_floor() {
     let b = Board::new(54);
-    b.p.chain.tip_gwei.store(0, Ordering::SeqCst);
+    b.p.chain.tip_mgwei.store(0, Ordering::SeqCst);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.fund(3);
     b.run(30);
     let tx = &b.p.chain.own()[0];
@@ -2409,49 +2606,39 @@ fn login_nonces_cannot_be_crowded_out_and_expire() {
     assert_eq!(r.status, 401);
 }
 
-/// M: after a first-time setup the owner gets 15 minutes (and is told) before the board
-/// restarts by itself; Finish restarts at once.
+/// M: a first-time setup that registers finishes by itself once the registration is done
+/// and the page has shown it, with no Finish to press.
 #[test]
-fn a_first_time_setup_waits_for_the_owner_before_restarting() {
+fn a_first_time_setup_finishes_by_itself_once_registered() {
     let b = board_with(56, SetupReason::NotConfigured, &[]);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.fund(3);
     b.run(20);
+    assert_eq!(b.page()["finished"], false);
+    assert_eq!(b.page()["registration"]["status"], "running");
     b.p.chain.mine();
     b.run(20);
     let s = b.state();
     assert_eq!(s["step"], "authorized");
-    assert!(s["restart_in"].as_u64().unwrap() > 14 * 60, "{s}");
-    for _ in 0..12 {
-        b.p.clock.advance(Duration::from_secs(60));
-        b.run(1);
-    }
-    assert_eq!(
-        b.p.restarts.load(Ordering::SeqCst),
-        0,
-        "not after 2 minutes"
-    );
-    b.run(4 * 60);
-    assert_eq!(
-        b.p.restarts.load(Ordering::SeqCst),
-        1,
-        "after 15 idle minutes"
-    );
+    assert_eq!(s["finished"], true);
+    b.run(6);
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 1);
 }
 
 /// Q: a key that does not parse is never replaced by the tap.
 #[test]
 fn an_unparsable_key_is_never_replaced() {
-    let b = board_with(57, SetupReason::NotConfigured, &[(KEY_SLASH, "zz")]);
+    let b = board_with(
+        57,
+        SetupReason::NotConfigured,
+        &[(KEY_SLASH, "zz"), (KEY_CONSENT, "1"), (KEY_BENCH, "1")],
+    );
     b.run(1);
     b.join_home();
-    assert_eq!(
-        b.post("/api/start", Via::Hotspot, json!({}), None).status,
-        409
-    );
     b.run(5);
+    assert_eq!(b.page()["registration"]["status"], "failed");
     assert_eq!(b.p.setting(KEY_SLASH).as_deref(), Some("zz"));
     assert!(!b
         .p
@@ -2477,10 +2664,11 @@ fn an_unreadable_bond_record_blocks_everything() {
         .as_str()
         .unwrap()
         .contains("unset bond_tx"));
-    assert_eq!(
-        b.post("/api/cancel", Via::Hotspot, json!({}), None).status,
-        409
-    );
+    assert_eq!(b.page()["registration"]["status"], "failed");
+    // Past the field deadline: a record that may stand for a bond keeps the consent.
+    b.run(21 * 60);
+    assert_eq!(b.p.setting(KEY_CONSENT).as_deref(), Some("1"));
+    assert_eq!(b.p.chain.own().len(), 0);
 }
 
 /// Q: the checks before signing a bond each stop it: a transaction already waiting, an
@@ -2490,16 +2678,17 @@ fn each_check_before_sending_stops_the_bond() {
     for (case, expected) in [
         ("pending", "still waiting"),
         ("chain", "not a Sepolia endpoint"),
-        ("gas", "more gas"),
+        ("gas", "more than the board allows"),
     ] {
         let b = Board::new(59);
         b.run(1);
-        b.join_home();
         b.consent();
+        b.join_home();
         match case {
             "pending" => b.p.chain.inject_foreign(&b.address(), true),
             "chain" => b.p.chain.chain_id.store(1, Ordering::SeqCst),
-            _ => b.p.chain.estimate.store(200_000, Ordering::SeqCst),
+            // 330,000 plus the 25 % margin passes the 400,000 cap.
+            _ => b.p.chain.estimate.store(330_000, Ordering::SeqCst),
         }
         b.fund(3);
         b.run(60);
@@ -2509,81 +2698,91 @@ fn each_check_before_sending_stops_the_bond() {
     }
 }
 
-/// Q: the tap is refused when settings cannot be read, and re-checked by the worker against
-/// the settings as they are when it acts.
+/// Q: stored consent is acted on only with readable, agreeing settings, re-read when the
+/// consent appears.
 #[test]
-fn the_tap_is_checked_by_the_handler_and_again_by_the_worker() {
+fn consent_is_checked_against_the_settings_when_it_appears() {
     let b = Board::new(60);
+    b.p.set(KEY_BENCH, "1").unwrap();
     b.p.faults.lock().unwrap().get.insert("contract".into());
     let b = b.reboot();
     b.run(1);
+    b.consent_unchecked();
     b.join_home();
-    assert_eq!(
-        b.post("/api/start", Via::Hotspot, json!({}), None).status,
-        409
-    );
+    b.run(10);
+    assert_eq!(b.page()["registration"]["status"], "failed");
+    assert_eq!(b.p.setting(KEY_SLASH), None);
+    // A conflicting setting stored after boot, then consent: no key, nothing signed.
     let b = Board::new(61);
+    b.p.set(KEY_BENCH, "1").unwrap();
     b.run(1);
-    b.join_home();
-    assert_eq!(
-        b.post("/api/start", Via::Hotspot, json!({}), None).status,
-        200
-    );
     b.p.set("contract", "0x000000000000000000000000000000000000dead")
         .unwrap();
-    b.run(2);
-    assert_eq!(b.p.setting(KEY_CONSENT), None);
+    b.consent_unchecked();
+    b.join_home();
+    b.run(10);
     assert_eq!(b.p.setting(KEY_SLASH), None);
-    // A setting that becomes unreadable between the tap and the worker: nothing is written.
+    assert_eq!(b.page()["registration"]["status"], "failed");
+    // A setting that becomes unreadable before the consent is noticed: nothing is written.
     let b = board_with_key(66, &[]);
     b.run(1);
-    b.join_home();
-    assert_eq!(
-        b.post("/api/start", Via::Hotspot, json!({}), None).status,
-        200
-    );
     b.p.faults.lock().unwrap().get.insert("epoch".into());
+    b.consent_unchecked();
     b.run(2);
-    assert_eq!(b.p.setting(KEY_CONSENT), None);
     assert!(b.state()["fault"].as_str().unwrap().contains("epoch"));
+    let writes =
+        b.p.calls
+            .lock()
+            .unwrap()
+            .iter()
+            // The boot's own counters (the bench mark's count) are not decisions.
+            .filter(|c| c.starts_with("set ") && *c != "set wallet_addr" && *c != "set bench")
+            .count();
+    assert_eq!(
+        writes, 1,
+        "only the test's own bond_ok (and the public address)"
+    );
 }
 
-/// Q: Finish only when the board is really ready.
+/// Q: the board finishes only when it is really ready.
 #[test]
-fn finish_waits_until_the_board_is_ready() {
+fn finished_waits_until_the_board_is_ready() {
     let b = Board::new(62);
     b.run(1);
-    assert_eq!(
-        b.post("/api/finish", Via::Hotspot, json!({}), None).status,
-        409,
-        "no Wi-Fi, no settings"
-    );
+    assert_eq!(b.page()["finished"], false, "no Wi-Fi, no settings");
     let contract = [
         ("ssid", HOME),
         ("pass", HOME_PASS),
         ("contract", network::STAKING_CONTRACT),
     ];
-    for marker in [KEY_CONSENT, KEY_IN_PROGRESS] {
+    let marker = KEY_CONSENT;
+    {
         let mut settings = contract.to_vec();
         settings.push((marker, "1"));
         let b = board_with(63, SetupReason::Button, &settings);
         b.run(10);
-        assert_eq!(b.state()["can_finish"], false, "{marker}");
-        assert_eq!(
-            b.post("/api/finish", Via::Hotspot, json!({}), None).status,
-            409,
-            "{marker}"
-        );
+        b.join_home();
+        b.run(30);
+        assert_eq!(b.page()["finished"], false, "{marker}");
+        assert_eq!(b.p.restarts.load(Ordering::SeqCst), 0, "{marker}");
         assert_eq!(setup_needed(&b.p), Some(SetupNeeded::Unfinished));
     }
+    // A stray setup_wip (no consent, no record behind it) is removed, not followed: the
+    // board finishes.
+    let mut settings = contract.to_vec();
+    settings.push((KEY_IN_PROGRESS, "1"));
+    let b = board_with(65, SetupReason::Button, &settings);
+    b.run(10);
+    assert_eq!(b.p.setting(KEY_IN_PROGRESS), None);
+    b.join_home();
+    b.run(30);
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 1);
     let b = board_with(64, SetupReason::Button, &contract);
     b.p.faults.lock().unwrap().set.insert("pass".into());
     b.join_home();
-    assert_eq!(
-        b.post("/api/finish", Via::Hotspot, json!({}), None).status,
-        409,
-        "the Wi-Fi did not save"
-    );
+    b.run(120);
+    assert_eq!(b.page()["finished"], false, "the Wi-Fi did not save");
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 0);
 }
 
 /// Q: a button press in the future does not count.
@@ -2591,8 +2790,8 @@ fn finish_waits_until_the_board_is_ready() {
 fn a_future_button_press_does_not_count() {
     let b = Board::new(65);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     *b.p.button.lock().unwrap() = Some(b.p.clock.now() + Duration::from_secs(60));
     let r = b.post(
         "/api/backup",
@@ -2730,7 +2929,7 @@ fn a_key_written_after_boot_is_used_not_replaced() {
 /// "exiting"; the disagreement is shown and resolved by asking again.
 #[test]
 fn a_disagreement_about_staked_is_not_called_an_exit() {
-    let b = board_with_key(74, &[]);
+    let b = board_with_key(74, &[(KEY_CONSENT, "1")]);
     b.p.chain.set_staked(&vector_operator());
     *b.p.chain.staked_liar.lock().unwrap() = Some((network::RPC_URLS[0].to_string(), false));
     b.run(1);
@@ -2743,16 +2942,6 @@ fn a_disagreement_about_staked_is_not_called_an_exit() {
             "{s}"
         );
     }
-    let s = b.state();
-    assert_eq!(s["start_refused"], Value::Null);
-    assert_eq!(
-        s["chain"]["status"], "staked",
-        "two of three endpoints say it is bonded"
-    );
-    assert_eq!(
-        b.post("/api/start", Via::Hotspot, json!({}), None).status,
-        200
-    );
     b.run(60);
     let s = b.state();
     assert_eq!(s["step"], "authorized", "{s}");
@@ -2768,8 +2957,8 @@ fn a_disagreement_about_staked_is_not_called_an_exit() {
 fn one_endpoints_nonce_does_not_end_a_waiting_bond() {
     let b = Board::new(75);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.fund(3);
     b.run(20);
     *b.p.chain.nonce_liar.lock().unwrap() = Some((network::RPC_URLS[0].to_string(), 1));
@@ -2790,8 +2979,8 @@ fn one_endpoints_nonce_does_not_end_a_waiting_bond() {
 fn one_dead_endpoint_does_not_stop_a_verdict() {
     let b = Board::new(76);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     let address = b.address();
     b.p.chain.inject_foreign(&address, false);
     b.p.chain
@@ -2824,8 +3013,8 @@ fn one_dead_endpoint_does_not_stop_a_verdict() {
 fn an_unseen_bond_still_gets_a_higher_fee() {
     let b = Board::new(77);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.p.chain
         .broadcast
         .store(BROADCAST_REFUSE, Ordering::SeqCst);
@@ -2837,8 +3026,8 @@ fn an_unseen_bond_still_gets_a_higher_fee() {
     // An endpoint that already has it says so: no error for the owner.
     let b = Board::new(78);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.fund(3);
     b.run(20);
     // Endpoints still hold it but say they do not know it: the board sends it again and
@@ -2902,8 +3091,8 @@ fn the_bond_record_fits_its_stated_length() {
 fn a_bond_record_is_followed_even_beside_hand_written_operator_settings() {
     let b = Board::new(81);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.fund(3);
     b.run(20);
     let record = b.p.setting(KEY_BOND_TX).unwrap();
@@ -2933,20 +3122,18 @@ fn a_bond_record_is_followed_even_beside_hand_written_operator_settings() {
     assert!(b.p.chain.is_staked(&address));
 }
 
-/// 9: the worker's own cancel check: a record that appears after the handler said yes.
+/// 9: the worker's own check before it drops consent at the field deadline: a record that
+/// appears in the store meanwhile keeps the consent.
 #[test]
-fn the_worker_refuses_a_cancel_once_a_record_exists() {
+fn the_worker_keeps_consent_once_a_record_exists() {
     let b = Board::new(82);
     b.run(1);
-    b.join_home();
     b.consent();
-    assert_eq!(
-        b.post("/api/cancel", Via::Hotspot, json!({}), None).status,
-        200
-    );
+    b.join_home();
+    b.run(19 * 60);
     b.p.set(KEY_BOND_TX, &format!("0 1 1 0x{}", "c".repeat(64)))
         .unwrap();
-    b.run(2);
+    b.run(2 * 60);
     assert_eq!(b.p.setting(KEY_CONSENT).as_deref(), Some("1"));
 }
 
@@ -2955,8 +3142,8 @@ fn the_worker_refuses_a_cancel_once_a_record_exists() {
 fn nothing_is_signed_when_consent_cannot_be_read() {
     let b = Board::new(83);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.p.faults.lock().unwrap().get.insert(KEY_CONSENT.into());
     b.fund(3);
     b.run(60);
@@ -2973,8 +3160,8 @@ fn nothing_is_signed_when_consent_cannot_be_read() {
 fn one_empty_sweep_is_not_enough_and_a_free_nonce_resets_the_count() {
     let b = Board::new(84);
     b.run(1);
-    b.join_home();
     b.consent();
+    b.join_home();
     b.fund(3);
     b.run(20);
     // Every endpoint reports the nonce as used (1) or not (off).
@@ -3023,4 +3210,1035 @@ fn a_nonce_with_a_wrong_mac_is_refused() {
         .status,
         401
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The prefunded flow: consent from the bench only, no bond steps on the page.
+
+/// No request, on either side, in any state, makes a wallet, signs, sends or changes the
+/// consent: the routes that did (start, cancel, retry, finish) are gone, and nothing else
+/// reaches the chain engine.
+#[test]
+fn no_request_in_any_state_creates_a_wallet_signs_or_changes_consent() {
+    let routes = [
+        "/",
+        "/index.html",
+        "/api/state",
+        "/api/scan",
+        "/api/start",
+        "/api/cancel",
+        "/api/retry",
+        "/api/finish",
+        "/api/backup",
+        "/api/challenge",
+        "/api/login",
+        "/api/logout",
+        "/api/consent",
+        "/api/bond",
+        "/api/fund",
+        "/api/keep",
+        "/api/stay",
+        "/wallet.svg",
+    ];
+    let guarded = |b: &Board| {
+        (
+            b.p.setting(KEY_SLASH),
+            b.p.setting(KEY_CONSENT),
+            b.p.setting(KEY_BOND_TX),
+            b.p.setting(KEY_BOND_FAILS),
+            b.p.setting(KEY_DEFERRED),
+            b.p.setting(KEY_BENCH),
+            b.p.setting(KEY_WALLET_ADDR),
+            b.p.setting("operator_sig"),
+            b.p.chain.own().len(),
+        )
+    };
+    let hit = |b: &Board, token: Option<&str>| {
+        b.p.press_button();
+        for path in routes {
+            for via in [Via::Hotspot, Via::Lan] {
+                let session = if via == Via::Lan { token } else { None };
+                for method in [Method::Get, Method::Head, Method::Post] {
+                    let body = json!({"confirm": crate::BACKUP_CONFIRM, "ssid": HOME, "password": HOME_PASS});
+                    let r = b.call(method, path, via, body, session);
+                    let text = String::from_utf8_lossy(r.body.bytes()).to_string();
+                    if path != "/api/backup" {
+                        assert!(
+                            !text.contains(&b.p.setting(KEY_SLASH).unwrap_or("-".repeat(64))),
+                            "{path}"
+                        );
+                    }
+                }
+            }
+        }
+    };
+    // Each state with the worker idle on its own: a fresh board; Wi-Fi only on its saved
+    // network; consent stored and waiting for funds; bonded and authorized.
+    let fresh = Board::new(90);
+    let wifi_only = board_with(
+        91,
+        SetupReason::Button,
+        &[("ssid", HOME), ("pass", HOME_PASS)],
+    );
+    let waiting = board_with(
+        92,
+        SetupReason::NotConfigured,
+        &[("ssid", HOME), ("pass", HOME_PASS), (KEY_CONSENT, "1")],
+    );
+    let bonded = board_with_key(
+        93,
+        &[
+            ("ssid", HOME),
+            ("pass", HOME_PASS),
+            ("operator", &vector_operator()),
+            ("operator_sig", vector()["operatorSig"].as_str().unwrap()),
+        ],
+    );
+    for (name, b) in [
+        ("fresh", fresh),
+        ("wifi only", wifi_only),
+        ("waiting", waiting),
+        ("bonded", bonded),
+    ] {
+        b.run(10);
+        let before = guarded(&b);
+        let restarts = b.p.restarts.load(Ordering::SeqCst);
+        // Only `/api/stay` restarts a board, and only one that was set up when it came here.
+        let may_restart = b.page()["set_up"] == true;
+        let token =
+            matches!(b.state()["wifi"]["status"].as_str(), Some("connected")).then(|| b.login());
+        hit(&b, token.as_deref());
+        b.run(5);
+        hit(&b, token.as_deref());
+        b.run(5);
+        assert_eq!(guarded(&b), before, "{name}");
+        let after = b.p.restarts.load(Ordering::SeqCst);
+        assert!(after == restarts || may_restart, "{name}: restarted");
+    }
+}
+
+/// A second Connect while a join from the page is under way is refused, and the first join
+/// goes on to its end with its own password (a double tap used to post an empty one).
+#[test]
+fn a_second_join_while_one_is_in_flight_is_refused() {
+    let b = Board::new(130);
+    b.run(1);
+    let post = |ssid: &str, password: &str| {
+        b.post(
+            "/api/wifi",
+            Via::Hotspot,
+            json!({"ssid": ssid, "password": password}),
+            None,
+        )
+    };
+    assert_eq!(post(HOME, HOME_PASS).status, 200);
+    // At once (the request is pending) and after the join has started.
+    let r = post(HOME, "");
+    assert_eq!(r.status, 409);
+    assert!(String::from_utf8_lossy(r.body.bytes()).contains("already connecting"));
+    b.run(1);
+    assert_eq!(b.state()["wifi"]["status"], "joining");
+    assert_eq!(post("Neighbours", "other-password").status, 409);
+    b.run(10);
+    let s = b.state();
+    assert_eq!(s["wifi"]["status"], "connected", "{s}");
+    assert_eq!(s["wifi"]["ssid"], HOME);
+    // Once it has ended, another may be asked for.
+    assert_eq!(post("Neighbours", "other-password").status, 200);
+}
+
+/// "Keep this network and finish" on a set-up board brought back to move it: hotspot only,
+/// only for a board that was set up, never while a join from the page is in flight; it
+/// writes nothing and restarts the board as a node through the finish path.
+#[test]
+fn a_set_up_board_can_keep_its_network_and_finish() {
+    let stay = |b: &Board, via: Via| b.post("/api/stay", via, json!({}), None).status;
+    // A first-run board: nothing to keep.
+    let fresh = Board::new(131);
+    fresh.run(3);
+    assert_eq!(stay(&fresh, Via::Hotspot), 409);
+    // A set-up board, entered with the button.
+    let settings = [
+        ("ssid", HOME),
+        ("pass", HOME_PASS),
+        ("contract", crate::network::STAKING_CONTRACT),
+    ];
+    let b = board_with(132, SetupReason::Button, &settings);
+    b.run(5);
+    assert_eq!(b.page()["set_up"], true);
+    // Over the home network: never (no listener there on the device; refused here too).
+    assert_ne!(stay(&b, Via::Lan), 200);
+    // While a join from the page is under way: refused.
+    let r = b.post(
+        "/api/wifi",
+        Via::Hotspot,
+        json!({"ssid": "Neighbours", "password": "other-password"}),
+        None,
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(stay(&b, Via::Hotspot), 409);
+    b.run(15);
+    let stored = b.p.settings_snapshot();
+    assert_eq!(stay(&b, Via::Hotspot), 200);
+    assert_eq!(b.page()["restarting"], true);
+    b.run(6);
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 1);
+    assert_eq!(b.p.settings_snapshot(), stored, "nothing written");
+    assert_eq!(b.p.setting("ssid").as_deref(), Some(HOME));
+}
+
+/// The build-time contact line: control characters dropped, length bounded, empty is none;
+/// the state carries it as `contact` (null in a build without one).
+#[test]
+fn the_contact_line_is_cleaned_and_served() {
+    use crate::setup::clean_contact;
+    assert_eq!(clean_contact(None), None);
+    assert_eq!(clean_contact(Some("  ")), None);
+    assert_eq!(
+        clean_contact(Some(" Ana\n<ana@example.org>\t ")).as_deref(),
+        Some("Ana<ana@example.org>")
+    );
+    assert_eq!(clean_contact(Some(&"x".repeat(500))).unwrap().len(), 120);
+    let b = Board::new(133);
+    let s = b.page();
+    assert!(s.get("contact").is_some(), "{s}");
+    assert_eq!(s["contact"], json!(crate::setup::contact()));
+}
+
+/// A bond the registry keeps refusing is tried three times in all, ten minutes apart, then
+/// never again, across reboots; the reason and the count are in the state and the log.
+#[test]
+fn an_unattended_revert_is_retried_a_bounded_number_of_times() {
+    // On the bench: on its saved network, consent stored, no field deadline.
+    let b = board_with(
+        94,
+        SetupReason::NotConfigured,
+        &[
+            ("ssid", HOME),
+            ("pass", HOME_PASS),
+            (KEY_CONSENT, "1"),
+            (KEY_BENCH, "1"),
+        ],
+    );
+    b.run(5);
+    b.p.chain.revert_all.store(true, Ordering::SeqCst);
+    b.fund(100);
+    b.run(30);
+    assert_eq!(b.sent(), 1);
+    b.p.chain.mine();
+    b.run(60);
+    assert_eq!(b.p.setting(KEY_BOND_FAILS).as_deref(), Some("1"));
+    assert_eq!(
+        b.page()["registration"]["status"],
+        "running",
+        "a retry is coming"
+    );
+    b.run(8 * 60);
+    assert_eq!(b.sent(), 1, "not before ten minutes");
+    for tries in 2..=3 {
+        b.run(3 * 60);
+        assert_eq!(b.sent(), tries);
+        b.p.chain.mine();
+        b.run(60);
+        assert_eq!(b.p.setting(KEY_BOND_FAILS), Some(tries.to_string()));
+        b.run(8 * 60);
+    }
+    let page = b.page();
+    assert_eq!(page["registration"]["status"], "failed", "{page}");
+    assert!(page["registration"].get("reason").is_none(), "{page}");
+    assert!(b.setup.status_line().contains("3 times"));
+    b.run(40 * 60);
+    assert_eq!(b.sent(), 3, "never a fourth");
+    // The bound holds across a reboot (the count is in flash).
+    let b = b.reboot();
+    b.run(30 * 60);
+    assert_eq!(b.sent(), 3);
+    assert_eq!(b.page()["registration"]["status"], "failed");
+    assert_eq!(
+        b.p.setting(KEY_CONSENT).as_deref(),
+        Some("1"),
+        "the bench decides"
+    );
+    // In the field (the bench mark gone) a registration that cannot go on is deferred to
+    // the bench at once: an unlisted node, with consent, the count and the key kept.
+    let key = b.p.setting(KEY_SLASH);
+    b.p.remove(KEY_BENCH).unwrap();
+    b.run(150);
+    assert_eq!(b.sent(), 3);
+    assert_eq!(b.p.setting(KEY_DEFERRED).as_deref(), Some("1"));
+    assert_eq!(b.p.setting(KEY_CONSENT).as_deref(), Some("1"));
+    assert_eq!(b.p.setting(KEY_BOND_FAILS).as_deref(), Some("3"));
+    assert_eq!(b.p.setting(KEY_SLASH), key);
+    assert_eq!(setup_needed(&b.p), None, "a node meanwhile");
+    assert!(b.p.restarts.load(Ordering::SeqCst) >= 1);
+    // Staked meanwhile (by hand, with the backup key): staked wins over the failure.
+    let b = board_with(
+        95,
+        SetupReason::NotConfigured,
+        &[
+            ("ssid", HOME),
+            ("pass", HOME_PASS),
+            (KEY_CONSENT, "1"),
+            (KEY_BOND_FAILS, "3"),
+            (KEY_BENCH, "1"),
+        ],
+    );
+    b.run(5);
+    b.p.chain.set_staked(&b.address());
+    b.run(6 * 60);
+    assert_eq!(b.state()["step"], "authorized");
+}
+
+/// The field deadline: without the bench mark, a registration that is not going anywhere
+/// is deferred to the bench 20 minutes after the board is first online, and the board runs
+/// as an unlisted node with consent, record and key kept. The deadline starts again at every
+/// boot, so a power cycle in someone's home never leaves a board waiting for ever; the bench
+/// has no deadline.
+#[test]
+fn the_field_deadline_defers_registration_and_survives_a_power_cycle() {
+    let b = Board::new(96);
+    b.run(1);
+    b.consent();
+    let key = b.p.setting(KEY_SLASH).unwrap();
+    b.join_home();
+    b.run(60);
+    assert_eq!(b.page()["registration"]["status"], "running");
+    b.run(18 * 60);
+    assert_eq!(b.p.setting(KEY_DEFERRED), None, "not before 20 minutes");
+    b.run(2 * 60);
+    assert_eq!(b.p.setting(KEY_DEFERRED).as_deref(), Some("1"));
+    assert_eq!(
+        b.p.setting(KEY_CONSENT).as_deref(),
+        Some("1"),
+        "kept for the bench"
+    );
+    assert_eq!(b.p.setting(KEY_SLASH).as_deref(), Some(key.as_str()));
+    assert_eq!(setup_needed(&b.p), None);
+    b.run(6);
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 1);
+    assert_eq!(b.sent(), 0);
+    // A later field session (BOOT, to change the Wi-Fi) runs no chain work at all.
+    let calls = b.rpc_total();
+    *b.p.reason.lock().unwrap() = SetupReason::Button;
+    let b = b.reboot();
+    b.run(1);
+    b.fund(100);
+    b.run(30 * 60);
+    assert_eq!(b.sent(), 0, "nothing signed while deferred");
+    assert_eq!(b.rpc_total(), calls);
+
+    // Powered off and on in a home, never set up from the page: the saved network is joined
+    // at boot and the deadline runs from there (it used to wait for ever).
+    for fails in [None, Some("3")] {
+        let mut settings = vec![("ssid", HOME), ("pass", HOME_PASS), (KEY_CONSENT, "1")];
+        if let Some(n) = fails {
+            settings.push((KEY_BOND_FAILS, n));
+        }
+        let b = board_with(97, SetupReason::NotConfigured, &settings);
+        b.run(19 * 60);
+        if fails.is_none() {
+            assert_eq!(b.p.setting(KEY_DEFERRED), None);
+            b.run(2 * 60);
+        }
+        assert_eq!(b.p.setting(KEY_DEFERRED).as_deref(), Some("1"), "{fails:?}");
+        b.run(100);
+        assert_eq!(b.p.restarts.load(Ordering::SeqCst), 1, "{fails:?}");
+        assert_eq!(setup_needed(&b.p), None);
+    }
+
+    // A deferral that cannot be saved says so and is tried again.
+    let b = Board::new(98);
+    b.run(1);
+    b.consent();
+    b.join_home();
+    b.p.faults.lock().unwrap().set.insert(KEY_DEFERRED.into());
+    b.run(21 * 60);
+    assert!(b.page()["settings_error"].is_string());
+    assert_eq!(b.page()["finished"], false);
+    b.p.faults.lock().unwrap().set.clear();
+    b.run(15);
+    assert_eq!(b.p.setting(KEY_DEFERRED).as_deref(), Some("1"));
+
+    // The bench: no deadline.
+    let b = board_with(
+        99,
+        SetupReason::NotConfigured,
+        &[
+            ("ssid", HOME),
+            ("pass", HOME_PASS),
+            (KEY_CONSENT, "1"),
+            (KEY_BENCH, "1"),
+        ],
+    );
+    b.run(90 * 60);
+    assert_eq!(b.p.setting(KEY_DEFERRED), None);
+    assert_eq!(b.page()["registration"]["status"], "running");
+}
+
+/// Funds that arrive just before the field deadline win: the bond goes ahead.
+#[test]
+fn a_board_that_can_pay_at_the_deadline_bonds() {
+    let b = Board::new(120);
+    b.run(1);
+    b.consent();
+    b.join_home();
+    b.run(19 * 60 + 50);
+    b.fund(100);
+    b.run(60);
+    assert_eq!(b.p.setting(KEY_DEFERRED), None);
+    assert_eq!(b.sent(), 1);
+    b.p.chain.mine();
+    b.run(60);
+    assert_eq!(b.page()["registration"]["status"], "done");
+    b.run(10);
+    assert!(b.p.restarts.load(Ordering::SeqCst) >= 1);
+    assert_eq!(b.p.setting(KEY_DEFERRED), None);
+}
+
+/// A bond that is sent and never mined holds a field board until the hard deadline, then is
+/// left to the bench: the record is kept, nothing more is signed, and the bench follows it
+/// to its end.
+#[test]
+fn a_bond_never_mined_is_left_to_the_bench_at_the_hard_deadline() {
+    let b = Board::new(121);
+    b.run(1);
+    b.consent();
+    b.join_home();
+    b.fund(100);
+    b.run(5 * 60);
+    assert!(b.sent() >= 1);
+    b.run(40 * 60);
+    assert_eq!(
+        b.p.setting(KEY_DEFERRED),
+        None,
+        "a bond on its way wins at 20 minutes"
+    );
+    b.run(20 * 60);
+    assert_eq!(b.p.setting(KEY_DEFERRED).as_deref(), Some("1"));
+    let record = b.p.setting(KEY_BOND_TX);
+    assert!(record.is_some(), "the record is kept");
+    let sent = b.sent();
+    b.run(30 * 60);
+    assert_eq!(b.sent(), sent, "nothing re-signed");
+    assert_eq!(setup_needed(&b.p), None);
+    // The bench: the mark, a reboot into setup mode, the record followed to its end.
+    b.p.set(KEY_BENCH, "1").unwrap();
+    assert_eq!(setup_needed(&b.p), Some(SetupNeeded::Unfinished));
+    let b = b.reboot();
+    b.p.chain.mine();
+    b.run(5 * 60);
+    assert_eq!(b.page()["registration"]["status"], "done");
+    assert_eq!(
+        b.p.setting(KEY_DEFERRED),
+        None,
+        "removed with the registration"
+    );
+    assert_eq!(b.p.setting(KEY_BOND_TX), None);
+}
+
+/// The console's status line: the address and the registration, never the key.
+#[test]
+fn the_status_line_names_the_address_not_the_key() {
+    let b = Board::new(99);
+    b.run(1);
+    assert!(b
+        .setup
+        .status_line()
+        .contains("wallet=none registration=none"));
+    b.consent();
+    let line = b.setup.status_line();
+    let address = checksum_address(&b.address());
+    assert!(line.contains(&format!("wallet={address}")), "{line}");
+    assert!(line.contains("registration=running"), "{line}");
+    assert!(!line.contains(&b.secret()), "{line}");
+}
+
+/// A brand file is trusted source, but it cannot quietly add script: both pages have the same
+/// number of script elements, and neither has an inline event handler attribute.
+#[test]
+fn a_brand_cannot_add_script() {
+    let count = |page: &[u8]| {
+        String::from_utf8_lossy(page)
+            .to_ascii_lowercase()
+            .matches("<script")
+            .count()
+    };
+    assert_eq!(count(PAGE), count(BRANDED));
+    assert_eq!(count(PAGE), 1);
+    for (name, page) in [("neutral", PAGE), ("branded", BRANDED)] {
+        let text = String::from_utf8_lossy(page).to_ascii_lowercase();
+        let bytes = text.as_bytes();
+        for (at, _) in text.match_indices("on") {
+            let before = at.checked_sub(1).map(|i| bytes[i]);
+            if !matches!(
+                before,
+                Some(b' ' | b'\n' | b'\t' | b'\r' | b'/' | b'"' | b'\'')
+            ) {
+                continue;
+            }
+            let rest = &bytes[at + 2..];
+            let letters = rest.iter().take_while(|b| b.is_ascii_lowercase()).count();
+            let after = rest[letters..]
+                .iter()
+                .find(|b| !b.is_ascii_whitespace())
+                .copied();
+            assert!(
+                letters == 0 || after != Some(b'='),
+                "{name}: an inline event handler near byte {at}: {}",
+                &text[at..(at + 30).min(text.len())]
+            );
+        }
+    }
+}
+
+/// The Wi-Fi pair is written as marker, password, name, unmark: a power cut at any point
+/// leaves no Wi-Fi (setup mode with the hotspot), never a name with the wrong password.
+#[test]
+fn a_power_cut_in_the_wifi_write_never_leaves_a_half_pair() {
+    for cut in 0..=4 {
+        let b = board_with(
+            131,
+            SetupReason::Button,
+            &[
+                (KEY_SSID, "Old"),
+                (KEY_PASS, "old-password"),
+                ("contract", network::STAKING_CONTRACT),
+            ],
+        );
+        b.run(5);
+        b.p.faults.lock().unwrap().writes_left = Some(cut);
+        b.join(HOME, HOME_PASS);
+        b.run(5);
+        b.p.faults.lock().unwrap().writes_left = None;
+        let (ssid, pass, wip) = (
+            b.p.setting(KEY_SSID),
+            b.p.setting(KEY_PASS),
+            b.p.setting(KEY_WIFI_WIP),
+        );
+        match cut {
+            0 => {
+                assert_eq!(
+                    (ssid.as_deref(), pass.as_deref()),
+                    (Some("Old"), Some("old-password"))
+                );
+                assert_eq!(setup_needed(&b.p), None, "the old pair still stands");
+            }
+            1..=3 => {
+                assert_eq!(wip.as_deref(), Some("1"), "cut {cut}");
+                assert_eq!(setup_needed(&b.p), Some(SetupNeeded::NoWifi), "cut {cut}");
+                let b = b.reboot();
+                b.run(5);
+                assert_eq!(b.page()["wifi"]["saved"], Value::Null, "cut {cut}");
+            }
+            _ => {
+                assert_eq!(
+                    (ssid.as_deref(), pass.as_deref()),
+                    (Some(HOME), Some(HOME_PASS))
+                );
+                assert_eq!(wip, None);
+                assert_eq!(setup_needed(&b.p), None);
+            }
+        }
+    }
+}
+
+/// After a page join the board checks that the network reaches the internet before it calls
+/// itself set up. Without internet the page says so, and the owner may keep the network
+/// anyway (which touches nothing but that choice) or the check passes later.
+#[test]
+fn a_network_without_internet_is_said_and_can_be_kept() {
+    let b = Board::new(130);
+    b.run(1);
+    b.p.chain.down.store(true, Ordering::SeqCst);
+    b.join(HOME, HOME_PASS);
+    b.run(5);
+    let page = b.page();
+    assert_eq!(page["internet"], "unreachable", "{page}");
+    assert_eq!(page["finished"], false);
+    b.run(60);
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 0);
+    assert!(
+        b.rpc("eth_chainId") <= 12,
+        "bounded: {}",
+        b.rpc("eth_chainId")
+    );
+    assert_eq!(b.rpc_total(), b.rpc("eth_chainId"));
+    assert_ne!(b.post("/api/keep", Via::Lan, json!({}), None).status, 200);
+    let before = b.p.store.lock().unwrap().clone();
+    assert_eq!(
+        b.post("/api/keep", Via::Hotspot, json!({}), None).status,
+        200
+    );
+    assert_eq!(*b.p.store.lock().unwrap(), before, "keep writes nothing");
+    assert_eq!(b.page()["internet"], "kept");
+    assert_eq!(b.page()["finished"], true);
+    b.run(10);
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 1);
+    assert_eq!(b.p.setting(KEY_SLASH), None);
+    assert_eq!(b.p.setting(KEY_CONSENT), None);
+
+    // The internet comes back: the next round passes and the board finishes by itself.
+    let b = Board::new(133);
+    b.run(1);
+    b.p.chain.down.store(true, Ordering::SeqCst);
+    b.join(HOME, HOME_PASS);
+    b.run(5);
+    assert_eq!(b.page()["internet"], "unreachable");
+    b.p.chain.down.store(false, Ordering::SeqCst);
+    b.run(35);
+    assert_eq!(b.page()["internet"], "ok");
+    b.run(10);
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 1);
+    // Nothing to keep once it is reached (and none before a page join).
+    let b = Board::new(134);
+    b.run(1);
+    assert_eq!(
+        b.post("/api/keep", Via::Hotspot, json!({}), None).status,
+        409
+    );
+    b.join_home();
+    assert_eq!(
+        b.post("/api/keep", Via::Hotspot, json!({}), None).status,
+        409
+    );
+}
+
+/// A `setup_wip` with no consent and no bond record is removed at once, with no chain
+/// requests (it used to prepare a bond for ever).
+#[test]
+fn a_stray_settings_marker_is_removed_without_chain_work() {
+    let b = board_with(
+        132,
+        SetupReason::Button,
+        &[
+            (KEY_SSID, HOME),
+            (KEY_PASS, HOME_PASS),
+            ("contract", network::STAKING_CONTRACT),
+            (KEY_IN_PROGRESS, "1"),
+        ],
+    );
+    b.run(30 * 60);
+    assert_eq!(b.p.setting(KEY_IN_PROGRESS), None);
+    assert_eq!(b.rpc_total(), 0);
+    // With consent stored it is the authorize step's and stays.
+    let b = board_with(
+        135,
+        SetupReason::NotConfigured,
+        &[
+            (KEY_SSID, HOME),
+            (KEY_PASS, HOME_PASS),
+            (KEY_IN_PROGRESS, "1"),
+            (KEY_CONSENT, "1"),
+            (KEY_BENCH, "1"),
+        ],
+    );
+    b.run(60);
+    assert_eq!(b.p.setting(KEY_IN_PROGRESS).as_deref(), Some("1"));
+}
+
+/// The wallet's public address is stored for the console when the key is made, and when a key
+/// is loaded without it; the status line names the bench mark and the deferral.
+#[test]
+fn the_wallet_address_is_stored_and_the_status_names_the_marks() {
+    let b = Board::new(136);
+    b.run(1);
+    assert_eq!(b.p.setting(KEY_WALLET_ADDR), None);
+    assert!(b.setup.status_line().contains("bench=0 deferred=0"));
+    b.p.set(KEY_BENCH, "1").unwrap();
+    b.consent();
+    assert_eq!(
+        b.p.setting(KEY_WALLET_ADDR),
+        Some(checksum_address(&b.address()))
+    );
+    assert!(b.setup.status_line().contains("bench=1 deferred=0"));
+    let b = board_with_key(137, &[]);
+    b.run(1);
+    assert_eq!(
+        b.p.setting(KEY_WALLET_ADDR),
+        Some(checksum_address(&vector_operator()))
+    );
+    let line = b.setup.status_line();
+    assert!(!line.contains(&b.secret().trim_start_matches("0x")[..16]));
+}
+
+/// What counts as "a bond on its way" (it keeps a field board in setup mode until the hard
+/// deadline): a staked address waiting for its authorization, and a bond being prepared.
+#[test]
+fn staked_and_prepared_bonds_count_as_in_flight() {
+    let b = Board::new(138);
+    b.run(1);
+    let now = b.p.now();
+    let mut s = b.setup.lock();
+    assert!(!crate::setup::bond_in_flight(&s));
+    s.chain.staked = Some((true, now));
+    assert!(
+        crate::setup::bond_in_flight(&s),
+        "staked, not yet authorized"
+    );
+    s.chain.staked = None;
+    s.chain.prep.started = Some(now);
+    assert!(crate::setup::bond_in_flight(&s), "being prepared");
+}
+
+/// `can_pay`: the balance must cover the bond plus the fee at today's quote, and the fee must
+/// be under the ceiling whatever the balance.
+#[test]
+fn can_pay_needs_the_fee_and_respects_the_ceiling() {
+    use crate::bond::Chain;
+    use shadenode::chain::Fees;
+    let bond = wei(1);
+    let mut c = Chain {
+        bond_wei: Some(bond.clone()),
+        ..Default::default()
+    };
+    let quote = |gwei_fee: u64| Fees {
+        max_fee: gwei(gwei_fee),
+        priority: gwei(1),
+    };
+    c.fees = Some((quote(1), Duration::ZERO));
+    // Before an estimate the board plans with the gas cap.
+    let fee = gwei(1) * BigUint::from(network::BOND_GAS_CAP);
+    c.balance = Some((&bond + &fee, Duration::ZERO));
+    assert!(c.can_pay());
+    c.balance = Some((&bond + &fee - 1u32, Duration::ZERO));
+    assert!(!c.can_pay(), "the fee is part of it");
+    c.fees = Some((quote(5), Duration::ZERO));
+    c.balance = Some((wei(1000), Duration::ZERO));
+    assert!(!c.can_pay(), "over the ceiling");
+}
+
+/// Not finished while not connected, and the finish timer starts again after a drop.
+#[test]
+fn the_finish_needs_the_connection_and_its_timer_resets() {
+    let b = Board::new(139);
+    b.run(1);
+    b.join(HOME, HOME_PASS);
+    b.run(5);
+    let finished = |b: &Board| {
+        let s = b.setup.lock();
+        b.setup.finished(&s)
+    };
+    assert!(finished(&b));
+    b.run(60);
+    b.p.drop_connection();
+    b.run(2);
+    assert!(!finished(&b), "not while not connected");
+    b.run(20);
+    assert!(finished(&b), "back on its network");
+    b.run(60);
+    assert_eq!(
+        b.p.restarts.load(Ordering::SeqCst),
+        0,
+        "the cap starts again"
+    );
+    b.run(40);
+    assert_eq!(b.p.restarts.load(Ordering::SeqCst), 1);
+}
+
+/// The public node settings a Wi-Fi-only board gets never replace its own endpoints or
+/// Elders, and the contract (which makes the settings complete) is written last.
+#[test]
+fn node_settings_keep_existing_ones_and_end_with_the_contract() {
+    let p = Board::platform(140);
+    p.set("rpc", "https://own.rpc.example").unwrap();
+    p.set("elders", "own.onion").unwrap();
+    p.calls.lock().unwrap().clear();
+    let b = Board::boot(p);
+    b.run(1);
+    b.join_home();
+    b.run(5);
+    assert_eq!(
+        b.p.setting("rpc").as_deref(),
+        Some("https://own.rpc.example")
+    );
+    assert_eq!(b.p.setting("elders").as_deref(), Some("own.onion"));
+    let sets: Vec<String> = b
+        .p
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| {
+            c.starts_with("set ") && !c.contains("wifi_wip") && *c != "set pass" && *c != "set ssid"
+        })
+        .cloned()
+        .collect();
+    assert_eq!(
+        sets.last().map(String::as_str),
+        Some("set contract"),
+        "{sets:?}"
+    );
+    assert_eq!(b.p.setting("epoch").as_deref(), Some("60"));
+}
+
+/// The revert count: an unparsable one stops new bonds (it is not zero); a revert is counted
+/// before the record goes; the count is removed with the registration.
+#[test]
+fn the_revert_count_is_counted_first_and_cleared_last() {
+    let b = board_with_key(141, &[(KEY_CONSENT, "1"), (KEY_BOND_FAILS, "x")]);
+    b.p.chain.fund(&vector_operator(), &wei(100));
+    b.run(1);
+    b.join_home();
+    b.run(5 * 60);
+    assert_eq!(b.sent(), 0, "an unparsable count is not zero");
+    assert_eq!(b.page()["registration"]["status"], "failed");
+
+    let b = board_with_key(142, &[(KEY_CONSENT, "1")]);
+    b.p.chain.fund(&vector_operator(), &wei(100));
+    b.p.chain.revert_next.store(true, Ordering::SeqCst);
+    b.run(1);
+    b.join_home();
+    b.run(60);
+    assert_eq!(b.sent(), 1);
+    b.p.chain.mine();
+    b.run(60);
+    let calls = b.p.calls.lock().unwrap().clone();
+    let counted = calls.iter().position(|c| c == "set bond_fails").unwrap();
+    let removed = calls.iter().position(|c| c == "remove bond_tx").unwrap();
+    assert!(counted < removed, "counted before the record goes");
+    assert_eq!(b.p.setting(KEY_BOND_FAILS).as_deref(), Some("1"));
+    // The retry goes through and registers: the count goes with it.
+    b.run(11 * 60);
+    b.p.chain.mine();
+    b.run(60);
+    assert_eq!(b.page()["registration"]["status"], "done");
+    assert_eq!(b.p.setting(KEY_BOND_FAILS), None);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Real-chain gas (Sepolia, 2026-12-07), the bench mark's lapse, field boots, and survivors
+
+/// The bond's gas limit follows the estimate plus 25 %, under the 400,000 cap; a record
+/// carries its limit, and an old record (no limit) stands for the old fixed 120,000.
+#[test]
+fn the_bond_gas_limit_follows_the_estimate_under_a_cap() {
+    use crate::bond::{gas_for, Sent};
+    assert_eq!(
+        gas_for(&BigUint::from(270_000u32)),
+        Some(BigUint::from(337_500u32))
+    );
+    assert_eq!(
+        gas_for(&BigUint::from(320_000u32)),
+        Some(BigUint::from(400_000u32))
+    );
+    assert_eq!(gas_for(&BigUint::from(320_001u32)), None);
+    assert_eq!(gas_for(&BigUint::default()), None);
+    let hash = format!("0x{}", "ab".repeat(32));
+    let old = Sent::parse(&format!("4 300 100 {hash}"), Duration::ZERO).unwrap();
+    assert_eq!(old.gas, BigUint::from(network::OLD_BOND_GAS_LIMIT));
+    let new = Sent::parse(&format!("4 300 100 g337500 {hash}"), Duration::ZERO).unwrap();
+    assert_eq!(new.gas, BigUint::from(337_500u32));
+    assert!(Sent::parse(&format!("4 300 100 g400001 {hash}"), Duration::ZERO).is_none());
+    assert!(Sent::parse(&format!("4 300 100 g0 {hash}"), Duration::ZERO).is_none());
+}
+
+/// A bond signed for less gas than `register()` uses is mined and fails, out of gas, as on
+/// Sepolia: an endpoint that under-estimates costs one try, counted, never a stake.
+#[test]
+fn a_bond_with_too_little_gas_fails_on_chain_and_counts_as_a_try() {
+    let b = Board::new(150);
+    b.run(1);
+    b.consent();
+    b.join_home();
+    b.p.chain.estimate.store(200_000, Ordering::SeqCst); // 250,000 < the 270,000 it needs
+    b.fund(3);
+    b.run(20);
+    assert_eq!(b.sent(), 1);
+    assert_eq!(b.p.chain.accepted()[0].gas, 250_000);
+    b.p.chain.mine();
+    b.run(60);
+    assert_eq!(b.p.setting(KEY_BOND_FAILS).as_deref(), Some("1"));
+    assert_ne!(b.state()["step"], "authorized");
+    // The honest estimate then bonds.
+    b.p.chain.estimate.store(270_000, Ordering::SeqCst);
+    b.run(11 * 60);
+    b.p.chain.mine();
+    b.run(60);
+    assert_eq!(b.state()["step"], "authorized", "{}", b.chain());
+}
+
+/// A forgotten bench mark lapses: after BENCH_BOOTS setup-mode boots, at once if it is not a
+/// count, and after BENCH_UPTIME in one session; `set bench 1` starts it again.
+#[test]
+fn a_forgotten_bench_mark_lapses() {
+    let settings = [
+        ("ssid", HOME),
+        ("pass", HOME_PASS),
+        (KEY_CONSENT, "1"),
+        (KEY_BENCH, "1"),
+    ];
+    let mut b = board_with(151, SetupReason::NotConfigured, &settings);
+    for boot in 2..crate::setup::BENCH_BOOTS {
+        assert_eq!(
+            b.p.setting(KEY_BENCH),
+            Some(boot.to_string()),
+            "boot {boot}"
+        );
+        assert!(b.setup.status_line().contains("bench=1"));
+        b = b.reboot();
+    }
+    assert_eq!(b.p.setting(KEY_BENCH).as_deref(), Some("10"));
+    let b = b.reboot();
+    assert_eq!(
+        b.p.setting(KEY_BENCH),
+        None,
+        "lapsed on boot {}",
+        crate::setup::BENCH_BOOTS
+    );
+    assert!(b.setup.status_line().contains("bench=0"));
+    // In the field now: the count of unfinished field sessions starts.
+    assert_eq!(b.p.setting(KEY_FIELD_BOOTS).as_deref(), Some("1"));
+    // The bench marks it again: the count starts again and the field count goes.
+    b.p.set(KEY_BENCH, "1").unwrap();
+    let b = b.reboot();
+    assert_eq!(b.p.setting(KEY_BENCH).as_deref(), Some("2"));
+    assert_eq!(b.p.setting(KEY_FIELD_BOOTS), None);
+
+    // Not a count: lapses at once.
+    let b = board_with(152, SetupReason::NotConfigured, &[(KEY_BENCH, "yes")]);
+    assert_eq!(b.p.setting(KEY_BENCH), None);
+    assert!(b.setup.status_line().contains("bench=0"));
+
+    // Twelve hours in one session.
+    let b = board_with(153, SetupReason::NotConfigured, &settings);
+    b.run(5);
+    assert!(b.p.setting(KEY_BENCH).is_some());
+    b.p.clock
+        .advance(crate::setup::BENCH_UPTIME - Duration::from_secs(10));
+    b.run(5);
+    assert!(b.p.setting(KEY_BENCH).is_some(), "not before twelve hours");
+    b.run(10);
+    assert_eq!(b.p.setting(KEY_BENCH), None);
+    assert!(b.setup.status_line().contains("bench=0"));
+}
+
+/// A board with consent that is power-cycled before any deadline (every 15 minutes) still
+/// ends up running: the fourth unfinished field session defers registration at once.
+#[test]
+fn a_power_cycled_field_board_defers_after_three_sessions() {
+    let settings = [("ssid", HOME), ("pass", HOME_PASS), (KEY_CONSENT, "1")];
+    let mut b = board_with(154, SetupReason::NotConfigured, &settings);
+    for session in 1..=crate::setup::FIELD_BOOTS {
+        assert_eq!(
+            b.p.setting(KEY_FIELD_BOOTS),
+            Some(session.to_string()),
+            "session {session}"
+        );
+        b.run(15 * 60);
+        assert_eq!(b.p.setting(KEY_DEFERRED), None, "session {session}");
+        b = b.reboot();
+    }
+    b.run(30);
+    assert_eq!(b.p.setting(KEY_DEFERRED).as_deref(), Some("1"));
+    assert_eq!(
+        b.p.setting(KEY_CONSENT).as_deref(),
+        Some("1"),
+        "kept for the bench"
+    );
+    assert_eq!(setup_needed(&b.p), None, "runs as a node");
+    assert_eq!(b.sent(), 0);
+    // A count that is not a number counts as spent, never as zero.
+    let mut settings = settings.to_vec();
+    settings.push((KEY_FIELD_BOOTS, "x"));
+    let b = board_with(155, SetupReason::NotConfigured, &settings);
+    b.run(5);
+    assert_eq!(b.p.setting(KEY_DEFERRED).as_deref(), Some("1"));
+    // Nothing to register: nothing counted, nothing written.
+    let b = board_with(156, SetupReason::NoCredentials, &[]);
+    assert_eq!(b.p.setting(KEY_FIELD_BOOTS), None);
+}
+
+/// Deferred: no chain request and no wallet key, whatever else is stored (consent, funds,
+/// a saved network); and consent counts as absent for the engine.
+#[test]
+fn a_deferred_board_does_no_chain_work_and_makes_no_key() {
+    let settings = [
+        ("ssid", HOME),
+        ("pass", HOME_PASS),
+        (KEY_CONSENT, "1"),
+        (KEY_DEFERRED, "1"),
+    ];
+    let b = board_with(157, SetupReason::Button, &settings);
+    b.run(30 * 60);
+    assert_eq!(b.rpc_total(), 0, "no chain request while deferred");
+    assert_eq!(
+        b.p.setting(KEY_SLASH),
+        None,
+        "no wallet key made while deferred"
+    );
+    assert!(b.setup.status_line().contains("registration=deferred"));
+    // The engine's own gates, apart from the worker's: consent does not count while
+    // deferred, so no step is planned and nothing is authorized.
+    let s = b.setup.lock();
+    assert!(s.saved.consent && s.saved.deferred);
+    assert!(!s.saved.consented());
+    assert!(s.chain.plan(&s, Duration::from_secs(3600)).is_none());
+    assert!(!b.setup.chain_due(&s, Duration::from_secs(3600)));
+}
+
+/// Keep: refused before a join, while the check is still running, and on the home side;
+/// only another chain's id, a page or an error is not the internet; a new join restarts it.
+#[test]
+fn keep_and_the_internet_check_are_strict() {
+    let b = Board::new(158);
+    b.run(1);
+    b.p.chain.down.store(true, Ordering::SeqCst);
+    assert_eq!(
+        b.post("/api/keep", Via::Hotspot, json!({}), None).status,
+        409,
+        "before a join"
+    );
+    b.post(
+        "/api/wifi",
+        Via::Hotspot,
+        json!({"ssid": HOME, "password": HOME_PASS}),
+        None,
+    );
+    // Poll by poll: while the check runs, Keep is refused.
+    let mut seen_checking = false;
+    for _ in 0..400 {
+        b.setup.poll();
+        b.p.clock.advance(Duration::from_millis(50));
+        match b.page()["internet"].as_str() {
+            Some("checking") => {
+                seen_checking = true;
+                assert_eq!(
+                    b.post("/api/keep", Via::Hotspot, json!({}), None).status,
+                    409,
+                    "while checking"
+                );
+            }
+            Some("unreachable") => break,
+            _ => {}
+        }
+    }
+    assert!(seen_checking);
+    assert_eq!(b.page()["internet"], "unreachable");
+    assert_ne!(
+        b.post("/api/keep", Via::Lan, json!({}), None).status,
+        200,
+        "home side"
+    );
+    // A new join starts the check again at once: the 30 s retry is not due within the
+    // join's 5 s, so "ok" here can only come from a restarted check.
+    b.p.chain.down.store(false, Ordering::SeqCst);
+    let before = b.rpc("eth_chainId");
+    b.join(HOME, HOME_PASS);
+    assert_eq!(b.page()["internet"], "ok");
+    assert!(b.rpc("eth_chainId") > before);
+
+    // An endpoint answering for another chain is not the internet this board needs.
+    let b = Board::new(159);
+    b.run(1);
+    b.p.chain.chain_id.store(1, Ordering::SeqCst);
+    b.join(HOME, HOME_PASS);
+    b.run(5);
+    assert_eq!(b.page()["internet"], "unreachable");
+    assert!(!crate::setup::chain_id_is_sepolia("<html>result</html>"));
+    assert!(!crate::setup::chain_id_is_sepolia(
+        r#"{"error":{"code":1},"result":null}"#
+    ));
+    assert!(crate::setup::chain_id_is_sepolia(
+        r#"{"jsonrpc":"2.0","id":1,"result":"0xaa36a7"}"#
+    ));
 }

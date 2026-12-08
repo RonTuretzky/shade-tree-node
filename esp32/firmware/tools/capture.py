@@ -1,14 +1,24 @@
 #!/usr/bin/env python3
-"""Reset the board and capture its UART0 output to a log file.
+"""Reset the board and capture its console output to a log file.
 
 Usage (pyserial is pulled in by uv; nothing to install):
 
     uv run --with pyserial tools/capture.py --port /dev/cu.usbserial-0001 \
         --out bench-logs/run.log --timeout 90
+    uv run --with pyserial tools/capture.py --board esp32s3 --out s3.log --timeout 90
 
-The board is reset by pulsing EN through RTS (DTR stays released so the chip boots the
-application, not the ROM serial bootloader). Reading stops at the first line that starts with
-the `--until` marker (default `DONE`), or after `--timeout` seconds.
+`--board esp32` (the default): the ESP32 dev board, UART0 through its USB bridge. The board is
+reset by pulsing EN through RTS (DTR stays released so the chip boots the application, not
+the ROM serial bootloader).
+`--board esp32s3`: the Heltec WiFi LoRa 32 V4, console on the S3's USB Serial/JTAG controller;
+the port defaults to the one such device (tools/board.py). The controller resets the chip
+on an RTS pulse with DTR low. If the chip comes up in download mode instead (it does after
+every flash, until a watchdog reset), the capture leaves it with esptool's watchdog reset
+(through `uv`) and goes on. If the USB device disappears and comes back across a reset, the
+port is opened again.
+
+Reading stops at the first line that starts with the `--until` marker (default `DONE`), or
+after `--timeout` seconds.
 
 `--send TEXT` writes TEXT + newline to the board; with `--send-after MARKER` it is sent when a
 line containing MARKER has been seen (otherwise right after reset). May be given several times;
@@ -19,11 +29,14 @@ MAC addresses in the output (the Wi-Fi driver logs the station MAC) are replaced
 xx:xx:xx:xx:xx:xx before anything is written, so logs can be shared; `--keep-mac` disables that.
 """
 import argparse
+import os
 import re
 import sys
 import time
 
 import serial
+
+import board as boards
 
 
 MAC = re.compile(rb"\b[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}\b")
@@ -31,7 +44,8 @@ MAC = re.compile(rb"\b[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5}\b")
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--port", default="/dev/cu.usbserial-0001")
+    ap.add_argument("--board", choices=sorted(boards.BOARDS), default="esp32")
+    ap.add_argument("--port", help="default: /dev/cu.usbserial-0001 (esp32), found by USB id (esp32s3)")
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--out", required=True, help="log file to write")
     ap.add_argument("--timeout", type=float, default=90.0, help="overall limit in seconds")
@@ -41,21 +55,26 @@ def main() -> int:
     ap.add_argument("--send-after", action="append", default=[],
                     help="marker to wait for before the matching --send (same position)")
     ap.add_argument("--keep-mac", action="store_true", help="do not redact MAC addresses")
+    ap.add_argument("--input-fifo", metavar="PATH",
+                    help="also send every line written to this FIFO (made if missing) to the "
+                    "console, so a long capture can drive the board without a second program "
+                    "opening the port: echo heap > PATH")
     ap.add_argument("--linger", type=float, default=3.0,
                     help="seconds to keep reading after the stop marker / last command")
     args = ap.parse_args()
+    if args.port is None:
+        args.port = boards.find_port(args.board)
+    boards.check_port(args.board, args.port)
+    usj = boards.BOARDS[args.board]["usj"]
 
-    port = serial.Serial()
-    port.port = args.port
-    port.baudrate = args.baud
-    port.timeout = 0.2
     # Set the control lines before opening so that opening the port does not itself reset the
-    # chip into the bootloader (DTR low = GPIO0 low on the usual auto-reset circuit).
-    port.dtr = False
-    port.rts = False
-    port.open()
+    # chip into the bootloader (DTR low = GPIO0 low on the usual auto-reset circuit; on the S3
+    # see board.open_port).
+    port = boards.open_port(args.board, args.port, args.baud)
 
-    if not args.no_reset:
+    if usj and not args.no_reset:
+        boards.reset_s3(port)
+    elif not args.no_reset:
         port.dtr = False
         port.rts = True   # EN low
         # Drain whatever arrived before the reset by reading it. (Do not use
@@ -65,6 +84,13 @@ def main() -> int:
         while time.monotonic() < drain_until:
             port.read(4096)
         port.rts = False  # EN high: boot the app
+    fifo = None
+    if args.input_fifo:
+        if not os.path.exists(args.input_fifo):
+            os.mkfifo(args.input_fifo, 0o600)
+        # Read-write, so the FIFO never reports end-of-file when a writer closes it.
+        fifo = os.open(args.input_fifo, os.O_RDWR | os.O_NONBLOCK)
+        fifo_buf = b""
     sends = list(zip(args.send, args.send_after + [None] * len(args.send)))
     started = time.monotonic()
     stop_at = None
@@ -74,7 +100,8 @@ def main() -> int:
     # (right after flashing at a higher baud rate) or the start of a boot that opening the port
     # triggered and our reset then cut short. Hold output back for a moment, then start the log
     # at the last ROM banner seen.
-    banner = b"ets "
+    banner = boards.BOARDS[args.board]["banner"]
+    left_download = False
     settle = 0.6
     pending = b"" if not args.no_reset else None
     with open(args.out, "wb") as log:
@@ -85,7 +112,29 @@ def main() -> int:
                 break
             if stop_at is not None and now > stop_at:
                 break
-            chunk = port.read(4096)
+            if fifo is not None:
+                try:
+                    fifo_buf += os.read(fifo, 4096)
+                except BlockingIOError:
+                    pass
+                while b"\n" in fifo_buf:
+                    cmd, fifo_buf = fifo_buf.split(b"\n", 1)
+                    port.write(cmd.strip() + b"\n")
+                    port.flush()
+            try:
+                chunk = port.read(4096)
+            except (serial.SerialException, OSError):
+                if not usj:
+                    raise
+                # The USB device went away (a reset re-enumerated it): open it again.
+                print("[capture] port went away; reopening", file=sys.stderr)
+                port.close()
+                if not boards.wait_for_port(args.port, 10):
+                    print(f"[capture] {args.port} did not come back", file=sys.stderr)
+                    break
+                time.sleep(0.3)
+                port = boards.open_port(args.board, args.port, args.baud)
+                continue
             if pending is not None:
                 pending += chunk
                 if now - started < settle:
@@ -109,6 +158,21 @@ def main() -> int:
                 sys.stdout.write(line.decode("utf-8", "replace") + "\n")
                 sys.stdout.flush()
                 text = line.decode("utf-8", "replace").strip()
+                if usj and "(DOWNLOAD" in text and not left_download:
+                    # The ROM's `rst:... boot:0x... (DOWNLOAD(USB/UART0))`: stuck in download
+                    # mode. Leave it once, then keep reading the application's boot.
+                    left_download = True
+                    print("[capture] chip is in download mode; watchdog reset through esptool",
+                          file=sys.stderr)
+                    port.close()
+                    if boards.leave_download_mode(args.port) != 0:
+                        print("[capture] the watchdog reset failed (esptool's error above); "
+                              "the chip may still be in download mode", file=sys.stderr)
+                    boards.wait_for_port(args.port, 10)
+                    time.sleep(0.3)
+                    port = boards.open_port(args.board, args.port, args.baud)
+                    buf = b""
+                    break
                 if sends and (sends[0][1] is None or sends[0][1] in text):
                     cmd, _ = sends.pop(0)
                     time.sleep(0.2)

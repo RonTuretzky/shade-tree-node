@@ -14,17 +14,26 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use shadenode::chain::Wallet;
 
-use crate::bond::Chain;
+use crate::bond::{revert_reason, Chain, MAX_BOND_TRIES};
 use crate::http::{Body, Form, Method, Request, Response, Via};
 use crate::network;
 use crate::platform::{
-    JoinFailure, JoinStatus, Network, Platform, SetupReason, KEY_BOND_TX, KEY_CONSENT,
-    KEY_HOTSPOT_PASS, KEY_IN_PROGRESS, KEY_PASS, KEY_SLASH, KEY_SSID,
+    JoinFailure, JoinStatus, Network, Platform, SetupReason, KEY_BENCH, KEY_BOND_FAILS,
+    KEY_BOND_TX, KEY_CONSENT, KEY_DEFERRED, KEY_FIELD_BOOTS, KEY_HOTSPOT_PASS, KEY_IN_PROGRESS,
+    KEY_PASS, KEY_SLASH, KEY_SSID, KEY_WALLET_ADDR, KEY_WIFI_WIP,
 };
 
-/// The page, and the same bytes gzipped (made by the `page_gzip_is_current` test).
-static PAGE: &[u8] = include_bytes!("../page/setup.html");
-static PAGE_GZ: &[u8] = include_bytes!("../page/setup.html.gz");
+/// The page, and the same bytes gzipped (made by the `page_gzip_is_current` test): the
+/// neutral page, or with the `brand-decentralpark` feature the same page with that brand's
+/// style, logo and footer line put in at its `@brand` markers.
+#[cfg(not(feature = "brand-decentralpark"))]
+pub(crate) static PAGE: &[u8] = include_bytes!("../page/setup.html");
+#[cfg(not(feature = "brand-decentralpark"))]
+pub(crate) static PAGE_GZ: &[u8] = include_bytes!("../page/setup.html.gz");
+#[cfg(feature = "brand-decentralpark")]
+pub(crate) static PAGE: &[u8] = include_bytes!("../page/setup-decentralpark.html");
+#[cfg(feature = "brand-decentralpark")]
+pub(crate) static PAGE_GZ: &[u8] = include_bytes!("../page/setup-decentralpark.html.gz");
 
 /// Prefix of the hotspot's name; see [`hotspot_ssid`].
 pub const HOTSPOT_PREFIX: &str = "ShadeNode-";
@@ -47,7 +56,70 @@ const REJOIN_AFTER: Duration = Duration::from_secs(5);
 /// How often an unreachable saved network is tried again.
 const SAVED_RETRY: Duration = Duration::from_secs(60);
 const CHECK_EVERY: Duration = Duration::from_secs(2);
-const FINISH_DELAY: Duration = Duration::from_secs(2);
+/// Once the page has been handed the finished state, the board restarts this much later
+/// (time for the page to draw it; the page asks every 2 s).
+const FINISH_SHOWN: Duration = Duration::from_secs(5);
+/// A finished board restarts this long after it finished even if no page fetched the state
+/// (the phone dropped off the hotspot during the join, say).
+/// Longest contact line the page shows (`SHADENET_SETUP_CONTACT`), in characters.
+const CONTACT_MAX: usize = 120;
+
+/// Who a recipient should tell when something needs the person who gave them the device: set
+/// when the firmware is built (`SHADENET_SETUP_CONTACT="Ana, ana@example.org"`), absent by
+/// default. Shown with `textContent` wherever the page says "whoever gave you this device".
+pub(crate) fn contact() -> Option<String> {
+    clean_contact(option_env!("SHADENET_SETUP_CONTACT"))
+}
+
+/// The contact line as the page may show it: control characters dropped, at most
+/// [`CONTACT_MAX`] characters, surrounding spaces trimmed; nothing left is `None`.
+pub(crate) fn clean_contact(raw: Option<&str>) -> Option<String> {
+    let text: String = raw?
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(CONTACT_MAX)
+        .collect();
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+const FINISH_CAP: Duration = Duration::from_secs(90);
+/// In the field (no `bench` mark), how long after the board is first on a network in this
+/// session a registration that is not going anywhere (unfunded, fees above the ceiling, a
+/// bond that cannot be prepared) may keep it in setup mode before it is deferred to the
+/// bench and the board runs as an unlisted node: long enough for a board that went out
+/// funded but unbonded to bond (minutes), short enough that a recipient is not left with a
+/// board in setup mode. It runs from the first connection of each boot, so a power cycle
+/// in someone's home starts it again rather than losing it: every boot of a field board
+/// ends within it, and the deferral is stored, so the next boot is a node.
+const FIELD_REGISTRATION_DEADLINE: Duration = Duration::from_secs(20 * 60);
+/// A registration that can still finish by itself (the wallet can pay now, or a bond is on
+/// the chain) wins over [`FIELD_REGISTRATION_DEADLINE`], but only up to this: a bond is
+/// normally prepared, mined and authorized within minutes, and replaced at higher fees
+/// every 5 minutes if stuck; an hour lets that run several times over and still bounds
+/// how long a home waits.
+const FIELD_HARD_DEADLINE: Duration = Duration::from_secs(60 * 60);
+
+/// Setup-mode boots a bench mark survives. A bench run reboots a board a few times (consent,
+/// a flash, a retry); ten is ample for that, and a board left with the mark in a home that
+/// power-cycles it still leaves after ten boots (sooner with [`BENCH_UPTIME`]).
+pub const BENCH_BOOTS: u32 = 10;
+/// Continuous uptime in one setup-mode session after which the bench mark lapses: a bench
+/// registration takes minutes to an hour; twelve hours means the mark was forgotten.
+pub const BENCH_UPTIME: Duration = Duration::from_secs(12 * 60 * 60);
+/// Field sessions with registration unfinished that are let run their deadlines; the next
+/// one defers at once. Three sessions are three chances at the 20 / 60 minute bounds; a board
+/// power-cycled every 15 minutes (which never reaches them) defers on its fourth boot.
+pub const FIELD_BOOTS: u32 = 3;
+/// After a page join, a failed round of the internet check (every endpoint once) is tried
+/// again this much later (a captive portal or a slow upstream may clear).
+const NET_RETRY: Duration = Duration::from_secs(30);
+/// How often a board without consent looks whether the bench has stored it (over the serial
+/// console) meanwhile, so setup mode need not be restarted for it.
+const CONSENT_RECHECK: Duration = Duration::from_secs(5);
+/// Retry interval for a settings write that failed (the Wi-Fi-only settings, or dropping
+/// the consent at the field deadline).
+const WRITE_RETRY: Duration = Duration::from_secs(10);
 /// How recent a BOOT press must be for the backup key.
 pub const PRESENCE: Duration = Duration::from_secs(180);
 /// A board that was already set up when its network went away restarts as a node after the
@@ -211,10 +283,16 @@ pub fn setup_needed_by(
 ) -> Option<SetupNeeded> {
     let present = |key| get(key).map(|v| v.is_some());
     let check = || -> Result<Option<SetupNeeded>, String> {
-        if !present(KEY_SSID)? {
+        // A Wi-Fi pair whose write was cut short counts as no Wi-Fi.
+        if !present(KEY_SSID)? || present(KEY_WIFI_WIP)? {
             return Ok(Some(SetupNeeded::NoWifi));
         }
-        if present(KEY_IN_PROGRESS)? || present(KEY_CONSENT)? || present(KEY_BOND_TX)? {
+        // Registration deferred to the bench by a field session: run as a node meanwhile,
+        // unless the bench has marked the board as being worked on.
+        let deferred = present(KEY_DEFERRED)? && !present(KEY_BENCH)?;
+        if !deferred
+            && (present(KEY_IN_PROGRESS)? || present(KEY_CONSENT)? || present(KEY_BOND_TX)?)
+        {
             return Ok(Some(SetupNeeded::Unfinished));
         }
         if !present("operator_sig")? && !present("contract")? && !present("members")? {
@@ -273,6 +351,16 @@ pub(crate) struct Saved {
     pub consent: bool,
     pub in_progress: bool,
     pub bond_tx: Option<String>,
+    /// Reverted bonds since consent (`bond_fails`; unparsable counts as the maximum).
+    pub bond_fails: u32,
+    /// The bench is working on the board (`bench`): no field deadline.
+    pub bench: bool,
+    /// A field session deferred registration to the bench (`reg_deferred`, and no `bench`
+    /// mark): no chain work, nothing signed, set up for node mode.
+    pub deferred: bool,
+    /// Field sessions that began with registration unfinished reached [`FIELD_BOOTS`]
+    /// before this one: it defers at once.
+    pub field_boots_spent: bool,
 }
 
 impl Saved {
@@ -282,8 +370,13 @@ impl Saved {
                 .get(key)
                 .map_err(|e| format!("the {key} setting could not be read ({e})"))
         };
+        let bench = get(KEY_BENCH)?.is_some();
         Ok(Saved {
-            ssid: get(KEY_SSID)?,
+            ssid: if get(KEY_WIFI_WIP)?.is_some() {
+                None
+            } else {
+                get(KEY_SSID)?
+            },
             operator: get("operator")?,
             operator_sig: get("operator_sig")?,
             contract: get("contract")?,
@@ -292,6 +385,11 @@ impl Saved {
             consent: get(KEY_CONSENT)?.is_some(),
             in_progress: get(KEY_IN_PROGRESS)?.is_some(),
             bond_tx: get(KEY_BOND_TX)?,
+            bond_fails: get(KEY_BOND_FAILS)?
+                .map_or(0, |n| n.trim().parse().unwrap_or(MAX_BOND_TRIES)),
+            bench,
+            deferred: get(KEY_DEFERRED)?.is_some() && !bench,
+            field_boots_spent: false,
         })
     }
 
@@ -304,17 +402,16 @@ impl Saved {
             && self.bond_tx.is_none()
     }
 
-    /// The owner agreed to bond (writing the settings implies it).
+    /// The owner agreed to bond (writing the settings implies it), and registration has not
+    /// been deferred to the bench.
     pub fn consented(&self) -> bool {
-        self.consent || self.in_progress
+        (self.consent || self.in_progress) && !self.deferred
     }
 
     /// What [`setup_needed`] would say: the node may start.
     pub fn complete(&self) -> bool {
         self.ssid.is_some()
-            && !self.in_progress
-            && !self.consent
-            && self.bond_tx.is_none()
+            && (self.deferred || !self.in_progress && !self.consent && self.bond_tx.is_none())
             && (self.operator_sig.is_some() || self.contract.is_some() || self.members)
     }
 }
@@ -342,8 +439,6 @@ pub(crate) struct State {
     pub scan_error: Option<String>,
     pub wallet: WalletState,
     pub chain: Chain,
-    pub consent_requested: bool,
-    pub cancel_requested: bool,
     pub authorized: Option<String>,
     /// The node settings could not be written (blocks Finish until a write succeeds).
     pub settings_error: Option<String>,
@@ -362,6 +457,34 @@ pub(crate) struct State {
     /// The settings were complete when setup mode was entered (so the board fell into setup
     /// mode, rather than being set up for the first time).
     pub entered_complete: bool,
+    /// The last bond status line logged ([`bond_log_line`]), so each change is logged once.
+    pub bond_logged: String,
+    /// When a join asked for on the page succeeded and its network was saved. The field
+    /// deadline and the finish run from here; a board on its saved network (the bench) has
+    /// neither.
+    pub page_joined: Option<Duration>,
+    /// When the board was first seen finished ([`Setup::finished`]), and when a page was
+    /// first handed that state.
+    pub done_at: Option<Duration>,
+    pub finish_shown: Option<Duration>,
+    /// When to look for consent stored over the console next.
+    pub reread_at: Duration,
+    /// When a failed write (Wi-Fi-only settings, the deferral) may be tried again.
+    pub write_at: Duration,
+    /// When the board was first on a network in this session: the field deadline runs from
+    /// here.
+    pub online_since: Option<Duration>,
+    /// This session deferred registration to the bench (it then finishes by itself).
+    pub gave_up: bool,
+    /// When this setup-mode session began (the bench mark's uptime bound runs from here).
+    pub session_start: Duration,
+    /// The internet check after a page join: under way, reached, failed rounds, next try,
+    /// and the owner's choice to keep a network that seems to have no internet.
+    pub net_checking: bool,
+    pub net_reached: bool,
+    pub net_failures: u32,
+    pub net_at: Duration,
+    pub net_kept: bool,
 }
 
 /// One board's setup. Share it (`Arc`) between the HTTP servers and the worker.
@@ -379,11 +502,20 @@ pub struct Setup<P: Platform> {
 
 enum Work {
     Restart,
+    LapseBench,
     LoadWallet,
     CreateWallet,
     Cleanup,
-    Consent,
-    Cancel,
+    /// Look whether consent was stored over the console.
+    Reread,
+    /// The field deadline passed: defer registration to the bench and run as a node.
+    Defer,
+    /// A `setup_wip` marker with no consent and no bond record behind it: remove it.
+    ClearWip,
+    /// After a page join: one request to see whether the network reaches the internet.
+    NetCheck(usize),
+    /// A Wi-Fi-only board without node settings: write the public ones that are missing.
+    NodeSettings,
     Scan,
     Join(Credentials),
     CheckJoin,
@@ -400,7 +532,10 @@ impl<P: Platform> Setup<P> {
     pub fn new(platform: P, config: Config) -> Result<Self, String> {
         let hotspot = hotspot_credentials(&platform)?;
         let reason = platform.setup_reason();
-        let (saved, fault) = match Saved::read(&platform) {
+        let (saved, fault) = match Saved::read(&platform).and_then(|saved| {
+            // The bench mark and the field-session count: at most one write each, per boot.
+            boot_counts(&platform, saved)
+        }) {
             Ok(saved) => (saved, None),
             Err(e) => (
                 Saved::default(),
@@ -412,7 +547,10 @@ impl<P: Platform> Setup<P> {
         let now = platform.now();
         let mut login_secret = [0u8; 32];
         platform.fill_random(&mut login_secret);
-        let chain = Chain::from_record(saved.bond_tx.as_deref(), now);
+        let mut chain = Chain::from_record(saved.bond_tx.as_deref(), now);
+        if saved.bond_fails >= MAX_BOND_TRIES && chain.sent.is_none() {
+            chain.failed = Some((revert_reason(saved.bond_fails, true), None));
+        }
         let entered_complete = fault.is_none() && saved.complete();
         let state = State {
             started: false,
@@ -431,8 +569,6 @@ impl<P: Platform> Setup<P> {
             scan_error: None,
             wallet: WalletState::Loading,
             chain,
-            consent_requested: false,
-            cancel_requested: false,
             authorized: None,
             settings_error: None,
             wifi_save_error: None,
@@ -444,6 +580,20 @@ impl<P: Platform> Setup<P> {
             finishing: false,
             page_seen: now,
             entered_complete,
+            bond_logged: String::new(),
+            page_joined: None,
+            done_at: None,
+            finish_shown: None,
+            reread_at: now + CONSENT_RECHECK,
+            write_at: Duration::ZERO,
+            online_since: None,
+            gave_up: false,
+            session_start: now,
+            net_checking: false,
+            net_reached: false,
+            net_failures: 0,
+            net_at: Duration::ZERO,
+            net_kept: false,
         };
         Ok(Self {
             platform,
@@ -483,7 +633,18 @@ impl<P: Platform> Setup<P> {
     /// before calling again (never more than a second).
     pub fn poll(&self) -> Duration {
         let now = self.platform.now();
-        match self.next_work(now) {
+        let work = self.next_work(now);
+        let bond_related = matches!(
+            work,
+            Work::Chain
+                | Work::Reread
+                | Work::Defer
+                | Work::ClearWip
+                | Work::CreateWallet
+                | Work::LoadWallet
+                | Work::Cleanup
+        );
+        match work {
             Work::Restart => {
                 log::info!("setup: restarting as a node");
                 self.platform.restart();
@@ -495,19 +656,37 @@ impl<P: Platform> Setup<P> {
             }
             Work::Cleanup => {
                 // An authorize step that stopped just before its last write.
+                let _ = self.platform.remove(KEY_BOND_FAILS);
+                let _ = self.platform.remove(KEY_DEFERRED);
                 if self.platform.remove(KEY_CONSENT).is_ok() {
                     self.lock().saved.consent = false;
                 }
             }
-            Work::Consent => self.record_consent(),
-            Work::Cancel => self.cancel_consent(),
+            Work::Reread => self.reread_consent(),
+            Work::Defer => self.defer(now),
+            Work::LapseBench => self.lapse_bench(),
+            Work::ClearWip => self.clear_wip(),
+            Work::NetCheck(endpoint) => self.net_check(endpoint, now),
+            Work::NodeSettings => self.write_node_settings(now),
             Work::Scan => self.scan(),
             Work::Join(credentials) => self.join(credentials, now),
             Work::CheckJoin => self.check_join(now),
             Work::Chain => self.chain_step(now),
             Work::Nothing => {}
         }
-        let s = self.lock();
+        let mut s = self.lock();
+        if bond_related {
+            let mut line = bond_log_line(&self.chain_json(&s, now), s.saved.consented());
+            // A registration that cannot go on, with its technical reason: the page only says
+            // it failed; the reason is for the serial log and the console's `status`.
+            if let ("failed", Some(why)) = registration(&s) {
+                line.push_str(&format!(" registration=failed why=\"{why}\""));
+            }
+            if line != s.bond_logged {
+                log::info!("{line}");
+                s.bond_logged = line;
+            }
+        }
         if s.join_request.is_some() || s.scan_requested || s.finish_at.is_some() {
             Duration::from_millis(200)
         } else {
@@ -545,6 +724,9 @@ impl<P: Platform> Setup<P> {
                 }
             }
         }
+        if s.online_since.is_none() && matches!(s.wifi, Wifi::Connected { .. }) {
+            s.online_since = Some(now);
+        }
         if s.finish_at.is_some_and(|at| now >= at) {
             s.finish_at = None;
             return Work::Restart;
@@ -560,20 +742,51 @@ impl<P: Platform> Setup<P> {
         // version): make it now; agreeing again would change nothing.
         if s.fault.is_none()
             && s.saved.consent
+            && !s.saved.deferred
             && matches!(s.wallet, WalletState::NotCreated)
             && !s.chain.in_flight()
+            && start_refusal(&s).is_none()
         {
             s.wallet = WalletState::Loading;
             return Work::CreateWallet;
         }
-        if s.consent_requested {
-            s.consent_requested = false;
-            return Work::Consent;
+        if !s.finishing && now >= s.reread_at {
+            s.reread_at = now + CONSENT_RECHECK;
+            return Work::Reread;
         }
-        if s.cancel_requested {
-            s.cancel_requested = false;
-            return Work::Cancel;
+        if s.fault.is_none()
+            && s.saved.in_progress
+            && !s.saved.consent
+            && s.saved.bond_tx.is_none()
+            && now >= s.write_at
+        {
+            s.write_at = now + WRITE_RETRY;
+            return Work::ClearWip;
         }
+        if s.saved.bench && now.saturating_sub(s.session_start) >= BENCH_UPTIME && now >= s.write_at
+        {
+            s.write_at = now + WRITE_RETRY;
+            return Work::LapseBench;
+        }
+        if self.field_gives_up(&s, now) && now >= s.write_at {
+            s.write_at = now + WRITE_RETRY;
+            return Work::Defer;
+        }
+        if s.net_checking && matches!(s.wifi, Wifi::Connected { .. }) && now >= s.net_at {
+            return Work::NetCheck(s.net_failures as usize % network::RPC_URLS.len());
+        }
+        if (s.page_joined.is_some() || s.gave_up || s.saved.deferred && !s.entered_complete)
+            && matches!(s.wifi, Wifi::Connected { .. })
+            && matches!(registration(&s).0, "none" | "deferred")
+            && !s.saved.complete()
+            && s.fault.is_none()
+            && s.wifi_save_error.is_none()
+            && now >= s.write_at
+        {
+            s.write_at = now + WRITE_RETRY;
+            return Work::NodeSettings;
+        }
+        self.schedule_finish(&mut s, now);
         let joining = matches!(s.wifi, Wifi::Joining { .. });
         if s.scan_requested && !joining {
             s.scan_requested = false;
@@ -605,7 +818,7 @@ impl<P: Platform> Setup<P> {
             s.finish_at = Some(now);
             return Work::Nothing;
         }
-        if connected && self.chain_due(&s, now) {
+        if connected && !s.saved.deferred && self.chain_due(&s, now) {
             return Work::Chain;
         }
         Work::Nothing
@@ -635,6 +848,9 @@ impl<P: Platform> Setup<P> {
                 .get(key)
                 .map_err(|e| format!("The saved Wi-Fi settings could not be read ({e})."))
         };
+        if read(KEY_WIFI_WIP)?.is_some() {
+            return Ok(None);
+        }
         let Some(ssid) = read(KEY_SSID)? else {
             return Ok(None);
         };
@@ -655,10 +871,17 @@ impl<P: Platform> Setup<P> {
                     .ok()
                     .and_then(|secret| Wallet::from_secret(&secret).ok().map(|w| (secret, w)))
                 {
-                    Some((secret, wallet)) => WalletState::Ready {
-                        secret,
-                        address: wallet.address_hex(),
-                    },
+                    Some((secret, wallet)) => {
+                        log::info!(
+                            "setup: wallet loaded address={}",
+                            checksum_address(&wallet.address_hex())
+                        );
+                        self.store_address(&wallet.address_hex());
+                        WalletState::Ready {
+                            secret,
+                            address: wallet.address_hex(),
+                        }
+                    }
                     // Never replaced: it may be the only copy of a key that holds ETH.
                     None => WalletState::Broken(
                         "The slash_key setting does not hold a valid wallet key. It has been left as it is, since it may be the only copy of a key that holds ETH. Check it over the serial console (get slash_key shows only its length) and correct or unset it there.".into(),
@@ -666,6 +889,18 @@ impl<P: Platform> Setup<P> {
                 },
         };
         self.lock().wallet = wallet;
+    }
+
+    /// Keep the wallet's checksummed ADDRESS (public) in `wallet_addr` for the console, so it
+    /// never derives it from the key. Written only if it differs; a failure is logged and
+    /// tried again at the next load.
+    fn store_address(&self, address: &str) {
+        let address = checksum_address(address);
+        if self.platform.get(KEY_WALLET_ADDR).ok().flatten().as_deref() != Some(&address) {
+            if let Err(e) = self.platform.set(KEY_WALLET_ADDR, &address) {
+                log::warn!("setup: could not store wallet_addr ({e})");
+            }
+        }
     }
 
     /// Make the wallet key, if there still is none: the store is read again right before the
@@ -701,7 +936,11 @@ impl<P: Platform> Setup<P> {
         });
         match stored {
             Ok(()) => {
-                log::info!("setup: wallet {}", wallet.address_hex());
+                log::info!(
+                    "setup: wallet created address={}",
+                    checksum_address(&wallet.address_hex())
+                );
+                self.store_address(&wallet.address_hex());
                 WalletState::Ready {
                     secret,
                     address: wallet.address_hex(),
@@ -713,61 +952,290 @@ impl<P: Platform> Setup<P> {
         }
     }
 
-    /// The owner's tap, re-checked against the settings as they are now (they may have been
-    /// changed over the serial console since the page asked). The key is written before the
-    /// consent, so a power cut between them leaves a key and no consent: the page shows the
-    /// button again, with the address.
-    fn record_consent(&self) {
-        let fresh = Saved::read(&self.platform);
-        {
-            let mut s = self.lock();
-            match fresh {
-                Ok(saved) => s.saved = saved,
-                Err(e) => {
-                    s.fault = Some(format!(
-                        "The board could not read its saved settings: {e}. Nothing was changed."
-                    ));
-                    return;
-                }
-            }
-            if start_refusal(&s).is_some() || s.saved.consent {
-                return;
-            }
-        }
-        if matches!(self.lock().wallet, WalletState::NotCreated) {
-            let wallet = self.create_wallet();
-            let broken = matches!(wallet, WalletState::Broken(_));
-            self.lock().wallet = wallet;
-            if broken {
-                return;
-            }
-        }
-        if let Err(e) = self.platform.set(KEY_CONSENT, "1") {
-            self.lock().settings_error =
-                Some(format!("The board could not save your choice ({e})."));
-            return;
-        }
+    /// The bench mark lapses after [`BENCH_UPTIME`] in one session: remove it and treat the
+    /// board as in the field from here.
+    fn lapse_bench(&self) {
+        let removed = self.platform.remove(KEY_BENCH);
         let mut s = self.lock();
-        s.saved.consent = true;
-        s.settings_error = None;
-        s.chain.next_at = Duration::ZERO;
+        match removed {
+            Ok(()) => {
+                log::warn!(
+                    "setup: bench mark lapsed after {} hours in setup mode; the board is in the field now",
+                    BENCH_UPTIME.as_secs() / 3600
+                );
+                s.saved.bench = false;
+            }
+            Err(e) => s.settings_error = Some(format!("The board could not save a setting ({e}).")),
+        }
     }
 
-    fn cancel_consent(&self) {
-        if cancel_refusal(&self.lock()).is_some() {
-            return;
-        }
-        // A bond record in the store, or one that cannot be read, means a bond may be out.
-        if !matches!(self.platform.get(KEY_BOND_TX), Ok(None)) {
-            return;
-        }
-        match self.platform.remove(KEY_CONSENT) {
-            Ok(()) => self.lock().saved.consent = false,
-            Err(e) => {
-                self.lock().settings_error =
-                    Some(format!("The board could not save your choice ({e})."))
+    /// Look whether the bench changed consent, the bench mark or the deferral over the
+    /// console since the last look; if so, read every setting again, as at boot. Consent that
+    /// disappears is not followed here (the engine re-reads it at every signature).
+    fn reread_consent(&self) {
+        let has = |key| matches!(self.platform.get(key), Ok(Some(_)));
+        let (consent, bench, deferred) = (has(KEY_CONSENT), has(KEY_BENCH), has(KEY_DEFERRED));
+        {
+            let s = self.lock();
+            let consent_new = consent && !s.saved.consent;
+            if !consent_new && bench == s.saved.bench && (deferred && !bench) == s.saved.deferred {
+                return;
             }
         }
+        let fresh = Saved::read(&self.platform);
+        let mut s = self.lock();
+        match fresh {
+            Err(e) => {
+                s.fault = Some(format!(
+                    "The board could not read its saved settings: {e}. Nothing was changed."
+                ))
+            }
+            Ok(saved) => {
+                log::info!(
+                    "setup: settings changed over the console: consent={} bench={} deferred={}",
+                    saved.consent as u8,
+                    saved.bench as u8,
+                    saved.deferred as u8
+                );
+                let bench_new = saved.bench && !s.saved.bench;
+                s.saved = saved;
+                s.chain.next_at = Duration::ZERO;
+                if bench_new {
+                    // On the bench the field count starts again.
+                    drop(s);
+                    let _ = self.platform.remove(KEY_FIELD_BOOTS);
+                    s = self.lock();
+                }
+                if s.saved.bond_fails >= MAX_BOND_TRIES && s.chain.sent.is_none() {
+                    s.chain.failed = Some((revert_reason(s.saved.bond_fails, true), None));
+                }
+            }
+        }
+    }
+
+    /// Whether a field session should give up on registering now: never on the bench, never
+    /// once deferred or done; at once when registration cannot go on without the bench;
+    /// after [`FIELD_REGISTRATION_DEADLINE`] online unless the wallet can pay now or a bond
+    /// is on its way, and after [`FIELD_HARD_DEADLINE`] in any case.
+    fn field_gives_up(&self, s: &State, now: Duration) -> bool {
+        if s.saved.bench || s.saved.deferred || s.fault.is_some() || s.finishing {
+            return false;
+        }
+        if !s.saved.consented() && !bond_in_flight(s) {
+            return false;
+        }
+        let status = registration(s).0;
+        if s.saved.field_boots_spent && !matches!(status, "done" | "none" | "deferred") {
+            return true;
+        }
+        let Some(since) = s.online_since else {
+            return false;
+        };
+        let online = now.saturating_sub(since);
+        match status {
+            "done" | "none" | "deferred" => false,
+            "failed" => true,
+            _ => {
+                online >= FIELD_HARD_DEADLINE
+                    || online >= FIELD_REGISTRATION_DEADLINE
+                        && !(s.chain.can_pay() || bond_in_flight(s))
+            }
+        }
+    }
+
+    /// Defer registration to the bench: store `reg_deferred`. Consent, the bond record, the
+    /// revert count and the wallet key stay as they are; nothing chain-related runs while it
+    /// is set, so nothing is signed or sent; the board finishes and runs as an unlisted node.
+    /// The bench (`bench` mark) resumes from the stored record.
+    fn defer(&self, now: Duration) {
+        let status = {
+            let s = self.lock();
+            if !self.field_gives_up(&s, now) {
+                return;
+            }
+            let (reg, why) = registration(&s);
+            format!(
+                "registration={reg}{} {}",
+                why.map(|w| format!(" why=\"{w}\"")).unwrap_or_default(),
+                bond_log_line(&self.chain_json(&s, now), true)
+            )
+        };
+        let stored = self.platform.set(KEY_DEFERRED, "1");
+        let mut s = self.lock();
+        match stored {
+            Ok(()) => {
+                log::warn!("setup: field registration deferred to the bench ({status}); running as an unlisted node (consent, bond record and wallet key kept)");
+                s.saved.deferred = true;
+                s.gave_up = true;
+                s.chain.retry_at = None;
+                s.settings_error = None;
+            }
+            Err(e) => s.settings_error = Some(format!("The board could not save a setting ({e}).")),
+        }
+    }
+
+    /// A `setup_wip` marker with no consent and no bond record: the authorize step removes it
+    /// before consent, so this one was not left by it. Remove it (the settings it guarded are
+    /// either complete or simply missing), rather than prepare a bond for it forever.
+    fn clear_wip(&self) {
+        let fresh = (
+            self.platform.get(KEY_CONSENT),
+            self.platform.get(KEY_BOND_TX),
+        );
+        if !matches!(fresh, (Ok(None), Ok(None))) {
+            return;
+        }
+        let removed = self.platform.remove(KEY_IN_PROGRESS);
+        let mut s = self.lock();
+        match removed {
+            Ok(()) => {
+                log::warn!("setup: setup_wip without consent or a bond record removed");
+                s.saved.in_progress = false;
+            }
+            Err(e) => s.settings_error = Some(format!("The board could not save a setting ({e}).")),
+        }
+    }
+
+    /// One `eth_chainId` request to one endpoint: does the joined network reach the internet?
+    fn net_check(&self, endpoint: usize, now: Duration) {
+        let url = network::RPC_URLS[endpoint % network::RPC_URLS.len()];
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}"#;
+        // Only a reply that is Sepolia's own answer counts: a captive portal's page, an error
+        // or another chain's id is not the internet this board needs.
+        let reached = self
+            .platform
+            .http()
+            .post_json(url, body)
+            .is_ok_and(|reply| chain_id_is_sepolia(&reply));
+        let mut s = self.lock();
+        if reached {
+            log::info!("setup: the joined network reaches the internet");
+            s.net_checking = false;
+            s.net_reached = true;
+            return;
+        }
+        s.net_failures += 1;
+        let round = network::RPC_URLS.len() as u32;
+        if s.net_failures.is_multiple_of(round) {
+            log::warn!("setup: the joined network does not seem to reach the internet (no endpoint answered)");
+            s.net_at = now + NET_RETRY;
+        } else {
+            s.net_at = now;
+        }
+    }
+
+    /// A Wi-Fi-only board that has no node settings at all: write the public network's,
+    /// each only if missing, the contract last (it is what makes the settings complete, so a
+    /// power cut before it leaves the board in setup mode to write them again).
+    fn write_node_settings(&self, _now: Duration) {
+        let mut wanted = network::node_settings();
+        wanted.sort_by_key(|(key, _)| *key == "contract");
+        let result = (|| -> Result<(), String> {
+            for (key, value) in &wanted {
+                if self.platform.get(key)?.is_none() {
+                    self.platform.set(key, value)?;
+                }
+            }
+            Ok(())
+        })();
+        let mut s = self.lock();
+        match result {
+            Ok(()) => {
+                log::info!(
+                    "setup: no registration; public node settings written for an unlisted node"
+                );
+                s.saved
+                    .contract
+                    .get_or_insert(network::STAKING_CONTRACT.into());
+                s.saved
+                    .epoch
+                    .get_or_insert(network::EPOCH_SECONDS.to_string());
+                s.settings_error = None;
+            }
+            Err(e) => {
+                s.settings_error = Some(format!(
+                    "The board could not save its node settings ({e}). It will try again."
+                ))
+            }
+        }
+    }
+
+    /// Whether the board is done with setup: its Wi-Fi was set on the page and works, and
+    /// registration is not wanted or is complete.
+    pub(crate) fn finished(&self, s: &State) -> bool {
+        // Set on the page and the network reaches the internet (or the owner kept it), or
+        // this board gave up registering in the field (now or in an earlier session).
+        let from_page = s.page_joined.is_some() && (s.net_reached || s.net_kept);
+        let deferred = s.gave_up || s.saved.deferred && !s.entered_complete;
+        (from_page || deferred)
+            && matches!(s.wifi, Wifi::Connected { .. })
+            && (s.saved.complete() || s.authorized.is_some() && !s.saved.in_progress)
+            && s.settings_error.is_none()
+            && s.wifi_save_error.is_none()
+            && s.fault.is_none()
+            && matches!(registration(s).0, "none" | "done" | "deferred")
+    }
+
+    /// Restart a finished board: [`FINISH_SHOWN`] after a page was handed the finished
+    /// state, or [`FINISH_CAP`] after it finished if none was.
+    fn schedule_finish(&self, s: &mut State, now: Duration) {
+        if s.finishing {
+            return;
+        }
+        if !self.finished(s) {
+            s.done_at = None;
+            s.finish_shown = None;
+            return;
+        }
+        let done_at = *s.done_at.get_or_insert_with(|| {
+            log::info!("setup: finished; restarting as a node once the page has shown it");
+            now
+        });
+        let at = match s.finish_shown {
+            Some(shown) => shown + FINISH_SHOWN,
+            None => done_at + FINISH_CAP,
+        };
+        if now >= at {
+            if s.finish_shown.is_none() {
+                log::info!("setup: no page fetched the finished state in 90 s; restarting anyway");
+            }
+            s.finishing = true;
+            s.finish_at = Some(now);
+        }
+    }
+
+    /// One line for the serial console: the wallet's address (public) and the registration
+    /// state. Never a key.
+    pub fn status_line(&self) -> String {
+        let now = self.platform.now();
+        let s = self.lock();
+        let wallet = match &s.wallet {
+            WalletState::Ready { address, .. } => checksum_address(address),
+            WalletState::NotCreated => "none".into(),
+            WalletState::Loading => "loading".into(),
+            WalletState::Broken(_) => "broken".into(),
+        };
+        let (status, reason) = registration(&s);
+        let mut line = format!(
+            "wallet={wallet} registration={status} consent={} bench={} deferred={} bond_fails={} finished={}",
+            s.saved.consent as u8,
+            s.saved.bench as u8,
+            s.saved.deferred as u8,
+            s.saved.bond_fails,
+            self.finished(&s) as u8
+        );
+        if let Some(operator) = s.authorized.as_ref().or(s.saved.operator.as_ref()) {
+            line.push_str(&format!(" operator={}", checksum_address(operator)));
+        }
+        line.push(' ');
+        line.push_str(&bond_log_line(
+            &self.chain_json(&s, now),
+            s.saved.consented(),
+        ));
+        if let Some(reason) = reason {
+            line.push_str(&format!(" why=\"{reason}\""));
+        }
+        line
     }
 
     fn scan(&self) {
@@ -813,7 +1281,10 @@ impl<P: Platform> Setup<P> {
             }
             Err(e) => {
                 s.wifi = Wifi::Idle;
-                s.failure = Some((credentials.ssid, format!("The board's Wi-Fi failed ({e}).")));
+                s.failure = Some((
+                    credentials.ssid,
+                    format!("The device's Wi-Fi failed ({e}). Try again."),
+                ));
                 if s.saved.ssid.is_some() {
                     s.rejoin_at = Some(now + SAVED_RETRY);
                 }
@@ -837,7 +1308,7 @@ impl<P: Platform> Setup<P> {
     fn overlap_reason(&self, ip: Ipv4Addr, netmask: Ipv4Addr) -> String {
         let prefix = u32::from(netmask).leading_ones();
         format!(
-            "That network gave the board an address or gateway ({ip}/{prefix}) inside the board's own setup network ({}/{}), so the board cannot use both at once. Setup cannot use this network.",
+            "This device cannot use this network (its addresses, {ip}/{prefix}, clash with the device's own network {}/{}). Choose another network.",
             self.config.hotspot_ip, self.config.hotspot_prefix
         )
     }
@@ -871,10 +1342,14 @@ impl<P: Platform> Setup<P> {
             JoinStatus::Connected { ip, .. } => {
                 if let Some(c) = s.joining.take().filter(|c| c.new) {
                     drop(s);
-                    let saved = self
-                        .platform
-                        .set(KEY_SSID, &c.ssid)
-                        .and_then(|_| self.platform.set(KEY_PASS, &c.password));
+                    // As a protected pair: a power cut anywhere leaves either the old pair or
+                    // the marker (no Wi-Fi), never a name with another network's password.
+                    let p = &self.platform;
+                    let saved = p
+                        .set(KEY_WIFI_WIP, "1")
+                        .and_then(|_| p.set(KEY_PASS, &c.password))
+                        .and_then(|_| p.set(KEY_SSID, &c.ssid))
+                        .and_then(|_| p.remove(KEY_WIFI_WIP));
                     s = self.lock();
                     match saved {
                         Ok(()) => {
@@ -889,6 +1364,14 @@ impl<P: Platform> Setup<P> {
                     }
                 }
                 log::info!("setup: joined a network, address {ip}");
+                if new && s.wifi_save_error.is_none() {
+                    s.page_joined = Some(now);
+                    s.net_checking = true;
+                    s.net_reached = false;
+                    s.net_failures = 0;
+                    s.net_at = now;
+                    s.net_kept = false;
+                }
                 s.rejoin_at = None;
                 s.wifi = Wifi::Connected { ssid, ip };
                 s.was_connected = true;
@@ -897,9 +1380,9 @@ impl<P: Platform> Setup<P> {
                 return;
             }
             JoinStatus::Failed(f) => describe(&f),
-            JoinStatus::Idle => "The network dropped the connection.".to_string(),
+            JoinStatus::Idle => "The network dropped the connection. Try again.".to_string(),
             JoinStatus::Joining if now.saturating_sub(since) > JOIN_TIMEOUT => {
-                "The network did not answer within 45 seconds.".to_string()
+                "The network did not answer within 45 seconds. Move the device closer to the router, then try again.".to_string()
             }
             JoinStatus::Joining => return,
         };
@@ -954,9 +1437,7 @@ impl<P: Platform> Setup<P> {
                 }
                 return page(request);
             }
-            (Method::Get | Method::Head, _)
-                if !path.starts_with("/api/") && path != "/wallet.svg" =>
-            {
+            (Method::Get | Method::Head, _) if !path.starts_with("/api/") => {
                 return Response::text(404, "not found")
             }
             (Method::Get | Method::Head | Method::Post, _) => {}
@@ -965,6 +1446,8 @@ impl<P: Platform> Setup<P> {
         if request.method == Method::Post && !post_allowed(request) {
             return error(403, "This request did not come from the setup page.");
         }
+        // The home-network side (`Via::Lan`: login, sessions) is not reachable on the device
+        // any more: the firmware serves only the hotspot. Dead code to prune.
         let open = matches!(path, "/api/challenge" | "/api/login");
         let session = via == Via::Lan && self.session_valid(&mut s, request, now);
         if via == Via::Lan && !open && !session {
@@ -975,15 +1458,12 @@ impl<P: Platform> Setup<P> {
         }
         match (request.method, path) {
             (Method::Get | Method::Head, "/api/state") => {
-                Response::json(200, &self.state_json(&s, via, now))
+                if via == Via::Hotspot && self.finished(&s) && s.finish_shown.is_none() {
+                    log::info!("setup: the page was handed the finished state");
+                    s.finish_shown = Some(now);
+                }
+                Response::json(200, &self.page_json(&s, via))
             }
-            (Method::Get | Method::Head, "/wallet.svg") => match &s.wallet {
-                WalletState::Ready { address, .. } => match crate::qr::svg(&wallet_uri(address)) {
-                    Some(svg) => Response::new(200, "image/svg+xml", Body::Owned(svg.into_bytes())),
-                    None => Response::text(500, "no QR code"),
-                },
-                _ => Response::text(404, "no wallet yet"),
-            },
             (Method::Post, "/api/challenge") => self.challenge(&mut s, request, now),
             (Method::Post, "/api/login") => self.login(&mut s, request, now),
             (Method::Post, "/api/logout") => {
@@ -997,41 +1477,34 @@ impl<P: Platform> Setup<P> {
                 ));
                 r
             }
-            (Method::Post, _) if s.finishing => error(409, "The board is restarting as a node."),
+            (Method::Post, _) if s.finishing => error(409, "The device is restarting."),
             (Method::Post, "/api/scan") => {
                 s.scan_requested = true;
                 ok()
             }
             (Method::Post, "/api/wifi") => self.request_join(&mut s, request),
-            (Method::Post, "/api/start") => {
-                if let Some(reason) = start_refusal(&s) {
-                    return error(409, &reason);
+            // Keep a joined network that does not seem to reach the internet. Only allows the
+            // finish; touches no setting, consent, wallet or chain.
+            (Method::Post, "/api/keep") if via == Via::Hotspot => {
+                if s.page_joined.is_some() && !s.net_reached && self.net_unreachable(&s) {
+                    log::info!("setup: the owner keeps a network without internet");
+                    s.net_kept = true;
+                    ok()
+                } else {
+                    error(409, "There is nothing to keep.")
                 }
-                s.consent_requested = true;
-                ok()
             }
-            (Method::Post, "/api/cancel") => {
-                if let Some(reason) = cancel_refusal(&s) {
-                    return error(409, &reason);
+            // A set-up board brought back for a move keeps its saved network and goes back to
+            // work: the same restart as a finish, nothing joined, nothing written.
+            (Method::Post, "/api/stay") if via == Via::Hotspot => match stay_refusal(&s) {
+                Some(why) => error(409, why),
+                None => {
+                    log::info!("setup: kept the saved network on the page; restarting as a node");
+                    s.finishing = true;
+                    s.finish_at = Some(now + FINISH_SHOWN);
+                    ok()
                 }
-                s.cancel_requested = true;
-                ok()
-            }
-            (Method::Post, "/api/retry") => {
-                if s.saved.operator_done() {
-                    return error(409, "This board is already set up.");
-                }
-                s.chain.retry = true;
-                ok()
-            }
-            (Method::Post, "/api/finish") => {
-                if !can_finish(&s) {
-                    return error(409, "The board is not ready to run as a node yet.");
-                }
-                s.finish_at = Some(now + FINISH_DELAY);
-                s.finishing = true;
-                ok()
-            }
+            },
             (Method::Post, "/api/backup") => self.backup(&s, request, now),
             _ => Response::text(404, "not found"),
         }
@@ -1257,6 +1730,15 @@ impl<P: Platform> Setup<P> {
                 "A Wi-Fi password is 8 to 63 characters (letters, digits and symbols).",
             );
         }
+        // A second tap (or a second phone) while a join from the page is under way must not
+        // replace it: the first would be abandoned and the second, often with an empty
+        // password field, would fail in its place.
+        if page_join_in_flight(s) {
+            return error(
+                409,
+                "The device is already connecting to a network. Wait for the result.",
+            );
+        }
         s.failure = None;
         s.rejoin_at = None;
         s.join_request = Some(Credentials {
@@ -1293,13 +1775,81 @@ impl<P: Platform> Setup<P> {
         }
     }
 
+    fn net_unreachable(&self, s: &State) -> bool {
+        s.net_failures >= network::RPC_URLS.len() as u32
+    }
+
     fn button_recent(&self, now: Duration) -> bool {
         self.platform
             .button_pressed_at()
             .is_some_and(|at| at <= now && now - at <= PRESENCE)
     }
 
-    fn state_json(&self, s: &State, via: Via, now: Duration) -> Value {
+    /// What the hotspot page needs: the Wi-Fi, the registration in words, and whether the
+    /// board is finished. No wallet, no figures, nothing secret.
+    fn page_json(&self, s: &State, via: Via) -> Value {
+        let mut wifi = match &s.wifi {
+            Wifi::Idle
+                if s.rejoin_at.is_some() && s.saved.ssid.is_some() && s.failure.is_none() =>
+            {
+                json!({"status": "reconnecting", "ssid": s.saved.ssid})
+            }
+            Wifi::Idle => json!({"status": if s.failure.is_some() { "failed" } else { "none" }}),
+            Wifi::Joining {
+                ssid, new: false, ..
+            } => json!({"status": "reconnecting", "ssid": ssid}),
+            Wifi::Joining { ssid, .. } => json!({"status": "joining", "ssid": ssid}),
+            Wifi::Connected { ssid, .. } => json!({"status": "connected", "ssid": ssid}),
+        };
+        // A join asked for on the page and not yet started by the worker is already "joining"
+        // for the page, so a reply that arrives first never shows the old state again.
+        if let Some(c) = s.join_request.as_ref().filter(|c| c.new) {
+            wifi = json!({"status": "joining", "ssid": c.ssid});
+        }
+        if let Some((ssid, reason)) = &s.failure {
+            wifi["failure"] = json!({"ssid": ssid, "reason": reason});
+        }
+        wifi["saved"] = json!(s.saved.ssid);
+        wifi["save_error"] = json!(s.wifi_save_error);
+        let networks: Vec<Value> = s
+            .networks
+            .iter()
+            .map(|n| json!({"ssid": n.ssid, "rssi": n.rssi, "secure": n.secure}))
+            .collect();
+        // Only the status: the reason is technical (reverted bonds, fees, settings) and goes
+        // to the serial log and the console's `status` line (`why=`), not to a recipient.
+        let (status, _) = registration(s);
+        let internet = if s.page_joined.is_none() {
+            Value::Null
+        } else if s.net_reached {
+            json!("ok")
+        } else if s.net_kept {
+            json!("kept")
+        } else if self.net_unreachable(s) {
+            json!("unreachable")
+        } else {
+            json!("checking")
+        };
+        json!({
+            "internet": internet,
+            "via": match via { Via::Hotspot => "hotspot", Via::Lan => "lan" },
+            "hotspot": self.hotspot.ssid,
+            "fault": s.fault,
+            "set_up": s.entered_complete,
+            "wifi": wifi,
+            "scan": {"running": s.scanning || s.scan_requested, "error": s.scan_error, "networks": networks},
+            "registration": {"status": status},
+            "settings_error": s.settings_error,
+            "finished": self.finished(s),
+            "restarting": s.finishing,
+            "contact": contact(),
+        })
+    }
+
+    /// The whole state as the page used to see it (wallet, chain figures, steps): for the
+    /// tests, which follow the chain engine through it.
+    #[cfg(test)]
+    pub(crate) fn state_json(&self, s: &State, via: Via, now: Duration) -> Value {
         let reconnecting = s.saved.ssid.is_some()
             && (s.was_connected || self.reason == SetupReason::NetworkUnreachable);
         let mut wifi = match &s.wifi {
@@ -1364,13 +1914,14 @@ impl<P: Platform> Setup<P> {
             "wallet": wallet,
             "consent": s.saved.consented(),
             "start_refused": start_refusal(s),
-            "can_cancel": s.saved.consent && cancel_refusal(s).is_none(),
             "complete": s.saved.complete(),
             "restart_in": self.restart_in(s, now).map(|d| d.as_secs()),
             "chain": chain,
             "operator": s.authorized.as_ref().or(s.saved.operator.as_ref()).map(|a| checksum_address(a)),
             "settings_error": s.settings_error,
             "can_finish": can_finish(s),
+            "registration": registration(s).0,
+            "finished": self.finished(s),
             "finishing": s.finishing,
             "backup": via == Via::Hotspot && matches!(s.wallet, WalletState::Ready { .. }),
             "button_recent": self.button_recent(now),
@@ -1419,6 +1970,145 @@ pub(crate) fn conflict(s: &State) -> Option<String> {
     None
 }
 
+/// One log line for the bond's state as the page sees it ([`Setup::chain_json`]): its status
+/// in words, the balance seen, the transaction and the failure reason. Public data only (the
+/// wallet's balance and transaction hashes); RPC trouble is left out (the firmware logs each
+/// request), so the line changes only when the bond's state or the balance does.
+pub(crate) fn bond_log_line(chain: &Value, consented: bool) -> String {
+    let field = |key: &str| chain.get(key).and_then(Value::as_str);
+    let status = field("status").unwrap_or("?");
+    let words = match status {
+        "checking" => "checking the registry",
+        "ready" if consented => "agreed, reading the wallet",
+        "ready" => "not asked to bond",
+        "funding" => "waiting for funds",
+        "fees_high" => "funded, waiting for lower fees",
+        "sending" => "funded, sending the bond",
+        "pending" => "sent, waiting for confirmation",
+        "confirming" => "confirmed, waiting for the registry",
+        "staked" => "staked in the registry",
+        "authorized" => "authorized as operator",
+        "failed" => "failed",
+        "blocked" => "blocked",
+        _ => "?",
+    };
+    let mut line = format!("setup: bond status={status} (\"{words}\")");
+    for key in ["balance", "needed", "more", "bond", "tx"] {
+        if let Some(value) = field(key) {
+            line.push_str(&format!(" {key}={}", value.replace(' ', "")));
+        }
+    }
+    if let Some(reason) = field("reason") {
+        line.push_str(&format!(" reason=\"{reason}\""));
+    }
+    line
+}
+
+/// Whether a bond may be on the chain or about to be (sent, being prepared, in the store, the
+/// settings being written, or staked and waiting for the authorization).
+pub(crate) fn bond_in_flight(s: &State) -> bool {
+    s.chain.in_flight()
+        || s.saved.bond_tx.is_some()
+        || s.saved.in_progress
+        || s.chain.prep_started()
+        || s.chain.staked()
+        || s.authorized.is_some()
+}
+
+/// The registration in words for the page and the console: `none` (nothing to register: a
+/// Wi-Fi-only board), `running`, `failed` with a plain reason (it cannot go on without
+/// someone at the bench), or `done`.
+pub(crate) fn registration(s: &State) -> (&'static str, Option<String>) {
+    if s.authorized.is_some() || s.saved.operator_done() {
+        return ("done", None);
+    }
+    if let Some(fault) = &s.fault {
+        return ("failed", Some(fault.clone()));
+    }
+    if s.saved.deferred {
+        return ("deferred", None);
+    }
+    if !s.saved.consented() && !bond_in_flight(s) {
+        return ("none", None);
+    }
+    if let Some(reason) = start_refusal(s) {
+        return ("failed", Some(reason));
+    }
+    if s.chain.sent.is_none() && s.chain.retry_at.is_none() {
+        if let Some((reason, _)) = &s.chain.failed {
+            return ("failed", Some(reason.clone()));
+        }
+    }
+    ("running", None)
+}
+
+/// Whether a JSON-RPC reply is `eth_chainId` answered with Sepolia's id.
+pub(crate) fn chain_id_is_sepolia(reply: &str) -> bool {
+    serde_json::from_str::<Value>(reply).is_ok_and(|v| {
+        v.get("result").and_then(Value::as_str).is_some_and(|id| {
+            u64::from_str_radix(id.trim_start_matches("0x"), 16).ok() == Some(network::CHAIN_ID)
+        })
+    })
+}
+
+/// Once per setup-mode boot, from [`Setup::new`]: count this boot against the bench mark
+/// (lapsing it after [`BENCH_BOOTS`]) and, in the field with registration unfinished, against
+/// [`FIELD_BOOTS`]. At most one write per counter per boot; none for a board with nothing to
+/// register and no mark. A write that fails is an error (the board then shows a fault and
+/// does no chain work, rather than count wrongly).
+fn boot_counts(platform: &impl Platform, mut saved: Saved) -> Result<Saved, String> {
+    let write = |key: &str, value: Option<String>| {
+        match value {
+            Some(v) => platform.set(key, &v),
+            None => platform.remove(key),
+        }
+        .map_err(|e| format!("the {key} setting could not be written ({e})"))
+    };
+    if saved.bench {
+        let seen = platform
+            .get(KEY_BENCH)?
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|n| *n >= 1);
+        match seen {
+            Some(n) if n < BENCH_BOOTS => {
+                write(KEY_BENCH, Some((n + 1).to_string()))?;
+                // On the bench the field count starts again.
+                if platform.get(KEY_FIELD_BOOTS)?.is_some() {
+                    write(KEY_FIELD_BOOTS, None)?;
+                }
+                return Ok(saved);
+            }
+            _ => {
+                write(KEY_BENCH, None)?;
+                log::warn!(
+                    "setup: bench mark lapsed after {BENCH_BOOTS} setup-mode boots (or it was not a count); the board is in the field now"
+                );
+                saved.bench = false;
+                saved.deferred = platform.get(KEY_DEFERRED)?.is_some();
+            }
+        }
+    }
+    let pending = (saved.consent || saved.in_progress || saved.bond_tx.is_some())
+        && !saved.deferred
+        && !saved.operator_done();
+    if pending {
+        let count = match platform.get(KEY_FIELD_BOOTS)? {
+            None => 0,
+            // Not a count: as if spent (never "forever").
+            Some(v) => v.trim().parse::<u32>().unwrap_or(FIELD_BOOTS),
+        };
+        if count >= FIELD_BOOTS {
+            log::warn!(
+                "setup: {count} field sessions began without finishing registration; deferring it to the bench now"
+            );
+            saved.field_boots_spent = true;
+        } else {
+            write(KEY_FIELD_BOOTS, Some((count + 1).to_string()))?;
+        }
+    }
+    Ok(saved)
+}
+
 /// Why "Set this board up as a node" cannot be tapped now, if it cannot.
 fn start_refusal(s: &State) -> Option<String> {
     if let Some(fault) = &s.fault {
@@ -1436,13 +2126,28 @@ fn start_refusal(s: &State) -> Option<String> {
     conflict(s)
 }
 
-/// Why "Do not bond after all" cannot be done now, if it cannot.
-fn cancel_refusal(s: &State) -> Option<String> {
-    (s.chain.in_flight()
-        || s.saved.bond_tx.is_some()
-        || s.saved.in_progress
-        || s.authorized.is_some())
-    .then(|| "A bond transaction is already on its way, so it cannot be called back.".into())
+/// A join asked for on the page that has not ended yet.
+fn page_join_in_flight(s: &State) -> bool {
+    s.join_request.as_ref().is_some_and(|c| c.new)
+        || matches!(s.wifi, Wifi::Joining { new: true, .. })
+}
+
+/// Why a set-up board cannot keep its saved network and finish now, if it cannot.
+fn stay_refusal(s: &State) -> Option<&'static str> {
+    if !s.entered_complete || s.saved.ssid.is_none() {
+        return Some("This device is not set up yet. Choose a Wi-Fi network.");
+    }
+    if page_join_in_flight(s) {
+        return Some("The device is connecting to a network. Wait for the result.");
+    }
+    if !s.saved.complete()
+        || s.fault.is_some()
+        || s.settings_error.is_some()
+        || s.wifi_save_error.is_some()
+    {
+        return Some("The device cannot finish yet.");
+    }
+    None
 }
 
 fn can_finish(s: &State) -> bool {
@@ -1461,6 +2166,7 @@ fn prefix_mask(prefix: u8) -> u32 {
 }
 
 /// An EIP-681 payment link naming Sepolia, with the checksummed address.
+#[cfg(test)]
 fn wallet_uri(address: &str) -> String {
     format!(
         "ethereum:{}@{}",
@@ -1471,10 +2177,10 @@ fn wallet_uri(address: &str) -> String {
 
 fn describe(failure: &JoinFailure) -> String {
     match failure {
-        JoinFailure::WrongPassword => "The network refused the password (the board tried three times). Check it and try again.".into(),
-        JoinFailure::NotFound => "The board cannot see that network. Check the name, and that it is a 2.4 GHz network close enough to the board.".into(),
-        JoinFailure::NoAddress => "The board joined the network but did not get an address from it (no DHCP answer). Try again, or restart the router.".into(),
-        JoinFailure::Other(reason) => format!("The board could not join: {reason}."),
+        JoinFailure::WrongPassword => "The network did not accept the password. Check it and try again.".into(),
+        JoinFailure::NotFound => "The device cannot see that network. Check the name. If it is a 5 GHz network, choose one with \"2.4\" or \"2G\" in its name.".into(),
+        JoinFailure::NoAddress => "The network let the device in but did not finish connecting it. Turn your router off and on, wait two minutes, then try again.".into(),
+        JoinFailure::Other(reason) => format!("The device could not join ({reason}). Try again."),
     }
 }
 

@@ -714,6 +714,45 @@ mod tests {
         assert!(matches!(p, Phase::Associating { attempt: 3, .. }));
     }
 
+    /// Replays what a two-access-point mesh did on 2026-12-07 with a wrong password: every
+    /// attempt associates, then the 4-way handshake times out (reason 15, once logged by the
+    /// driver as a variant, here 204) about 3.5 s later, on the access points of channels 1
+    /// and 6 in turn. The firmware joins with a fast scan, so each attempt is one access point
+    /// and ends in one disconnect event (no `StaConnected`: the handshake never completed).
+    /// Three of them must give the wrong-password verdict, in about 10 s, well inside the
+    /// page's 45 s join timeout.
+    #[test]
+    fn a_wrong_password_on_a_two_ap_mesh_is_named_within_three_attempts() {
+        const HANDSHAKE_S: f64 = 3.5; // association to handshake timeout, as logged
+        for codes in [[15u16, 15, 15], [15, 204, 15]] {
+            let mut p = Phase::joining();
+            let mut elapsed = 0.0;
+            let channels = [1u8, 6];
+            for (attempt, code) in codes.iter().enumerate() {
+                let _channel = channels[attempt % 2]; // the hotspot follows; nothing to model
+                elapsed += HANDSHAKE_S;
+                let retry = p.disconnected(*code);
+                assert_eq!(
+                    retry,
+                    attempt + 1 < ATTEMPTS as usize,
+                    "attempt {}",
+                    attempt + 1
+                );
+            }
+            assert_eq!(p, Phase::Failed(JoinFailure::WrongPassword), "{codes:?}");
+            assert!(
+                elapsed < 15.0,
+                "{elapsed} s, against the page's 45 s join timeout"
+            );
+        }
+        // The genuine "no answer" case is unchanged: nothing associates.
+        let mut p = Phase::joining();
+        for _ in 0..ATTEMPTS {
+            p.disconnected(201);
+        }
+        assert_eq!(p, Phase::Failed(JoinFailure::NotFound));
+    }
+
     #[test]
     fn our_own_leave_and_a_lost_connection() {
         let mut p = Phase::joining();

@@ -78,10 +78,15 @@
 //! | [`KEY_SSID`], [`KEY_PASS`] | after a join succeeds | Wi-Fi credentials (`platform::wifi_credentials_store`'s keys) |
 //! | [`KEY_HOTSPOT_PASS`] | only if absent | the hotspot's WPA2 password, printed on the sticker |
 //! | [`KEY_SLASH`] | once, only if absent | the wallet key (hex); the node signs slashes with it |
-//! | [`KEY_CONSENT`] | when the owner taps "Set this board up as a node" | the owner agreed to bond; removed when setup completes |
+//! | [`KEY_CONSENT`] | never (the bench sets it over the serial console); removed when setup completes or the field deadline passes | the owner agreed to bond |
+//! | [`KEY_BOND_FAILS`] | when a bond reverts; removed with the consent | reverted bonds since consent was given (at most 3 are tried) |
 //! | [`KEY_BOND_TX`] | before each bond transaction is broadcast | its nonce, fee caps and hashes; removed when it settles |
 //! | [`KEY_IN_PROGRESS`] | before the first node-setting write, removed after the last | a half-written set of settings |
 //! | `epoch`, `contract`, `rpc`, `elders`, `operator`, `operator_sig` | at the authorize step, each only if missing | what the node needs to admit the staked set and announce |
+//! | [`KEY_WIFI_WIP`] | around each Wi-Fi pair write | the pair is half-written: no Wi-Fi |
+//! | [`KEY_DEFERRED`] | when a field session gives up registering | run as a node; no chain work until the bench |
+//! | [`KEY_WALLET_ADDR`] | when the wallet is made or first loaded | its public address, for the console |
+//! | [`KEY_BENCH`] | never (the bench tool sets and removes it) | no field deadline |
 //!
 //! The serial console must accept every key the core owns, so the page's repair instructions
 //! (`unset bond_tx` and so on) work. Add to the console's `SETTING_KEYS` in
@@ -92,6 +97,7 @@
 //! | `ap_pass` | yes |
 //! | `slash_key` | yes (already listed) |
 //! | `bond_ok` | no |
+//! | `bond_fails` | no |
 //! | `bond_tx` | no |
 //! | `setup_wip` | no |
 //!
@@ -119,13 +125,42 @@ pub const KEY_PASS: &str = "pass";
 pub const KEY_HOTSPOT_PASS: &str = "ap_pass";
 /// The wallet key: 64 hex digits, optionally `0x`-prefixed, as `node.rs` parses it.
 pub const KEY_SLASH: &str = "slash_key";
-/// `1` once the owner has agreed to bond (setup only).
+/// `1` once the owner has agreed to bond (setup only). Set on the bench over the serial
+/// console (`tools/prefund.py`), never over HTTP; the worker notices it within seconds.
 pub const KEY_CONSENT: &str = "bond_ok";
 /// The bond in flight: `<nonce> <max fee wei> <priority fee wei> <hash> [<hash>...]`, one hash
 /// per attempt at that nonce, at most 32 (setup only; at most [`MAX_VALUE_BYTES`]).
 pub const KEY_BOND_TX: &str = "bond_tx";
+/// How many bonds reverted since consent was given (setup only). At
+/// `crate::bond::MAX_BOND_TRIES` no new bond is signed; removed with [`KEY_CONSENT`].
+pub const KEY_BOND_FAILS: &str = "bond_fails";
 /// `1` while the authorize step writes the node's settings (setup only).
 pub const KEY_IN_PROGRESS: &str = "setup_wip";
+/// Set to `1` while the bench works on the board (by `tools/prefund.py` over the console,
+/// every run, and removed when it finishes). Without it every setup-mode session is "field":
+/// registration has a deadline ([`crate::Setup`]'s `FIELD_REGISTRATION_DEADLINE`) and the
+/// board then runs as a node. The mark lapses by itself so a forgotten one cannot hold a
+/// board in setup mode for good: each setup-mode boot counts itself in the value (`1`, `2`,
+/// ...), and after `BENCH_BOOTS` such boots, or `BENCH_UPTIME` in one session, the board
+/// removes it (a value that is not a count lapses at once). `set bench 1` starts it again.
+pub const KEY_BENCH: &str = "bench";
+/// Field setup-mode sessions that began with registration unfinished (consent stored, not
+/// deferred, not registered): one write per such boot. After `FIELD_BOOTS` of them the next
+/// one defers registration at once, so a board power-cycled before any deadline still ends
+/// up running. Removed by registration and by a bench session.
+pub const KEY_FIELD_BOOTS: &str = "field_boots";
+/// `1` once a field session gave up on registering ("deferred to the bench"). Consent, the
+/// bond record and the wallet key stay as they were; while it is set (and [`KEY_BENCH`] is
+/// not), nothing chain-related runs and nothing is signed, and the board counts as set up
+/// for node mode. Removed by the bench, and by the authorize step.
+pub const KEY_DEFERRED: &str = "reg_deferred";
+/// The wallet's checksummed ADDRESS (public), written when the key is made or first loaded,
+/// so the console can print it without deriving it from the key.
+pub const KEY_WALLET_ADDR: &str = "wallet_addr";
+/// `1` while the Wi-Fi pair is being written: set, then [`KEY_PASS`], then [`KEY_SSID`], then
+/// removed. While it is present the saved Wi-Fi counts as absent (a power cut half-way never
+/// leaves a name with the wrong password).
+pub const KEY_WIFI_WIP: &str = "wifi_wip";
 
 /// The longest value the core writes, in bytes: the bond record at its cap of 32 attempts
 /// (about 2,240 bytes). [`Platform::set`] must store values at least this long; ESP-IDF's NVS

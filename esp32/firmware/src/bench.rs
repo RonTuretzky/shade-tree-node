@@ -150,5 +150,63 @@ pub fn run(phase: &str) -> Result<()> {
          main_stack_size={stack_size} main_stack_free_min={stack_free_min} main_stack_used_max={}",
         stack_size.saturating_sub(stack_free_min),
     );
+    crypto(phase);
     Ok(())
+}
+
+/// The node's other per-circuit costs, which it only measures once it is on the network:
+/// the AES accelerator's self-test (the check `node::run` makes before using it), one
+/// 509-byte relay cell through it and through the software cipher, and x25519.
+///
+/// Software AES is `microtor::crypto::AesCtr` before any backend is installed (the node
+/// installs the accelerator in `node::run`, which runs after the benchmarks). Each figure is
+/// the median of `CELL_ROUNDS` cells; every call sets up the key, as the node's does.
+fn crypto(phase: &str) {
+    const CELL: usize = 509;
+    const CELL_ROUNDS: usize = 41;
+    fn median(mut times: [i64; CELL_ROUNDS]) -> i64 {
+        times.sort_unstable();
+        times[CELL_ROUNDS / 2]
+    }
+    let selftest = microtor::crypto::aes_ctr_backend_works(platform::aes_ctr_hw);
+    let mut cell = vec![0x5Au8; CELL];
+    let iv = [7u8; 16];
+    let mut line = format!(
+        "BENCH_AES phase={phase} hw_selftest={} cell_bytes={CELL}",
+        selftest as u8
+    );
+    for key_len in [16usize, 32] {
+        let key = vec![0x42u8; key_len];
+        let mut hw = [0i64; CELL_ROUNDS];
+        let mut sw = [0i64; CELL_ROUNDS];
+        // The same keystream applied twice gives the input back: hardware then software
+        // leaves the cell as it was only if the two produce the same output.
+        let mut same = true;
+        for round in 0..CELL_ROUNDS {
+            let before = cell.clone();
+            let (mut offset, mut counter, mut keystream) = (0usize, iv, [0u8; 16]);
+            let t = platform::now_us();
+            let ok =
+                platform::aes_ctr_hw(&key, &mut offset, &mut counter, &mut keystream, &mut cell);
+            hw[round] = if ok { platform::now_us() - t } else { -1 };
+            let t = platform::now_us();
+            microtor::crypto::AesCtr::new(&key, &iv).apply(&mut cell);
+            sw[round] = platform::now_us() - t;
+            same &= ok && cell == before;
+        }
+        let bits = key_len * 8;
+        line.push_str(&format!(
+            " hw{bits}_us={} sw{bits}_us={} hw{bits}_matches_sw={}",
+            median(hw),
+            median(sw),
+            same as u8
+        ));
+    }
+    println!("{line}");
+    let (keygen, shared) = microtor::crypto::x25519_timing(8);
+    println!(
+        "BENCH_X25519 phase={phase} keygen_us={} shared_us={}",
+        keygen.as_micros(),
+        shared.as_micros()
+    );
 }

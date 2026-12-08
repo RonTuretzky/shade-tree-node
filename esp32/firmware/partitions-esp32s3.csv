@@ -1,0 +1,12 @@
+# ShadeNet node on the ESP32-S3 (Heltec WiFi LoRa 32 V4) - 16 MB flash, single factory app,
+# no OTA. The bootloader lives at 0x0 on this chip (0x1000 on the ESP32) and this table at
+# 0x8000. Same partitions as partitions.csv (the ESP32's), found by the same names; only
+# `factory` and `scratch` are larger, since the flash is: a 4 MB app partition leaves room
+# for bigger builds, and the node writes its directory scratch round the whole `scratch`
+# partition, so a larger one spreads the erases over more sectors. 7.9 MB stay unused.
+#
+# Name,    Type, SubType,   Offset,   Size,     Flags
+nvs,       data, nvs,       0x9000,   0x6000,
+phy_init,  data, phy,       0xf000,   0x1000,
+factory,   app,  factory,   0x10000,  0x400000,
+scratch,   data, undefined, 0x410000, 0x400000,

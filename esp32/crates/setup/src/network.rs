@@ -36,16 +36,33 @@ pub const ELDERS: [&str; 2] = [
 /// `ratePolicy.epochSeconds`; `esp32/README.md` ("60 on the public network").
 pub const EPOCH_SECONDS: u64 = 60;
 
-/// Gas limit of the bond transaction. `register()` writes two new storage slots and bumps
-/// two counters, about 80,000 gas; the endpoint's estimate must come in under this or nothing
-/// is sent. Unused gas is not charged.
-pub const BOND_GAS_LIMIT: u64 = 120_000;
+/// The bond transaction's gas limit follows the endpoint's estimate times this margin (in
+/// quarters: 5/4, so 25 % over). `register()` was estimated at 268,137 to 271,432 gas on two
+/// Sepolia endpoints on 2026-12-07 (it had been about 80,000), so the limit signed is about
+/// 337,500. Unused gas is not charged.
+pub const BOND_GAS_MARGIN_QUARTERS: u64 = 5;
+
+/// The highest gas limit the board signs a bond with: about 1.5 times the measured figure.
+/// An estimate whose margin would pass it is refused and no bond is sent, so an endpoint that
+/// lies about the estimate cannot stretch the fee the board may spend: the per-gas fee cap is
+/// [`FEE_CEILING_WEI`] divided by the gas limit. Before an estimate is in hand (to decide
+/// whether a funded board can pay at all) the board plans with this cap, which is
+/// conservative.
+pub const BOND_GAS_CAP: u64 = 400_000;
+
+/// The gas limit a bond record written before the limit followed the estimate was signed
+/// with: a rebroadcast of such a record must use it to reproduce the same transaction.
+pub const OLD_BOND_GAS_LIMIT: u64 = 120_000;
 
 /// The most the board will ever let the bond transaction spend on fees: gas limit times fee
-/// cap, 0.0005 ETH. At 120,000 gas that allows a fee cap of about 4.2 gwei, which is twice
-/// the next base fee plus the tip; Sepolia's base fee normally sits well under 1 gwei, so the
-/// ceiling only bites in a fee spike or with an endpoint quoting nonsense, and then the board
-/// waits and says why. Replacements of a stuck transaction stay under it too.
+/// cap, 0.0005 ETH. The fee cap the board would sign is twice the next base fee plus the tip
+/// (at least 0.1 gwei); it waits, and says why, while that times the gas limit is over this.
+/// At the usual 337,500 gas that is a fee cap of 1.48 gwei, so the board waits while the base
+/// fee is over about 0.69 gwei (0.575 gwei at the 400,000 cap, which is what it plans with
+/// before the estimate); Sepolia's base fee was 0.00066 gwei on 2026-12-07. It does not sign
+/// a lower fee cap than that formula gives: a replacement must outbid its predecessor by
+/// 10 %, which a clamped cap could not promise. With three tries a board holds the bond plus
+/// three times this, 0.0025 ETH (`tools/prefund.py`'s default).
 pub const FEE_CEILING_WEI: u64 = 500_000_000_000_000;
 
 /// The settings the authorize step writes when they are missing (it never overwrites one),

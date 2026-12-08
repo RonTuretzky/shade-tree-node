@@ -5,13 +5,15 @@ the password in text, and one line of instructions.
     uv run --with segno --with pyserial tools/sticker.py --random-password --port /dev/cu.usbserial-0001 \
         --out label.png --svg label.svg
     uv run --with segno tools/sticker.py --password-file ap_pass.txt --out label.png --svg label.svg
+    uv run --with segno --with pyserial tools/sticker.py --board esp32s3 --port auto --random-password ...
 
 The password is the board's `ap_pass` setting (see `crates/setup/src/platform.rs`). The
 hotspot's name is derived from it, `ShadeNode-` plus the first two bytes of
 SHA-256("ShadeNode hotspot name\\n" + password) in upper-case hex, so a sticker made from the
 password alone always names the network the board opens (`hotspot_ssid` in
 `crates/setup/src/setup.rs`; `--self-test` checks both agree on a fixed pair). The board's
-name on the home network, `shadenode-xxxx.local`, is the same in lower case.
+name on the home network, `shadenode-xxxx.local`, is the same in lower case (no longer served:
+the page is on the hotspot only).
 
 Those 16 bits let anyone who sees the network name test password guesses offline without
 capturing a WPA2 handshake. That is harmless for a long random password and not for a
@@ -42,6 +44,11 @@ PREFIX = "ShadeNode-"
 # No 0/o, 1/l/i: the password is typed by hand on the home network's login page.
 ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
 INSTRUCTIONS = "Scan with your phone camera to join this network, then follow the page that opens."
+# Android shows a notification ("Sign in to Wi-Fi network") rather than opening the page by
+# itself (seen on a Pixel, 2026-12-07); iOS opens a sheet.
+SIGN_IN = 'If your phone shows "Sign in to network", tap it. If no page opens, open {url} in the browser.'
+# The page is served on the hotspot only, so changing the Wi-Fi later is the same sheet again.
+LATER = "To change the Wi-Fi later, hold the {button} button for about 5 seconds and scan this code again."
 # The board's hotspot address (`Config::default().hotspot_ip` in crates/setup/src/setup.rs).
 HOTSPOT_URL = "http://10.231.83.1/"
 MIN_CHOSEN = 16
@@ -143,7 +150,7 @@ def wrap(text, width):
 WIDTH, MARGIN = 600, 30
 
 
-def layout(ssid, password):
+def layout(ssid, password, button="BOOT"):
     """Everything on the label as (kind, x, y, args), shared by the PNG and the SVG."""
     qr = segno.make(wifi_qr_text(ssid, password), error="m", micro=False)
     matrix = [list(row) for row in qr.matrix_iter(scale=1, border=4)]
@@ -161,17 +168,17 @@ def layout(ssid, password):
         items.append(("text", MARGIN, y, (password[start:start + per_line], big)))
         y += 10 * big
     y += 16
-    name = local_name(password)
     lines = wrap(INSTRUCTIONS, (WIDTH - 2 * MARGIN) // 12)
-    lines += wrap(f"If no page opens, open {HOTSPOT_URL} in the browser. Later, at home: http://{name}/", (WIDTH - 2 * MARGIN) // 12)
+    lines += wrap(SIGN_IN.format(url=HOTSPOT_URL), (WIDTH - 2 * MARGIN) // 12)
+    lines += wrap(LATER.format(button=button), (WIDTH - 2 * MARGIN) // 12)
     for line in lines:
         items.append(("text", MARGIN, y, (line, 2)))
         y += 22
     return items, y + MARGIN
 
 
-def render_png(ssid, password):
-    items, height = layout(ssid, password)
+def render_png(ssid, password, button="BOOT"):
+    items, height = layout(ssid, password, button)
     canvas = Canvas(WIDTH, height)
     for kind, x, y, args in items:
         if kind == "qr":
@@ -185,8 +192,8 @@ def render_png(ssid, password):
     return canvas.png()
 
 
-def render_svg(ssid, password):
-    items, height = layout(ssid, password)
+def render_svg(ssid, password, button="BOOT"):
+    items, height = layout(ssid, password, button)
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH / 300 * 25.4:.1f}mm" '
            f'height="{height / 300 * 25.4:.1f}mm" viewBox="0 0 {WIDTH} {height}">',
            f'<rect width="{WIDTH}" height="{height}" fill="#fff"/>']
@@ -215,21 +222,19 @@ def reported_length(reply: str):
     return None
 
 
-def write_to_board(port_name: str, password: str) -> bool:
+def write_to_board(board: str, port_name: str, password: str) -> bool:
     """Store `password` as the board's `ap_pass` over the serial console and check it."""
     import serial
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import board as boards
     from provision import send
 
-    port = serial.Serial()
-    port.port = port_name
-    port.baudrate = 115200
-    port.timeout = 0.2
-    # Released control lines: opening the port must not hold the chip in its bootloader.
-    port.dtr = False
-    port.rts = False
+    if port_name == "auto":
+        port_name = boards.find_port(board)
+    boards.check_port(board, port_name)
     try:
-        port.open()
+        # The board's own way of opening the port without resetting it (tools/board.py).
+        port = boards.open_port(board, port_name, 115200)
     except serial.SerialException as e:
         print(f"cannot open {port_name}: {e}", file=sys.stderr)
         return False
@@ -271,7 +276,12 @@ def main() -> int:
     ap.add_argument("--out", default="sticker.png", help="PNG label to write (default sticker.png)")
     ap.add_argument("--svg", metavar="PATH", help="also write the label as SVG")
     ap.add_argument("--port", help="first write the password to the board on this serial port "
-                    "(needs pyserial), then draw the label")
+                    "(needs pyserial), then draw the label; `auto` finds the --board's port")
+    ap.add_argument("--board", choices=["esp32", "esp32s3"], default="esp32",
+                    help="which board is on --port (tools/board.py; default esp32)")
+    ap.add_argument("--button", default=None,
+                    help="the label of the board's GPIO0 button on the sticker (default: BOOT; "
+                    "PRG for --board esp32s3, the Heltec V4)")
     ap.add_argument("--self-test", action="store_true", help="check the hotspot name derivation and exit")
     args = ap.parse_args()
 
@@ -302,6 +312,7 @@ def main() -> int:
               "gives away 16 bits of a hash of it); use --random-password", file=sys.stderr)
         return 1
     ssid = hotspot_ssid(password)
+    button = args.button or ("PRG" if args.board == "esp32s3" else "BOOT")
     if args.ssid and args.ssid != ssid:
         print(f"that password gives the hotspot name {ssid}, not {args.ssid}", file=sys.stderr)
         return 1
@@ -319,7 +330,7 @@ def main() -> int:
             f.write(password + "\n")
             f.flush()
             os.fsync(f.fileno())
-    if args.port and not write_to_board(args.port, password):
+    if args.port and not write_to_board(args.board, args.port, password):
         print("no label made: the board does not have this password", file=sys.stderr)
         if pending:
             print(f"the new password is kept in {pending}, the old file is unchanged", file=sys.stderr)
@@ -328,10 +339,10 @@ def main() -> int:
         os.replace(pending, args.save_password)
         os.chmod(args.save_password, 0o600)
     with open(args.out, "wb") as f:
-        f.write(render_png(ssid, password))
+        f.write(render_png(ssid, password, button))
     if args.svg:
         with open(args.svg, "w") as f:
-            f.write(render_svg(ssid, password))
+            f.write(render_svg(ssid, password, button))
     print(f"sticker for {ssid}: {args.out}" + (f", {args.svg}" if args.svg else ""))
     if args.random_password and not args.save_password and not args.port:
         print("the new password is only on the label: write it to the board before you lose it "
