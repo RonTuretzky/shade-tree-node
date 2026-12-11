@@ -351,8 +351,13 @@ impl WifiStation {
         Ok(ip)
     }
 
-    pub fn is_connected(&self) -> bool {
-        self.wifi.is_connected().unwrap_or(false)
+    /// Association and a usable station IP address are both required.
+    pub fn is_up(&self) -> bool {
+        self.wifi.is_up().unwrap_or(false)
+    }
+
+    pub fn disconnect(&mut self) -> Result<()> {
+        self.wifi.disconnect().context("wifi disconnect")
     }
 
     /// Associate again with the network already configured by `connect` (after the access
@@ -392,11 +397,21 @@ pub fn sntp_wait_synced(sntp: &EspSntp<'static>, timeout: Duration) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 const CONSOLE_STACK: usize = 6144;
-const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | heap | reboot | help";
+const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | wifi-reconnect | refresh-directory | set <key> <value> | get <key> | unset <key> | drain on|off | heap | heap-probe | proof-probe | reboot | help";
 
 /// The operator's drain switch (`drain on` / `drain off`), read by the node loop. Not stored:
 /// a reboot clears it.
 pub static DRAIN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// One-shot link loss requested from the USB console to exercise normal recovery.
+pub static WIFI_RECONNECT: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+pub static REFRESH_DIRECTORY: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+pub static HEAP_PROBE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub static PROOF_PROBE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Node settings the console may store (see `node.rs` for what each means). Values take effect
 /// at the next boot.
@@ -429,6 +444,7 @@ const SECRET_KEYS: [&str; 1] = ["slash_key"];
 /// Commands (one per line):
 ///   `wifi <ssid> [password]`  store credentials in NVS and reboot (no spaces in either)
 ///   `wifi-clear`              erase stored credentials
+///   `wifi-reconnect`          disconnect the station once and let the node recover
 ///   `heap`                    print heap statistics
 ///   `reboot`                  restart the chip
 pub fn console_start(nvs: EspDefaultNvsPartition) -> Result<()> {
@@ -518,6 +534,14 @@ fn console_command(command: &str, nvs: &EspDefaultNvsPartition) -> Result<()> {
             std::thread::sleep(Duration::from_millis(200));
             reboot();
         }
+        "refresh-directory" => {
+            REFRESH_DIRECTORY.store(true, core::sync::atomic::Ordering::Relaxed);
+            println!("CONSOLE ok cmd=refresh-directory queued=1");
+        }
+        "wifi-reconnect" => {
+            WIFI_RECONNECT.store(true, core::sync::atomic::Ordering::Relaxed);
+            println!("CONSOLE ok cmd=wifi-reconnect queued=1");
+        }
         "wifi-clear" => {
             let erased = wifi_credentials_clear(nvs)?;
             println!("CONSOLE ok cmd=wifi-clear erased={}", erased as u8);
@@ -579,6 +603,14 @@ fn console_command(command: &str, nvs: &EspDefaultNvsPartition) -> Result<()> {
             };
             DRAIN.store(on, core::sync::atomic::Ordering::Relaxed);
             println!("CONSOLE ok cmd=drain on={}", on as u8);
+        }
+        "proof-probe" => {
+            PROOF_PROBE.store(true, core::sync::atomic::Ordering::Relaxed);
+            println!("CONSOLE ok cmd=proof-probe queued=1");
+        }
+        "heap-probe" => {
+            HEAP_PROBE.store(true, core::sync::atomic::Ordering::Relaxed);
+            println!("CONSOLE ok cmd=heap-probe queued=1");
         }
         "heap" => {
             println!(

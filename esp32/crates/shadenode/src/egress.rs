@@ -2,7 +2,7 @@
 //! address filter that keeps the node from being a way into its own network.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 /// At most this many resolved addresses are tried.
@@ -270,25 +270,25 @@ fn resolve_and_connect(target: &Target, config: &DialConfig) -> Result<TcpStream
 
 /// A dial in progress on a helper thread, so the event loop never waits on DNS or a connect.
 pub struct Dial {
-    result: Receiver<Result<TcpStream, String>>,
+    result: crate::worker::Job<Result<TcpStream, String>>,
     started: Instant,
     limit: Duration,
 }
 
 impl Dial {
     pub fn start(target: Target, config: DialConfig) -> Result<Self, String> {
-        let (tx, rx) = channel();
+        let started = Instant::now();
         let limit = config.dns_timeout + config.connect_timeout;
-        std::thread::Builder::new()
-            .name("dial".into())
-            .stack_size(config.thread_stack)
-            .spawn(move || {
-                let _ = tx.send(resolve_and_connect(&target, &config));
-            })
-            .map_err(|_| "upstream:EIO".to_string())?;
+        let result = crate::worker::Job::start("dial", config.thread_stack, move || {
+            if started.elapsed() >= limit {
+                return Err("upstream:ETIMEDOUT".into());
+            }
+            resolve_and_connect(&target, &config)
+        })
+        .map_err(|_| "upstream:EIO".to_string())?;
         Ok(Self {
-            result: rx,
-            started: Instant::now(),
+            result,
+            started,
             limit,
         })
     }

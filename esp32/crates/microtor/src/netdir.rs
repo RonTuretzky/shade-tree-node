@@ -12,7 +12,7 @@ use crate::circuit::{Circuit, RelayInfo};
 use crate::crypto::{rand_unit, sha256, sha3_256};
 use crate::dir::{
     dir_get, flag, verify_consensus, AuthCert, AuthCertParser, ConsensusMeta, ConsensusParser,
-    Microdesc, MicrodescParser, RouterEntry, ROUTER_RECORD_LEN,
+    DirectoryGet, Microdesc, MicrodescParser, RouterEntry, ROUTER_RECORD_LEN,
 };
 use crate::util::b64_encode;
 use crate::{Error, Result};
@@ -313,29 +313,32 @@ impl NetDir {
     }
 }
 
-fn md_path(digests: &[[u8; 32]]) -> String {
-    let mut path = String::with_capacity(14 + digests.len() * 44);
-    path.push_str("/tor/micro/d/");
-    for (i, d) in digests.iter().enumerate() {
-        if i > 0 {
-            path.push('-');
+fn md_request<'a>(digests: impl ExactSizeIterator<Item = &'a [u8; 32]>) -> DirectoryGet {
+    const PREFIX: &str = "/tor/micro/d/";
+    let path_len = PREFIX.len() + (44 * digests.len()).saturating_sub(1);
+    DirectoryGet::new(path_len, |head| {
+        head.push_str(PREFIX);
+        for (i, d) in digests.enumerate() {
+            if i > 0 {
+                head.push('-');
+            }
+            head.push_str(&b64_encode(d, false));
         }
-        path.push_str(&b64_encode(d, false));
-    }
-    path
+    })
 }
 
 async fn fetch_microdescs(
     circ: &Circuit,
-    digests: &[[u8; 32]],
+    request: DirectoryGet,
     on_md: &mut dyn FnMut(Microdesc),
 ) -> Result<usize> {
     let mut parser = MicrodescParser::new();
-    let bytes = dir_get(circ, &md_path(digests), &mut |chunk| {
-        parser.feed(chunk, on_md);
-        Ok(())
-    })
-    .await?;
+    let bytes = request
+        .send(circ, &mut |chunk| {
+            parser.feed(chunk, on_md);
+            Ok(())
+        })
+        .await?;
     parser.finish(on_md);
     Ok(bytes)
 }
@@ -421,14 +424,20 @@ pub async fn fetch_netdir(
     // Microdescriptors for the sampled relays: ntor keys and ed25519 identities.
     let guard_entries = guards.into_sorted();
     let pool_entries = pool.into_sorted();
+    let guard_count = guard_entries.len();
     let mut sampled: Vec<(RouterEntry, Option<RelayInfo>)> = guard_entries
-        .iter()
-        .chain(pool_entries.iter())
-        .map(|e| (e.clone(), None))
+        .into_iter()
+        .chain(pool_entries)
+        .map(|e| (e, None))
         .collect();
-    let digests: Vec<[u8; 32]> = sampled.iter().map(|(e, _)| e.md_digest).collect();
-    for batch in digests.chunks(MD_BATCH) {
-        wire_bytes += fetch_microdescs(circ, batch, &mut |md| {
+    for start in (0..sampled.len()).step_by(MD_BATCH) {
+        let end = (start + MD_BATCH).min(sampled.len());
+        let request = md_request(
+            sampled[start..end]
+                .iter()
+                .map(|(entry, _)| &entry.md_digest),
+        );
+        wire_bytes += fetch_microdescs(circ, request, &mut |md| {
             for (entry, info) in sampled.iter_mut().filter(|(e, _)| e.md_digest == md.digest) {
                 *info = complete(entry, &md);
             }
@@ -438,7 +447,7 @@ pub async fn fetch_netdir(
     let mut sampled = sampled.into_iter();
     let guards: Vec<RelayInfo> = sampled
         .by_ref()
-        .take(guard_entries.len())
+        .take(guard_count)
         .filter_map(|(_, info)| info)
         .collect();
     let pool: Vec<Relay> = sampled
@@ -469,8 +478,8 @@ pub async fn fetch_netdir(
                 batch.push(RouterEntry::from_record(&record));
                 at += 1;
             }
-            let digests: Vec<[u8; 32]> = batch.iter().map(|e| e.md_digest).collect();
-            wire_bytes += fetch_microdescs(circ, &digests, &mut |md| {
+            let request = md_request(batch.iter().map(|e| &e.md_digest));
+            wire_bytes += fetch_microdescs(circ, request, &mut |md| {
                 let Some(entry) = batch.iter().find(|e| e.md_digest == md.digest) else {
                     return;
                 };
@@ -524,6 +533,28 @@ pub fn backoff(attempt: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn microdescriptor_requests_preserve_the_full_ordered_unpadded_digest_list() {
+        use crate::rt::{limits, set_limits, Limits};
+        let saved = limits();
+        for (profile, encoding) in [
+            (Limits::SMALL, "identity"),
+            (Limits::DESKTOP, "deflate, identity"),
+        ] {
+            set_limits(profile);
+            for count in [1, 2, MD_BATCH] {
+                let digests: Vec<[u8; 32]> = (0..count).map(|i| [i as u8; 32]).collect();
+                let encoded: Vec<_> = digests.iter().map(|d| b64_encode(d, false)).collect();
+                let expected = format!(
+                    "GET /tor/micro/d/{} HTTP/1.0\r\nAccept-Encoding: {encoding}\r\n\r\n",
+                    encoded.join("-")
+                );
+                assert_eq!(md_request(digests.iter()).header(), expected);
+            }
+        }
+        set_limits(saved);
+    }
 
     fn meta_at(valid_after: u64) -> ConsensusMeta {
         ConsensusMeta {

@@ -45,7 +45,7 @@ impl FlashScratch {
     fn new(partition: platform::Scratch) -> Self {
         Self {
             partition,
-            page: Vec::with_capacity(SECTOR),
+            page: Vec::new(),
             flushed: 0,
         }
     }
@@ -75,7 +75,9 @@ impl microtor::netdir::Scratch for FlashScratch {
     fn reset(&mut self) -> microtor::Result<()> {
         self.page.clear();
         self.flushed = 0;
-        Ok(())
+        self.page
+            .try_reserve_exact(SECTOR)
+            .map_err(|_| microtor::Error::Unavailable("no room for scratch page"))
     }
 
     fn append(&mut self, record: &[u8]) -> microtor::Result<()> {
@@ -88,7 +90,10 @@ impl microtor::netdir::Scratch for FlashScratch {
     }
 
     fn seal(&mut self) -> microtor::Result<()> {
-        self.flush()
+        self.flush()?;
+        // The second pass reads only flash. Reacquire the write buffer on the next refresh.
+        self.page = Vec::new();
+        Ok(())
     }
 
     fn read(&mut self, offset: usize, buf: &mut [u8]) -> microtor::Result<()> {
@@ -316,22 +321,94 @@ pub fn run(mut platform: Platform) -> Result<()> {
         });
     }
 
-    let mut exec = Executor::new();
-    let mut last_status = Instant::now();
-    let mut last_wifi_check = Instant::now();
-    let mut announced = false;
-    loop {
-        turn(tor.core(), &mut exec);
-        if last_wifi_check.elapsed() >= Duration::from_secs(5) {
-            last_wifi_check = Instant::now();
-            node.set_draining(platform::DRAIN.load(core::sync::atomic::Ordering::Relaxed));
-            if !platform.wifi.is_connected() {
-                // The Tor link notices on its own and reconnects once the network is back.
-                match platform.wifi.reconnect() {
-                    Ok(_) => println!("WIFI state=reconnected"),
-                    Err(error) => println!("WIFI state=reconnect_failed msg=\"{error:#}\""),
+    let probe_node = node.clone();
+    microtor::rt::spawn(async move {
+        loop {
+            microtor::rt::sleep(Duration::from_secs(1)).await;
+            if platform::PROOF_PROBE.swap(false, core::sync::atomic::Ordering::Relaxed) {
+                let started = Instant::now();
+                match probe_node.reference_proof_self_test().await {
+                    Ok(valid) => println!(
+                        "PROOF_PROBE valid={} elapsed_ms={}",
+                        valid as u8,
+                        started.elapsed().as_millis()
+                    ),
+                    Err(error) => println!("PROOF_PROBE error={error}"),
                 }
             }
+            if !platform::HEAP_PROBE.swap(false, core::sync::atomic::Ordering::Relaxed) {
+                continue;
+            }
+            // Use the same worker, channel and stack as a root poll, with no HTTP request.
+            // The heavy lock keeps TLS and proof verification out of the comparison.
+            let _heavy = microtor::rt::heavy().await;
+            println!(
+                "HEAP_PROBE baseline free={} largest={}",
+                platform::heap_free(),
+                platform::heap_largest()
+            );
+            for index in 1..=12 {
+                let stack_free =
+                    match shadenode::chain::in_thread(HTTP_STACK, platform::stack_high_water).await
+                    {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            println!("HEAP_PROBE worker_error={error}");
+                            break;
+                        }
+                    };
+                microtor::rt::sleep(Duration::from_millis(200)).await;
+                println!(
+                    "HEAP_PROBE worker={index} free={} largest={} worker_stack_free_min={stack_free}",
+                    platform::heap_free(),
+                    platform::heap_largest()
+                );
+            }
+            crate::http::sample_next_rpc_calls();
+        }
+    });
+
+    let mut exec = Executor::new();
+    let mut last_status = Instant::now();
+    let mut next_wifi_check = Instant::now();
+    let mut wifi_up = true;
+    let mut announced = false;
+    loop {
+        if Instant::now() >= next_wifi_check {
+            node.set_draining(platform::DRAIN.load(core::sync::atomic::Ordering::Relaxed));
+            if platform::REFRESH_DIRECTORY.swap(false, core::sync::atomic::Ordering::Relaxed) {
+                service.request_directory_refresh();
+            }
+            if platform::WIFI_RECONNECT.swap(false, core::sync::atomic::Ordering::Relaxed) {
+                if let Err(error) = platform.wifi.disconnect() {
+                    println!("WIFI state=disconnect_failed msg=\"{error:#}\"");
+                }
+            }
+            if platform.wifi.is_up() {
+                wifi_up = true;
+            } else {
+                if wifi_up {
+                    tor.reset_transport();
+                    println!("WIFI state=lost tor_transport=reset");
+                }
+                wifi_up = match platform.wifi.reconnect() {
+                    Ok(_) => {
+                        println!("WIFI state=reconnected");
+                        true
+                    }
+                    Err(error) => {
+                        println!("WIFI state=reconnect_failed msg=\"{error:#}\"");
+                        false
+                    }
+                };
+            }
+            next_wifi_check = Instant::now() + Duration::from_secs(5);
+        }
+        if wifi_up {
+            turn(tor.core(), &mut exec);
+        } else {
+            // Even a single synchronous guard connect can block retries on a dead interface.
+            std::thread::sleep(Duration::from_millis(100));
         }
         if !announced && service.is_published() {
             announced = true;
@@ -349,7 +426,7 @@ pub fn run(mut platform: Platform) -> Result<()> {
                 "STATUS uptime_s={} unix={} wifi={} intro_points={} circuits={} tunnels={} admitted={} refused={} bytes_up={} bytes_down={} verify_ms={} rendezvous={} publishes={} refreshes={} roots={} sessions={} tickets={} draining={} heap_free={} heap_largest={} heap_min={} stack_free_min={}",
                 started.elapsed().as_secs(),
                 now_unix(),
-                platform.wifi.is_connected() as u8,
+                platform.wifi.is_up() as u8,
                 service.intro_count(),
                 tor.core().borrow().circuit_count(),
                 stats.tunnels_open,

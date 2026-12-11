@@ -6,33 +6,63 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 
 /// Standard base64, with or without `=` padding, ignoring ASCII whitespace.
 pub fn b64_decode(input: &str) -> Result<Vec<u8>, Error> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4 + 3);
+    let mut out = Vec::new();
+    out.try_reserve_exact(input.len() / 4 * 3 + 3)
+        .map_err(|_| Error::Unavailable("base64 buffer allocation"))?;
     b64_decode_into(input.as_bytes(), &mut out)?;
     Ok(out)
 }
 
-pub fn b64_decode_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
-    let mut acc: u32 = 0;
-    let mut bits = 0u32;
-    for &c in input {
+#[derive(Default)]
+struct Base64Decoder {
+    acc: u32,
+    bits: u32,
+}
+
+impl Base64Decoder {
+    fn push(&mut self, c: u8) -> Result<Option<u8>, Error> {
         let v = match c {
             b'A'..=b'Z' => c - b'A',
             b'a'..=b'z' => c - b'a' + 26,
             b'0'..=b'9' => c - b'0' + 52,
             b'+' => 62,
             b'/' => 63,
-            b'=' | b'\n' | b'\r' | b' ' => continue,
+            b'=' | b'\n' | b'\r' | b' ' => return Ok(None),
             _ => return Err(Error::Parse("base64")),
         };
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
+        self.acc = (self.acc << 6) | u32::from(v);
+        self.bits += 6;
+        if self.bits < 8 {
+            return Ok(None);
+        }
+        self.bits -= 8;
+        let decoded = (self.acc >> self.bits) as u8;
+        self.acc &= (1 << self.bits) - 1;
+        Ok(Some(decoded))
+    }
+}
+
+pub fn b64_decode_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), Error> {
+    let mut decoder = Base64Decoder::default();
+    for &byte in input {
+        if let Some(decoded) = decoder.push(byte)? {
+            out.push(decoded);
         }
     }
     Ok(())
+}
+
+/// Every decoded byte precedes the unread input, including for wrapped PEM bodies.
+pub(crate) fn b64_decode_in_place(input: &mut [u8]) -> Result<&mut [u8], Error> {
+    let mut decoder = Base64Decoder::default();
+    let mut written = 0;
+    for i in 0..input.len() {
+        if let Some(byte) = decoder.push(input[i])? {
+            input[written] = byte;
+            written += 1;
+        }
+    }
+    Ok(&mut input[..written])
 }
 
 /// Decode base64 into a fixed-size array; the decoded length must match exactly.
@@ -45,6 +75,11 @@ pub fn b64_fixed<const N: usize>(input: &str) -> Result<[u8; N], Error> {
 
 pub fn b64_encode(data: &[u8], pad: bool) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    append_base64(data, pad, &mut out);
+    out
+}
+
+fn append_base64(data: &[u8], pad: bool, out: &mut String) {
     for chunk in data.chunks(3) {
         let b = [
             chunk[0],
@@ -65,14 +100,13 @@ pub fn b64_encode(data: &[u8], pad: bool) -> String {
             out.push('=');
         }
     }
-    out
 }
 
 /// Base64 broken into 64-character lines, each ending in `\n` (the PEM-like body Tor uses).
 pub fn b64_lines(data: &[u8], out: &mut String) {
-    let encoded = b64_encode(data, true);
-    for line in encoded.as_bytes().chunks(64) {
-        out.push_str(core::str::from_utf8(line).unwrap_or(""));
+    // Forty-eight bytes encode to one full 64-character PEM line.
+    for line in data.chunks(48) {
+        append_base64(line, true, out);
         out.push('\n');
     }
 }
@@ -254,6 +288,23 @@ mod tests {
             assert_eq!(b64_decode(&b64_encode(&data, false)).unwrap(), data);
         }
         assert_eq!(b64_encode(b"hello", true), "aGVsbG8=");
+    }
+
+    #[test]
+    fn wrapped_base64_matches_the_wire_format_at_line_boundaries() {
+        for length in [0, 1, 2, 47, 48, 49, 95, 96, 97, 10_048] {
+            let data: Vec<u8> = (0..length).map(|i| i as u8).collect();
+            let encoded = b64_encode(&data, true);
+            let mut expected = String::new();
+            for line in encoded.as_bytes().chunks(64) {
+                expected.push_str(std::str::from_utf8(line).unwrap());
+                expected.push('\n');
+            }
+            let mut actual = String::with_capacity(expected.len());
+            let peak = crate::test_alloc::largest_allocation(|| b64_lines(&data, &mut actual)).1;
+            assert_eq!(actual, expected);
+            assert_eq!(peak, 0);
+        }
     }
 
     #[test]

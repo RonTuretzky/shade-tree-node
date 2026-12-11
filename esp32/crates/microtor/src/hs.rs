@@ -21,8 +21,8 @@ use crate::crypto::{
     rand_array, rand_u32, x25519_keypair, EdExpanded, HsNtorClient,
 };
 use crate::dir::{dir_get, dir_post, ConsensusMeta};
-use crate::hsdesc::{build_descriptor, onion_address, parse_descriptor, subcredential, IntroInfo};
-use crate::netdir::{backoff, hs_service_index, now_unix, RingQuery};
+use crate::hsdesc::{build_descriptor, onion_address, subcredential, DescriptorBuffer, IntroInfo};
+use crate::netdir::{backoff, hs_service_index, now_unix, NetDir, RingQuery};
 use crate::rt::{sleep, spawn, timeout};
 use crate::tor::Tor;
 use crate::util::b64_encode;
@@ -32,9 +32,22 @@ use crate::{Error, Result};
 const REND_IDLE: Duration = Duration::from_secs(60);
 /// Descriptors are valid for three hours on the directories; refresh well inside that.
 const REPUBLISH_EVERY: Duration = Duration::from_secs(75 * 60);
+// A mirror may still be serving the previous consensus just after fresh-until.
+const MIN_DIRECTORY_REFRESH: Duration = Duration::from_secs(60);
 const INTRO_REPLAY_WINDOW: usize = 64;
 /// Smallest INTRODUCE1 body a client sends (Tor pads to this).
 const INTRODUCE1_MIN: usize = 246;
+
+fn maintenance_due(
+    directory: Option<&NetDir>,
+    last_publish: Option<Instant>,
+    now: Instant,
+) -> (bool, bool) {
+    let refresh = directory
+        .is_none_or(|n| n.is_stale() && now.duration_since(n.fetched) >= MIN_DIRECTORY_REFRESH);
+    let publish = last_publish.is_none_or(|t| now.duration_since(t) > REPUBLISH_EVERY);
+    (refresh, publish)
+}
 
 #[derive(Clone)]
 pub struct ServiceConfig {
@@ -93,6 +106,7 @@ struct State {
     /// The introduction set changed since the last publish.
     dirty: bool,
     last_publish: Option<Instant>,
+    directory_refresh_requested: bool,
     incoming: VecDeque<PendingStream>,
     rendezvous: usize,
     seen_cookies: VecDeque<[u8; 20]>,
@@ -140,6 +154,7 @@ impl OnionService {
                 period_length: 1440,
                 dirty: true,
                 last_publish: None,
+                directory_refresh_requested: false,
                 incoming: VecDeque::new(),
                 rendezvous: 0,
                 seen_cookies: VecDeque::new(),
@@ -168,6 +183,11 @@ impl OnionService {
     /// True once a descriptor naming live introduction points has been uploaded.
     pub fn is_published(&self) -> bool {
         self.state.borrow().reachable
+    }
+
+    /// Queue one ordinary maintenance refresh. The service consumes this after bootstrap.
+    pub fn request_directory_refresh(&self) {
+        self.state.borrow_mut().directory_refresh_requested = true;
     }
 
     pub fn intro_count(&self) -> usize {
@@ -272,13 +292,23 @@ impl OnionService {
         let mut failures = 0u32;
         loop {
             sleep(Duration::from_millis(500)).await;
-            let stale = self.tor.netdir().map(|n| n.is_stale()).unwrap_or(true);
-            let (ready, dirty, last) = {
-                let s = self.state.borrow();
-                (s.intros.iter().flatten().count(), s.dirty, s.last_publish)
+            let (ready, dirty, last, requested) = {
+                let mut s = self.state.borrow_mut();
+                (
+                    s.intros.iter().flatten().count(),
+                    s.dirty,
+                    s.last_publish,
+                    std::mem::take(&mut s.directory_refresh_requested),
+                )
             };
-            let due = last.is_none_or(|t| t.elapsed() > REPUBLISH_EVERY);
-            if due && stale && last.is_some() {
+            let (refresh_due, due) =
+                maintenance_due(self.tor.netdir().ok().as_deref(), last, Instant::now());
+            // Intro-point changes can publish descriptors frequently. Consensus
+            // validity follows the authority clock, independently of those uploads.
+            if requested || refresh_due {
+                if requested {
+                    log::info!("operator-requested directory refresh started");
+                }
                 if let Err(e) = self.refresh().await {
                     log::warn!("consensus refresh failed: {e}");
                     sleep(backoff(failures)).await;
@@ -286,6 +316,9 @@ impl OnionService {
                     continue;
                 }
                 failures = 0;
+                if requested {
+                    log::info!("operator-requested directory refresh completed");
+                }
             }
             // Publish when every introduction point is up, or after a grace period with at
             // least one, so a single slow relay cannot keep the service dark.
@@ -698,17 +731,15 @@ pub async fn fetch_descriptor(
             let circ = tor.circuit_to(dir).await?;
             // Fetching and opening a descriptor takes a few tens of kilobytes at once.
             let _heavy = crate::rt::heavy().await;
-            let mut text = Vec::new();
-            dir_get(&circ, &path, &mut |chunk| {
-                if text.len() + chunk.len() > 50_000 {
-                    return Err(Error::Parse("descriptor too large"));
-                }
-                text.extend_from_slice(chunk);
-                Ok(())
-            })
-            .await?;
-            let text = String::from_utf8(text).map_err(|_| Error::Parse("descriptor utf8"))?;
-            parse_descriptor(&text, identity, &blinded, now_unix())
+            let mut descriptor = DescriptorBuffer::new();
+            dir_get(&circ, &path, &mut |chunk| descriptor.append(chunk)).await?;
+            let bytes = descriptor.wire_len();
+            let points = descriptor.open(identity, &blinded, now_unix())?;
+            log::info!(
+                "verified onion descriptor: {bytes} bytes, {} introduction points",
+                points.len()
+            );
+            Ok(points)
         };
         match attempt.await {
             Ok(intros) => return Ok((intros, subcredential(identity, &blinded))),
@@ -824,5 +855,44 @@ impl IntroSlot {
     #[allow(dead_code)]
     fn age(&self) -> Duration {
         self.established.elapsed()
+    }
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    use super::*;
+
+    #[test]
+    fn frequent_publications_do_not_defer_directory_refresh() {
+        let start = Instant::now();
+        let mut directory = NetDir {
+            meta: ConsensusMeta::default(),
+            guards: Vec::new(),
+            pool: Vec::new(),
+            hsdirs: 0,
+            fetched: start,
+            wire_bytes: 0,
+        };
+        // A newly fetched mirror reply may already be past fresh-until.
+        assert_eq!(
+            maintenance_due(Some(&directory), Some(start), start),
+            (false, false)
+        );
+        for minute in [2, 15, 30, 45, 60, 75, 90] {
+            let now = start + Duration::from_secs(minute * 60);
+            assert_eq!(
+                maintenance_due(Some(&directory), Some(now), now),
+                (true, false)
+            );
+        }
+        directory.meta.fresh_until = u64::MAX;
+        assert_eq!(
+            maintenance_due(
+                Some(&directory),
+                Some(start),
+                start + REPUBLISH_EVERY + Duration::from_secs(1)
+            ),
+            (false, true)
+        );
     }
 }

@@ -108,7 +108,9 @@ fn run() -> Result<()> {
 
     // Kept alive for as long as the node runs; dropping it stops SNTP.
     let mut _sntp = None;
-    match platform::wifi_credentials_load(&nvs)? {
+    let credentials = platform::wifi_credentials_load(&nvs)?;
+    let provisioned = credentials.is_some();
+    match credentials {
         None => println!(
             "WIFI state=no_credentials action=skipping_connect hint=\"send: wifi <ssid> <password>\""
         ),
@@ -140,9 +142,10 @@ fn run() -> Result<()> {
         platform::idle_stack_high_water(1),
     );
     platform::log_heap("done");
-    println!("DONE connected={}", wifi.is_connected() as u8);
+    println!("DONE connected={}", wifi.is_up() as u8);
 
-    if !wifi.is_connected() {
+    // A configured network may drop during SNTP. The node loop handles recovery.
+    if !provisioned {
         println!("NODE state=waiting reason=no_network hint=\"send: wifi <ssid> <password>\"");
         idle_forever(wifi);
     }

@@ -168,6 +168,8 @@ pub struct Link {
     pub peer_time: u32,
     pub link_version: u16,
     pub last_rx: Instant,
+    /// Complete cells received for active circuits. Link padding does not advance this count.
+    pub(crate) circuit_cells_in: u64,
 }
 
 impl Link {
@@ -175,6 +177,22 @@ impl Link {
     /// on the TCP connect and a few seconds on the handshakes.
     pub fn connect(peer: SocketAddrV4, timeout: Duration) -> Result<Self> {
         let stream = TcpStream::connect_timeout(&SocketAddr::V4(peer), timeout)?;
+        let mut link = Self::from_socket(peer, stream)?;
+        let config = TlsConfig::new();
+        link.tls
+            .open(TlsContext::new(
+                &config,
+                UnsecureProvider::new::<Aes128GcmSha256>(SysRng),
+            ))
+            .map_err(|e| {
+                log::debug!("tls open to {peer} failed: {e:?}");
+                Error::Tls
+            })?;
+        link.handshake()?;
+        Ok(link)
+    }
+
+    fn from_socket(peer: SocketAddrV4, stream: TcpStream) -> Result<Self> {
         stream.set_nodelay(true).ok();
         stream.set_nonblocking(true)?;
         let stream = Rc::new(stream);
@@ -192,19 +210,9 @@ impl Link {
         let sock = Sock {
             stream: stream.clone(),
         };
-        let mut tls: TlsConnection<'static, Sock, Aes128GcmSha256> =
+        let tls: TlsConnection<'static, Sock, Aes128GcmSha256> =
             TlsConnection::new(sock, read_ref, write_ref);
-        let config = TlsConfig::new();
-        tls.open(TlsContext::new(
-            &config,
-            UnsecureProvider::new::<Aes128GcmSha256>(SysRng),
-        ))
-        .map_err(|e| {
-            log::debug!("tls open to {peer} failed: {e:?}");
-            Error::Tls
-        })?;
-
-        let mut link = Self {
+        Ok(Self {
             tls,
             _read_buf: read_buf,
             _write_buf: write_buf,
@@ -217,9 +225,8 @@ impl Link {
             peer_time: 0,
             link_version: 0,
             last_rx: Instant::now(),
-        };
-        link.handshake()?;
-        Ok(link)
+            circuit_cells_in: 0,
+        })
     }
 
     fn handshake(&mut self) -> Result<()> {
@@ -346,6 +353,15 @@ impl Link {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn loopback_test_link() -> Link {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let SocketAddr::V4(peer) = listener.local_addr().unwrap() else {
+        unreachable!()
+    };
+    Link::from_socket(peer, TcpStream::connect(peer).unwrap()).unwrap()
 }
 
 #[cfg(test)]
