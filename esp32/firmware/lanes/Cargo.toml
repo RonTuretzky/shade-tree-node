@@ -1,0 +1,14 @@
+[package]
+name = "shadenet-lanes"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Per-lane settings, link watch and SNTP packets of the multicell firmware (host-testable)"
+publish = false
+
+# Plain Rust, no ESP-IDF: the firmware (feature `multicell`) uses it on the device, and its
+# tests run on the host. A member of the firmware's workspace (a path dependency inside it).
+# Run the tests from outside firmware/, so firmware/.cargo/config.toml (Xtensa target,
+# build-std) does not apply:
+#   cd /tmp && cargo +stable test --manifest-path <fw>/lanes/Cargo.toml
+[dependencies]

@@ -2,6 +2,8 @@
 //! address filter that keeps the node from being a way into its own network.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+
+use microtor::net::Lane;
 use std::time::{Duration, Instant};
 
 use crate::worker::{spawn_once, Pending, Spawn};
@@ -217,13 +219,24 @@ pub struct DialConfig {
     pub connect_timeout: Duration,
     /// Skip IPv6 answers (a network with no IPv6 route would only time out on them).
     pub ipv4_only: bool,
+    /// The interface the lookup and the connection use (see [`Lane`]).
+    pub lane: Lane,
 }
 
 /// Resolve the name once, refuse if any answer is non-public, then connect to the answers in
-/// order. Blocking; meant for a helper thread.
+/// order. Blocking; meant for a helper thread. A bound lane resolves with its own DNS
+/// servers (A records only) and connects through its interface; the address checks are the
+/// same for its answers.
 fn resolve_and_connect(target: &Target, config: &DialConfig) -> Result<TcpStream, String> {
     let addresses: Vec<SocketAddr> = match target.host.parse::<IpAddr>() {
         Ok(ip) => vec![SocketAddr::new(ip, target.port)],
+        Err(_) if config.lane.is_bound() => config
+            .lane
+            .resolve(&target.host, target.port, config.dns_timeout)
+            .map_err(|e| {
+                log::debug!("dial {}: {e}", target.host);
+                "bad-target-dns".to_string()
+            })?,
         Err(_) => (target.host.as_str(), target.port)
             .to_socket_addrs()
             .map_err(|_| "bad-target-dns".to_string())?
@@ -237,7 +250,7 @@ fn resolve_and_connect(target: &Target, config: &DialConfig) -> Result<TcpStream
     }
     let mut pinned: Vec<SocketAddr> = Vec::new();
     for address in addresses {
-        if config.ipv4_only && address.is_ipv6() {
+        if (config.ipv4_only || config.lane.is_bound()) && address.is_ipv6() {
             continue;
         }
         if !pinned.contains(&address) && pinned.len() < MAX_ADDRESSES {
@@ -256,7 +269,10 @@ fn resolve_and_connect(target: &Target, config: &DialConfig) -> Result<TcpStream
             break;
         }
         let share = remaining / (pinned.len() - i) as u32;
-        match TcpStream::connect_timeout(address, share.max(Duration::from_millis(1))) {
+        match config
+            .lane
+            .connect(*address, share.max(Duration::from_millis(1)))
+        {
             Ok(stream) => {
                 stream.set_nodelay(true).ok();
                 return Ok(stream);
@@ -347,6 +363,80 @@ mod tests {
         assert!(policy.permits(&t("notbank.com:443")));
         assert!(!policy.permits(&t("a..b:443")));
         assert_eq!(policy.ports(), vec![443, 8443]);
+    }
+
+    fn dial(lane: Lane, allow_private: bool) -> DialConfig {
+        DialConfig {
+            allow_private,
+            dns_timeout: Duration::from_secs(2),
+            connect_timeout: Duration::from_secs(2),
+            ipv4_only: false,
+            lane,
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn loopback(addr: Ipv4Addr) -> Lane {
+        let ifname = if cfg!(target_os = "macos") {
+            "lo0"
+        } else {
+            "lo"
+        };
+        Lane::bound("loopback", move || {
+            Ok(microtor::net::Via {
+                ifname: ifname.into(),
+                addr,
+                dns: Vec::new(),
+            })
+        })
+    }
+
+    /// A destination reached through a bound lane; the same lane, down, refuses every dial
+    /// without a connection being made; and the address filter still applies first.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn dials_go_through_the_lane() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target = parse_target(&format!("127.0.0.1:{port}")).unwrap();
+
+        let stream =
+            resolve_and_connect(&target, &dial(loopback(Ipv4Addr::LOCALHOST), true)).unwrap();
+        assert_eq!(stream.local_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(listener.accept().is_ok());
+
+        // Private targets are refused before the lane is asked anything.
+        assert_eq!(
+            resolve_and_connect(&target, &dial(loopback(Ipv4Addr::LOCALHOST), false)).unwrap_err(),
+            "bad-target-address"
+        );
+
+        let down = Lane::bound("cell", || Err("detached".into()));
+        assert_eq!(
+            resolve_and_connect(&target, &dial(down.clone(), true)).unwrap_err(),
+            "upstream:ENETDOWN"
+        );
+        let named = parse_target("example.com:443").unwrap();
+        assert_eq!(
+            resolve_and_connect(&named, &dial(down, false)).unwrap_err(),
+            "bad-target-dns"
+        );
+        // A lane with no DNS servers does not borrow the system resolver.
+        assert_eq!(
+            resolve_and_connect(&named, &dial(loopback(Ipv4Addr::LOCALHOST), false)).unwrap_err(),
+            "bad-target-dns"
+        );
+        // A lane pinned to loopback cannot reach a public address.
+        let public = parse_target("1.1.1.1:443").unwrap();
+        assert!(
+            resolve_and_connect(&public, &dial(loopback(Ipv4Addr::LOCALHOST), false))
+                .unwrap_err()
+                .starts_with("upstream:")
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(listener.accept().is_err(), "only the first dial connected");
     }
 
     #[test]

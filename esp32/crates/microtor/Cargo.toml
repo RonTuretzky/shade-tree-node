@@ -25,13 +25,14 @@ rand_core = { version = "0.6", default-features = false }
 getrandom = "0.2"
 log = "0.4"
 
+# Pinning a lane's sockets to its interface (`net`): SO_BINDTODEVICE, IP_BOUND_IF. ESP-IDF
+# counts as unix here.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # Reference AES-CTR for the tests of `crypto::AesCtr`.
 ctr = { version = "0.9", default-features = false }
 # A TLS relay for the link tests (tests/backpressure.rs). The workspace already locks it,
 # through the host binary's HTTP client.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-
-[target.'cfg(unix)'.dev-dependencies]
-# Small socket buffers for the link tests, whatever the platform's defaults.
-libc = "0.2"

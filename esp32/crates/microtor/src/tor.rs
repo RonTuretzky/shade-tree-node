@@ -6,9 +6,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::bootstrap_data::{AUTHORITIES, FALLBACKS};
-use crate::circuit::{connect_link, Circuit, Core, RelayInfo, Shared};
+use crate::circuit::{connect_link_via, Circuit, Core, RelayInfo, Shared};
 use crate::crypto::rand_u32;
 use crate::dir::{AuthCert, ConsensusMeta, Inflater};
+use crate::net::Lane;
 use crate::netdir::DirTurn;
 use crate::netdir::{
     clock_is_plausible, fetch_certs, fetch_netdir, set_clock, NetDir, RingQuery, Scratch,
@@ -22,6 +23,8 @@ const BOOTSTRAP_ATTEMPTS: usize = 16;
 /// A spare circuit is replaced after this long, used or not.
 const SPARE_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 const SPARE_BUILD_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often a bound lane's interface is looked at while its guard link is in use.
+const LANE_CHECK: Duration = Duration::from_secs(1);
 
 /// A two-hop circuit built ahead of time: guard and a middle relay, waiting for its last hop.
 struct Spare {
@@ -51,6 +54,8 @@ struct Inner {
     keeping_spare: bool,
     /// No spare circuit is built before this (set when its memory was asked back).
     spare_after: Option<Instant>,
+    /// When a bound lane's interface was last looked at (see [`Tor::lane_lost`]).
+    lane_checked: Option<Instant>,
 }
 
 /// A handle to the client; cheap to clone, single-threaded.
@@ -58,13 +63,23 @@ struct Inner {
 pub struct Tor {
     core: Shared,
     inner: Rc<RefCell<Inner>>,
+    /// Every link this client opens goes through it.
+    lane: Lane,
 }
 
 impl Tor {
     /// `guard_seed` should be random and persistent: it keeps the guard choice stable across
     /// restarts. `scratch` holds one refresh worth of relay records (64 bytes per HSDir).
     pub fn new(scratch: Box<dyn Scratch>, guard_seed: [u8; 32]) -> Self {
+        Self::with_lane(scratch, guard_seed, Lane::unbound())
+    }
+
+    /// [`Tor::new`] whose guard, relay and directory links all go through `lane`. While a
+    /// bound lane is down no link is opened, and the guard link it had is dropped, with every
+    /// circuit on it: this client is off the network until its own interface is back.
+    pub fn with_lane(scratch: Box<dyn Scratch>, guard_seed: [u8; 32], lane: Lane) -> Self {
         Self {
+            lane,
             core: Core::new(),
             inner: Rc::new(RefCell::new(Inner {
                 netdir: None,
@@ -77,7 +92,50 @@ impl Tor {
                 spare: None,
                 keeping_spare: false,
                 spare_after: None,
+                lane_checked: None,
             })),
+        }
+    }
+
+    pub fn lane(&self) -> &Lane {
+        &self.lane
+    }
+
+    /// Why a bound lane cannot carry links now (its interface is down), if it cannot.
+    fn lane_down(&self) -> Option<String> {
+        if !self.lane.is_bound() {
+            return None;
+        }
+        self.lane.via().err()
+    }
+
+    /// Whether the link `link_addr` was made from has been lost to its lane: the interface is
+    /// down, or came back with another address (a PPP reconnect), so the socket is dead or
+    /// would leave the wrong way. Looks at most once per [`LANE_CHECK`]; never on an unbound
+    /// lane.
+    fn lane_lost(&self, link_addr: Option<Ipv4Addr>) -> Option<String> {
+        if !self.lane.is_bound() {
+            return None;
+        }
+        {
+            let mut inner = self.inner.borrow_mut();
+            if inner
+                .lane_checked
+                .is_some_and(|at| at.elapsed() < LANE_CHECK)
+            {
+                return None;
+            }
+            inner.lane_checked = Some(Instant::now());
+        }
+        match self.lane.via() {
+            Err(e) => Some(e),
+            Ok(Some(via)) if link_addr != Some(via.addr) => Some(format!(
+                "lane {} now has {} {}",
+                self.lane.label(),
+                via.ifname,
+                via.addr
+            )),
+            Ok(_) => None,
         }
     }
 
@@ -113,12 +171,25 @@ impl Tor {
     }
 
     fn guard_alive(&self) -> Option<(usize, RelayInfo)> {
-        let inner = self.inner.borrow();
-        let guard = inner.guard.as_ref()?;
-        self.core
-            .borrow()
-            .link_alive(guard.link)
-            .then(|| (guard.link, guard.info.clone()))
+        let (link, info) = {
+            let inner = self.inner.borrow();
+            let guard = inner.guard.as_ref()?;
+            (guard.link, guard.info.clone())
+        };
+        if !self.core.borrow().link_alive(link) {
+            return None;
+        }
+        if self.lane.is_bound() {
+            let link_addr = self.core.borrow().link(link).and_then(|l| l.lane_addr);
+            if let Some(why) = self.lane_lost(link_addr) {
+                log::warn!("guard link dropped: {why}");
+                self.core
+                    .borrow_mut()
+                    .drop_link(link, Error::Unavailable("lane down"));
+                return None;
+            }
+        }
+        Some((link, info))
     }
 
     /// Drop the link to the guard, as if it had failed: its circuits close and the next use
@@ -134,6 +205,10 @@ impl Tor {
 
     /// Connect to some directory mirror for the very first fetch.
     fn bootstrap_link(&self) -> Result<usize> {
+        if let Some(why) = self.lane_down() {
+            log::info!("no directory mirror tried: {why}");
+            return Err(Error::Unavailable("lane down"));
+        }
         for attempt in 0..BOOTSTRAP_ATTEMPTS {
             // Mirrors first; the authorities only when several mirrors in a row failed.
             let addr = if attempt < BOOTSTRAP_ATTEMPTS - 4 {
@@ -143,7 +218,7 @@ impl Tor {
                 let a = &AUTHORITIES[rand_u32() as usize % AUTHORITIES.len()];
                 SocketAddrV4::new(Ipv4Addr::from(a.ip), a.or_port)
             };
-            match connect_link(&self.core, addr, CONNECT_TIMEOUT) {
+            match connect_link_via(&self.core, &self.lane, addr, CONNECT_TIMEOUT) {
                 Ok(link) => {
                     self.note_link(link);
                     log::info!("bootstrapping through {addr}");
@@ -173,11 +248,16 @@ impl Tor {
             return Ok(alive);
         }
         let netdir = self.netdir()?;
+        // A lane that is down would fail every candidate in turn; say so once instead.
+        if let Some(why) = self.lane_down() {
+            log::info!("guard link not rebuilt: {why}");
+            return Err(Error::Unavailable("lane down"));
+        }
         // The previous guard first, then the candidates in their stable order.
         let previous = self.inner.borrow_mut().guard.take().map(|g| g.info);
         let candidates = previous.iter().chain(netdir.guards.iter());
         for info in candidates {
-            match connect_link(&self.core, info.addr, CONNECT_TIMEOUT) {
+            match connect_link_via(&self.core, &self.lane, info.addr, CONNECT_TIMEOUT) {
                 Ok(link) => {
                     self.note_link(link);
                     log::info!("guard link up: {}", info.addr);
@@ -456,5 +536,53 @@ mod tests {
         }));
         let _limit = crate::util::fail_allocations_above(4096);
         assert_eq!(tor.ensure_guard().err(), Some(crate::util::OUT_OF_MEMORY));
+    }
+
+    /// A lane that is down opens nothing: no guard candidate and no directory mirror is
+    /// tried (the guards here listen, and would be reached), and the answer is "lane down".
+    #[test]
+    fn a_lane_that_is_down_opens_no_link() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let asked = std::sync::Arc::new(AtomicU32::new(0));
+        let a = asked.clone();
+        let lane = Lane::bound("cell1", move || {
+            a.fetch_add(1, Ordering::SeqCst);
+            Err("ppp down".into())
+        });
+        let tor = Tor::with_lane(Box::<crate::netdir::MemScratch>::default(), [1; 32], lane);
+        assert_eq!(tor.lane().label(), "cell1");
+        let guard = RelayInfo {
+            rsa_id: [1; 20],
+            ed_id: None,
+            ntor_key: [0; 32],
+            addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+        };
+        tor.inner.borrow_mut().netdir = Some(Rc::new(NetDir {
+            meta: ConsensusMeta::default(),
+            guards: vec![guard.clone(), guard],
+            pool: Vec::new(),
+            hsdirs: 0,
+            fetched: Instant::now(),
+            wire_bytes: 0,
+            consensus_bytes: 0,
+        }));
+        assert_eq!(
+            tor.ensure_guard().err(),
+            Some(Error::Unavailable("lane down"))
+        );
+        assert_eq!(
+            tor.bootstrap_link().err(),
+            Some(Error::Unavailable("lane down"))
+        );
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            2,
+            "asked once each, no candidate tried"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(listener.accept().is_err(), "nothing connected");
     }
 }

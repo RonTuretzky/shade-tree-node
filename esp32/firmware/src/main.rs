@@ -13,12 +13,33 @@
 //!
 //! Every machine-readable line starts with an upper-case marker followed by `key=value`
 //! pairs; see README.md for the list.
+//!
+//! With the `multicell` feature (LILYGO T-SIM7670G-S3, see MULTICELL.md) `main` runs
+//! `multicell::run` instead: no Wi-Fi and no setup mode, one node per cellular modem.
+
+// The single-node boot path is not called in a multicell build.
+#![cfg_attr(feature = "multicell", allow(dead_code, unused_imports))]
 
 mod http;
 mod mode;
 mod node;
 mod platform;
 mod setup;
+
+#[cfg(feature = "multicell")]
+mod multicell;
+#[cfg(all(feature = "multicell", not(esp_idf_comp_shadenet_multicell_enabled)))]
+compile_error!("the multicell feature needs the modem component: build with tools/build-multicell.sh");
+#[cfg(all(
+    feature = "multicell",
+    any(
+        not(esp_idf_spiram),
+        not(esp_idf_lwip_ppp_support),
+        not(esp_idf_esp_netif_set_dns_per_default_netif),
+        not(esp_idf_esp_console_uart)
+    )
+))]
+compile_error!("the multicell feature needs sdkconfig.defaults.multicell: build with tools/build-multicell.sh");
 
 #[cfg(feature = "bench")]
 mod bench;
@@ -45,7 +66,11 @@ fn main() {
     esp_idf_svc::sys::link_patches();
     esp_idf_svc::log::EspLogger::initialize_default();
 
-    if let Err(error) = run() {
+    #[cfg(feature = "multicell")]
+    let result = multicell::run();
+    #[cfg(not(feature = "multicell"))]
+    let result = run();
+    if let Err(error) = result {
         println!("FATAL msg=\"{error:#}\"");
     }
     // Returning from `main` would end the main task; stay up so the console keeps working.

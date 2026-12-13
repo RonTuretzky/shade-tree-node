@@ -30,8 +30,9 @@ use microtor::cell::{
     build_relay, cmd, end_reason, parse_relay, relay, Cell, CircCrypto, HopCrypto, CELL_LEN,
     PAYLOAD_LEN,
 };
-use microtor::circuit::{connect_link, turn, Circuit, Core, Shared, Stream};
+use microtor::circuit::{connect_link_via, turn, Circuit, Core, Shared, Stream};
 use microtor::crypto::{kdf_tor, CIRC_KEYS_LEN, HS_KEYS_LEN};
+use microtor::net::{Lane, Via};
 use microtor::rt::{set_limits, spawn, Executor, Limits};
 
 /// BEGINs per circuit sent after the node is seen backed up, so replies keep coming while
@@ -308,7 +309,7 @@ fn relay(
     (seen, sent, peer)
 }
 
-fn flood(limits: Limits, circuits: usize) {
+fn flood(limits: Limits, circuits: usize, lane: Lane) {
     set_limits(limits);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     // Accepted sockets start with the listener's buffer size (and take it into their window).
@@ -331,8 +332,9 @@ fn flood(limits: Limits, circuits: usize) {
     };
 
     let core: Shared = Core::new();
-    let link = connect_link(
+    let link = connect_link_via(
         &core,
+        &lane,
         SocketAddrV4::new(*addr.ip(), addr.port()),
         Duration::from_secs(5),
     )
@@ -480,11 +482,31 @@ fn flood(limits: Limits, circuits: usize) {
 /// The device: 16 cells a turn, four rendezvous circuits.
 #[test]
 fn a_flood_does_not_cost_the_link_with_device_limits() {
-    flood(Limits::SMALL, 4);
+    flood(Limits::SMALL, 4, Lane::unbound());
 }
 
 /// A desktop: 64 cells a turn, six circuits.
 #[test]
 fn a_flood_does_not_cost_the_link_with_desktop_limits() {
-    flood(Limits::DESKTOP, 6);
+    flood(Limits::DESKTOP, 6, Lane::unbound());
+}
+
+/// The device's limits again, the link on a lane pinned to the loopback interface: the TLS
+/// and link handshakes and the whole flood go through a bound socket.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn a_flood_through_a_bound_lane() {
+    let ifname = if cfg!(target_os = "macos") {
+        "lo0"
+    } else {
+        "lo"
+    };
+    let lane = Lane::bound("loopback", move || {
+        Ok(Via {
+            ifname: ifname.into(),
+            addr: std::net::Ipv4Addr::LOCALHOST,
+            dns: Vec::new(),
+        })
+    });
+    flood(Limits::SMALL, 4, lane);
 }

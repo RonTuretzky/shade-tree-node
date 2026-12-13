@@ -12,6 +12,7 @@ pub mod dir;
 pub mod hs;
 pub mod hsdesc;
 pub mod link;
+pub mod net;
 pub mod netdir;
 pub mod rt;
 pub mod tor;

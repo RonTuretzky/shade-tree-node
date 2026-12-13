@@ -86,6 +86,10 @@ pub struct NodeConfig {
     pub quarantine_boot_epoch: bool,
     /// Attach a signed liveness receipt to each tunnel acknowledgement.
     pub receipts: bool,
+    /// The interface destinations are reached through, DNS included: the default route
+    /// (unbound), or one modem's interface on a board that runs a node per modem. While a
+    /// bound lane is down every dial fails (`upstream:ENETDOWN`), never by another route.
+    pub lane: microtor::net::Lane,
 }
 
 impl Default for NodeConfig {
@@ -120,6 +124,7 @@ impl Default for NodeConfig {
             session_stream_max: Duration::from_secs(900),
             quarantine_boot_epoch: true,
             receipts: false,
+            lane: microtor::net::Lane::unbound(),
         }
     }
 }
@@ -712,6 +717,7 @@ impl Node {
             dns_timeout: self.config.dns_timeout,
             connect_timeout: self.config.connect_timeout,
             ipv4_only: self.config.ipv4_only,
+            lane: self.config.lane.clone(),
         }
     }
 

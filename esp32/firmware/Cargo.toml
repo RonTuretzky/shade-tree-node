@@ -24,6 +24,11 @@ brand-decentralpark = ["shadenode-setup/brand-decentralpark"]
 # (`hog`, `heap-blocks`, `publish`, `link-drop`). Not for a node left serving: `hog` holds
 # memory until told otherwise, and `heap-blocks` formats with ordinary allocations.
 diag = []
+# One ShadeNet node per cellular modem on the LILYGO T-SIM7670G-S3 (onboard SIM7670G + one USB
+# PPP modem), each node's traffic through its own modem only, no Wi-Fi (src/multicell/). Build
+# it only with tools/build-multicell.sh, which adds the modem component and the board's
+# sdkconfig; see MULTICELL.md. Not for the ESP32 or Heltec boards.
+multicell = ["dep:shadenet-lanes"]
 # On-device platform + Groth16 RLN verifier benchmarks (src/bench.rs), run before the node
 # starts: `cargo build --release --features bench`.
 bench = [
@@ -57,6 +62,8 @@ shadenode = { path = "../crates/shadenode" }
 # Setup mode: the setup page, its routes and the Wi-Fi, wallet and bond steps (`src/setup.rs`
 # provides the device side).
 shadenode-setup = { path = "../crates/setup" }
+# Multicell: lane settings, link watch, SNTP and URL handling, host-tested (lanes/).
+shadenet-lanes = { path = "lanes", optional = true }
 
 [build-dependencies]
 embuild = "0.33"

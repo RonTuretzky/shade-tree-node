@@ -19,6 +19,7 @@ use embedded_tls::blocking::{
 
 use crate::cell::{cmd, Cell, CELL_LEN, PAYLOAD_LEN};
 use crate::crypto::SysRng;
+use crate::net::Lane;
 use crate::rt::note_progress;
 use crate::{Error, Result};
 
@@ -323,6 +324,9 @@ pub struct Link {
     pub peer: SocketAddrV4,
     /// Our address as the relay sees it (from its NETINFO cell).
     pub observed_addr: Option<Ipv4Addr>,
+    /// The local address a bound lane's socket left from; `None` on an unbound lane. A lane
+    /// whose address has since changed has lost this link (see `Tor`'s guard check).
+    pub lane_addr: Option<Ipv4Addr>,
     /// The relay's clock when the link came up.
     pub peer_time: u32,
     pub link_version: u16,
@@ -333,6 +337,12 @@ impl Link {
     /// Connect, run the TLS handshake and the link handshake. Blocks for up to `timeout`
     /// on the TCP connect and a few seconds on the handshakes.
     pub fn connect(peer: SocketAddrV4, timeout: Duration) -> Result<Self> {
+        Self::connect_via(&Lane::unbound(), peer, timeout)
+    }
+
+    /// [`Link::connect`] through `lane`: on a bound lane the TCP connection is pinned to the
+    /// lane's interface and address, and fails, with no fallback, while the lane is down.
+    pub fn connect_via(lane: &Lane, peer: SocketAddrV4, timeout: Duration) -> Result<Self> {
         // 16.6 KB and 4.2 KB, allocated fallibly and before connecting: a link that cannot
         // have them is a failed attempt, which every caller already retries, not a restart,
         // and no relay sees a connection that was never going to be used.
@@ -343,7 +353,19 @@ impl Link {
         write_buf.resize(TLS_WRITE_BUF, 0);
         let mut write_buf = write_buf.into_boxed_slice();
         let outbox = Rc::new(RefCell::new(Outbox::new()?));
-        let stream = TcpStream::connect_timeout(&SocketAddr::V4(peer), timeout)?;
+        let stream = lane.connect(SocketAddr::V4(peer), timeout).map_err(|e| {
+            if lane.is_bound() {
+                log::debug!("link to {peer} on lane {}: {e}", lane.label());
+            }
+            Error::from(e)
+        })?;
+        let lane_addr = match lane.is_bound() {
+            true => match stream.local_addr()?.ip() {
+                std::net::IpAddr::V4(ip) => Some(ip),
+                std::net::IpAddr::V6(_) => None,
+            },
+            false => None,
+        };
         stream.set_nodelay(true).ok();
         stream.set_nonblocking(true)?;
         let stream = Rc::new(stream);
@@ -383,6 +405,7 @@ impl Link {
             dirty: false,
             peer,
             observed_addr: None,
+            lane_addr,
             peer_time: 0,
             link_version: 0,
             last_rx: Instant::now(),

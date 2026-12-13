@@ -1555,6 +1555,7 @@ dependencies = [
  "getrandom 0.2.17",
  "hkdf",
  "hmac",
+ "libc",
  "log",
  "miniz_oxide",
  "num-bigint",
@@ -2064,10 +2065,15 @@ dependencies = [
  "microtor",
  "num-bigint",
  "serde_json",
+ "shadenet-lanes",
  "shadenode",
  "shadenode-setup",
  "thiserror 2.0.21",
 ]
+
+[[package]]
+name = "shadenet-lanes"
+version = "0.1.0"
 
 [[package]]
 name = "shadenode"

@@ -1,0 +1,30 @@
+# Extra ESP-IDF components of the `multicell` firmware, in the format of
+# ESP_IDF_SYS_EXTRA_COMPONENTS_FILE (esp-idf-sys 0.39). Not in Cargo.toml on purpose: metadata
+# there would add these components to the ESP32 and Heltec builds as well (and iot_usbh_modem
+# supports only the S2/S3 family). tools/build-multicell.sh renders a copy with @FIRMWARE@
+# replaced by this firmware directory's absolute path (relative component_dirs in such a file
+# would be resolved against the build script's working directory) and points esp-idf-sys at it.
+#
+# Versions: those of the bench firmware's dependencies.lock (esp32-dualcell, 2026-12-08), each
+# pinned exactly, the transitive ones too, so the component manager cannot resolve newer ones.
+
+[[extra_components]]
+component_dirs = ["@FIRMWARE@/components/shadenet_multicell"]
+
+[[extra_components]]
+remote_component = { name = "espressif/esp_modem", version = "==2.1.0" }
+
+[[extra_components]]
+remote_component = { name = "espressif/iot_usbh_modem", version = "==2.2.0" }
+
+[[extra_components]]
+remote_component = { name = "espressif/iot_usbh_cdc", version = "==3.1.1" }
+
+[[extra_components]]
+remote_component = { name = "espressif/iot_eth", version = "==1.1.0" }
+
+[[extra_components]]
+remote_component = { name = "espressif/modem_at", version = "==0.1.0" }
+
+[[extra_components]]
+remote_component = { name = "espressif/cmake_utilities", version = "==0.5.3" }

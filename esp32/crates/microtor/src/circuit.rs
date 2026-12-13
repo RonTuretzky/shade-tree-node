@@ -1182,8 +1182,18 @@ impl Stream {
 
 /// Connect a link to `addr` and register it. Blocks the loop for the TCP and TLS handshakes.
 pub fn connect_link(core: &Shared, addr: SocketAddrV4, connect_timeout: Duration) -> Result<usize> {
+    connect_link_via(core, &crate::net::Lane::unbound(), addr, connect_timeout)
+}
+
+/// [`connect_link`] through `lane` (see [`Link::connect_via`]).
+pub fn connect_link_via(
+    core: &Shared,
+    lane: &crate::net::Lane,
+    addr: SocketAddrV4,
+    connect_timeout: Duration,
+) -> Result<usize> {
     let started = Instant::now();
-    let link = Link::connect(addr, connect_timeout)?;
+    let link = Link::connect_via(lane, addr, connect_timeout)?;
     log::debug!(
         "link to {addr} up in {:?} (v{})",
         started.elapsed(),

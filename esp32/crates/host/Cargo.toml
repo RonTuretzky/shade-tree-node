@@ -16,3 +16,12 @@ serde_json = { version = "1", default-features = false, features = ["alloc"] }
 log = "0.4"
 # HTTPS for JSON-RPC and the canary (the device uses ESP-IDF's client instead).
 ureq = "2"
+# The same requests on a bound lane (`lane_http`): ureq 2 cannot be given its own TCP connect,
+# so a lane's requests use this small client over the lane's sockets. Both are already in
+# the lock file through ureq.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "0.26"
+
+[target.'cfg(unix)'.dependencies]
+# Looking a lane's interface up (getifaddrs).
+libc = "0.2"

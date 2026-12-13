@@ -1372,11 +1372,14 @@ dependencies = [
 name = "shadenode-host"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "log",
  "microtor",
+ "rustls",
  "serde_json",
  "shadenode",
  "ureq",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

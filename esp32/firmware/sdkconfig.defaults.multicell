@@ -1,0 +1,83 @@
+# LILYGO T-SIM7670G-S3 (H707: ESP32-S3 N16R8, 16 MB flash, 8 MB octal PSRAM, onboard SIM7670G
+# on UART1, one external USB PPP modem on the S3's native USB port): the `multicell` firmware.
+#
+# Never read by the ESP32 or Heltec builds. tools/build-multicell.sh passes
+#   ESP_IDF_SDKCONFIG_DEFAULTS="<fw>/sdkconfig.defaults;<fw>/sdkconfig.defaults.multicell"
+# and esp-idf-sys reads, in this order: sdkconfig.defaults, sdkconfig.defaults.esp32s3 (the
+# Heltec file, appended by esp-idf-sys for the S3 target; its 16 MB flash and 32/64 KB caches
+# apply here too), then this file, whose lines win. The values are the bench firmware's
+# (esp32-dualcell/sdkconfig.defaults) unless a comment says otherwise.
+
+# --- Console: UART0 at 115200 ---------------------------------------------------------------
+# The native USB port is the USB host for the external modem, so neither the USB Serial/JTAG
+# controller (the Heltec's console) nor a secondary console on it may be used.
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+
+# --- Flash -----------------------------------------------------------------------------------
+# Same as the Heltec file (partitions-esp32s3.csv fits the N16R8's 16 MB), stated for clarity.
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+
+# --- PSRAM (8 MB octal) ----------------------------------------------------------------------
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+# 80 MHz (the bench left the 40 MHz default). Octal PSRAM on the S3 supports it; not measured.
+CONFIG_SPIRAM_SPEED_80M=y
+# malloc() may use PSRAM. Not the defaults (16 KB, 32 KB): allocations of 4 KB or less stay in
+# internal RAM (cells, small buffers), larger ones go to PSRAM first (TLS records, the link's
+# 16.6 KB receive buffer, inflaters, descriptors), and 64 KB of internal RAM is kept back for
+# allocations that must be internal (task stacks, USB DMA, driver queues), which malloc()
+# cannot take. Without the reserve two nodes' small allocations could exhaust internal RAM
+# and leave the modems and the helper tasks' stacks without it. Estimated, see MULTICELL.md.
+CONFIG_SPIRAM_USE_MALLOC=y
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=4096
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=65536
+CONFIG_SPIRAM_MEMTEST=y
+# Not in the bench. lwIP's own buffers (pbufs, TCP segments, PPP PCBs; MEMP_MEM_MALLOC=1, so all
+# of them) go to PSRAM first. Two nodes' TCP send queues (17 KB per socket, up to 32 sockets)
+# are the largest internal-RAM risk otherwise: those buffers are mostly under 4 KB each, so the
+# ALWAYSINTERNAL rule above would keep them internal. Nothing here does DMA from lwIP buffers
+# (PPP over UART and USB copies), which is what this option must not be used with.
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+# Not in the bench. mbedTLS takes every allocation from PSRAM (heap_caps_calloc(SPIRAM), no
+# internal fallback) instead of internal RAM (the IDF default), so a chain/canary HTTPS session
+# (16 KB in + 2 KB out record buffers + context, ~30-40 KB) costs no internal RAM; the two
+# lanes can each run one at once. The hardware paths are fine with PSRAM buffers on the S3
+# (ESP-IDF v5.5.5 port): AES and SHA DMA accept them (SOC_PSRAM_DMA_CAPABLE, cache synced,
+# unaligned output bounced), the MPI peripheral is fed word by word by the CPU (no DMA).
+# Without flash encryption PSRAM is not encrypted: session keys sit in external RAM, as the
+# node's larger Rust buffers already do.
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+
+# --- lwIP: two PPP links, everything bound per lane --------------------------------------------
+CONFIG_LWIP_PPP_SUPPORT=y
+CONFIG_LWIP_PPP_PAP_SUPPORT=y
+CONFIG_LWIP_PPP_CHAP_SUPPORT=y
+# Not in the bench. LCP echo keepalive on both PPP links: an echo request every 30 s, the link
+# declared dead after 4 unanswered in a row (~2 min; then LCP terminates, IPCP clears the
+# address and the netif goes down, which is what both supervisors watch). Without it a modem
+# that drops the data call and returns to command mode without an LCP terminate leaves the
+# netif up with a stale address and neither supervisor redials. PPP runs between the ESP32
+# and the modem, so this detects a modem that left data mode (or stopped answering), not a
+# radio bearer that silently stopped carrying data while the modem still answers LCP.
+CONFIG_LWIP_ENABLE_LCP_ECHO=y
+CONFIG_LWIP_LCP_ECHOINTERVAL=30
+CONFIG_LWIP_LCP_MAXECHOFAILS=4
+# Not in the bench. Without it PPP writes the DNS servers it negotiated into lwIP's one global
+# table and esp_netif_get_dns_info() returns that table for every netif, so both lanes would
+# see whichever modem came up last. With it each PPP netif keeps its own pair (read per lane
+# by src/multicell/cell.rs); the global table follows the default netif only, and nothing in
+# the multicell firmware uses the global resolver.
+CONFIG_ESP_NETIF_SET_DNS_PER_DEFAULT_NETIF=y
+# Two nodes: two guard links, up to 2 x 3 tunnels (two sockets each), HTTPS, DNS and SNTP
+# per lane. The shared file's 16 is one node's budget.
+CONFIG_LWIP_MAX_SOCKETS=32
+CONFIG_LWIP_MAX_ACTIVE_TCP=32
+# Bench setting: assert when lwIP's core is called from outside its thread (bring-up board).
+CONFIG_LWIP_CHECK_THREAD_SAFETY=y
+
+# --- Tasks -------------------------------------------------------------------------------------
+# The main task only brings the modems up and then idles: each node's loop runs on a lane
+# thread with its own 32 KB stack (src/multicell/mod.rs). 16 KB instead of the shared 32 KB.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=16384

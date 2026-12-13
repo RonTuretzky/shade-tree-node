@@ -187,6 +187,8 @@ pub fn limits() -> Limits {
     LIMITS.with(Cell::get)
 }
 
+/// Set this thread's limits. Per thread, like the job slots below: a process that runs
+/// several nodes, each on its own thread, calls it on each node's thread.
 pub fn set_limits(limits: Limits) {
     LIMITS.with(|l| l.set(limits));
 }
