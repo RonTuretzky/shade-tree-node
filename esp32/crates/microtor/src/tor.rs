@@ -37,6 +37,23 @@ struct Guard {
     info: RelayInfo,
 }
 
+/// The link to a directory mirror that one bootstrap refresh uses, closed when the refresh
+/// ends however it ends. A CREATE_FAST that failed used to return before the link was closed,
+/// leaving it and its 21 KB of buffers open for good, one more for every failed attempt; so
+/// would a refresh dropped part way.
+struct MirrorLink<'a> {
+    core: &'a Shared,
+    id: usize,
+}
+
+impl Drop for MirrorLink<'_> {
+    fn drop(&mut self) {
+        self.core
+            .borrow_mut()
+            .drop_link(self.id, Error::Closed(crate::cell::end_reason::DONE));
+    }
+}
+
 struct Inner {
     netdir: Option<Rc<NetDir>>,
     certs: Rc<Vec<AuthCert>>,
@@ -83,6 +100,17 @@ impl Tor {
 
     pub fn core(&self) -> &Shared {
         &self.core
+    }
+
+    /// The network under every link is gone (the station lost its Wi-Fi): drop every link,
+    /// so every circuit fails now rather than when TCP gives up, minutes later or never.
+    /// The consensus and the guard choice stay, so the next circuit reconnects to the same
+    /// guard; the onion service then rebuilds its introduction points and publishes again.
+    pub fn reset_transport(&self) {
+        self.core.borrow_mut().close_links();
+        let mut inner = self.inner.borrow_mut();
+        inner.observed_addr = None;
+        inner.spare = None;
     }
 
     pub fn netdir(&self) -> Result<Rc<NetDir>> {
@@ -222,26 +250,28 @@ impl Tor {
         make_queries: &mut dyn FnMut(&ConsensusMeta) -> Vec<RingQuery>,
         turn: &mut DirTurn,
     ) -> Result<()> {
-        let (link, circ, temporary) = match self.guard_alive() {
-            Some((link, guard)) => (
-                link,
-                Circuit::create(&self.core, link, &guard).await?,
-                false,
-            ),
+        let mirror;
+        let circ = match self.guard_alive() {
+            Some((link, guard)) => {
+                mirror = None;
+                Circuit::create(&self.core, link, &guard).await?
+            }
             None => {
                 let link = self.bootstrap_link()?;
-                (link, Circuit::create_fast(&self.core, link).await?, true)
+                mirror = Some(MirrorLink {
+                    core: &self.core,
+                    id: link,
+                });
+                Circuit::create_fast(&self.core, link).await?
             }
         };
         let result = self.refresh_over(&circ, make_queries, turn).await;
         drop(circ);
-        if temporary {
+        if mirror.is_some() {
             // Let the DESTROY go out, then close the mirror link.
             crate::rt::yield_now().await;
-            self.core
-                .borrow_mut()
-                .drop_link(link, Error::Closed(crate::cell::end_reason::DONE));
         }
+        drop(mirror);
         result?;
         // The new consensus is installed: the refresh has succeeded. A guard link that cannot
         // be rebuilt now is the next circuit's problem, which retries it; reporting the
@@ -456,5 +486,23 @@ mod tests {
         }));
         let _limit = crate::util::fail_allocations_above(4096);
         assert_eq!(tor.ensure_guard().err(), Some(crate::util::OUT_OF_MEMORY));
+    }
+
+    /// From hudsonhrh's 0414fa2: a bootstrap refresh's mirror link is closed when the refresh
+    /// is dropped, and closing it late leaves alone a link made after it.
+    #[test]
+    fn an_abandoned_bootstrap_releases_only_its_own_link() {
+        use crate::link::loopback_test_link;
+        let core = Core::new();
+        let id = core.borrow_mut().add_link(loopback_test_link());
+        drop(MirrorLink { core: &core, id });
+        assert!(!core.borrow().link_alive(id));
+
+        let id = core.borrow_mut().add_link(loopback_test_link());
+        let interrupted = MirrorLink { core: &core, id };
+        core.borrow_mut().close_links();
+        let replacement = core.borrow_mut().add_link(loopback_test_link());
+        drop(interrupted);
+        assert!(core.borrow().link_alive(replacement));
     }
 }
