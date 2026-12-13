@@ -297,12 +297,18 @@ pub fn run(mut platform: Platform) -> Result<()> {
     let mut exec = Executor::new();
     let mut last_status = Instant::now();
     let mut last_wifi_check = Instant::now();
+    let mut wifi_up = true;
     let mut announced = false;
     // Lowest free heap the loop has seen since the last STATUS line. `heap_min` is the
     // low-water mark since boot, which boot itself usually sets.
     let mut heap_low = usize::MAX;
     loop {
-        turn(tor.core(), &mut exec);
+        if wifi_up {
+            turn(tor.core(), &mut exec);
+        } else {
+            // Nothing to send or receive; a guard connect would only fail.
+            std::thread::sleep(Duration::from_millis(100));
+        }
         heap_low = heap_low.min(platform::heap_free());
         // The same low-water reading for the job reports (a refresh logs the lowest it saw).
         microtor::rt::note_heap();
@@ -330,12 +336,34 @@ pub fn run(mut platform: Platform) -> Result<()> {
         if last_wifi_check.elapsed() >= Duration::from_secs(5) {
             last_wifi_check = Instant::now();
             node.set_draining(platform::DRAIN.load(core::sync::atomic::Ordering::Relaxed));
-            if !platform.wifi.is_connected() {
-                // The Tor link notices on its own and reconnects once the network is back.
-                match platform.wifi.reconnect() {
-                    Ok(_) => println!("WIFI state=reconnected"),
-                    Err(error) => println!("WIFI state=reconnect_failed msg=\"{error:#}\""),
+            #[cfg(feature = "diag")]
+            if platform::DIAG_WIFI_DROP.swap(false, core::sync::atomic::Ordering::Relaxed) {
+                if let Err(error) = platform.wifi.disconnect() {
+                    println!("WIFI state=disconnect_failed msg=\"{error:#}\"");
                 }
+            }
+            if platform.wifi.is_up() {
+                wifi_up = true;
+            } else {
+                // The links to the guard did not see the network go. TCP may take minutes to
+                // say so, or never (a new address, a guard that closed meanwhile), and the
+                // service would look published while unreachable. Drop them all now; the
+                // introduction points are rebuilt once the network is back and the descriptor
+                // is published again, under the same onion address.
+                if wifi_up {
+                    tor.reset_transport();
+                    println!("WIFI state=lost tor_transport=reset");
+                }
+                wifi_up = match platform.wifi.reconnect() {
+                    Ok(ip) => {
+                        println!("WIFI state=reconnected ip={ip}");
+                        true
+                    }
+                    Err(error) => {
+                        println!("WIFI state=reconnect_failed msg=\"{error:#}\"");
+                        false
+                    }
+                };
             }
         }
         if !announced && service.is_published() {
@@ -354,7 +382,7 @@ pub fn run(mut platform: Platform) -> Result<()> {
                 "STATUS uptime_s={} unix={} wifi={} intro_points={} circuits={} tunnels={} admitted={} refused={} bytes_up={} bytes_down={} verify_ms={} rendezvous={} publishes={} refreshes={} refresh_failed={} consensus_left_s={} consensus_bytes={} roots={} sessions={} tickets={} draining={} heap_free={} heap_largest={} heap_low={} heap_min={} stack_free_min={}",
                 started.elapsed().as_secs(),
                 now_unix(),
-                platform.wifi.is_connected() as u8,
+                platform.wifi.is_up() as u8,
                 service.intro_count(),
                 tor.core().borrow().circuit_count(),
                 stats.tunnels_open,

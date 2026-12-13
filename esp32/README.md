@@ -172,6 +172,16 @@ benchmarks of the verifier.
   about four pauses (up to 6 s each, 4 s apart), roughly 35 s with the proof-check slot
   held, during which proofs wait and tunnels are paused for about 20 s in all, never more
   than 6 s at a time.
+- **Losing the network drops every link at once.** The node checks the station every 5 s
+  (associated and with an address). When it has gone, every link is dropped before
+  reconnecting, so every circuit fails then and there; TCP would have taken minutes to notice,
+  or never (a new address, or a guard that closed the connection meanwhile), and the service
+  would have looked published while no introduction reached it. The consensus and the guard
+  stay; once the network is back the introduction points are rebuilt through the same guard
+  and the descriptor is published again under the same onion address. A CREATE2 that the guard
+  does not answer while nothing at all arrives on its link drops that link too. (From pull
+  request #1 on the fork, which measured on a board: Wi-Fi back 3.5 s after a forced
+  disconnect, the same onion published again.)
 - **Deep-stack jobs get a FreeRTOS task each, not a `std::thread`.** A proof check needs
   18.6 KB of stack and an HTTPS request blocks, so both leave the event loop. A proof check
   gets 32 KB of stack, an HTTPS request 12 KB (it uses at most 4.7 KB). On this ESP-IDF

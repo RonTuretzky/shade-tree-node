@@ -394,8 +394,16 @@ impl WifiStation {
         Ok(ip)
     }
 
-    pub fn is_connected(&self) -> bool {
-        self.wifi.is_connected().unwrap_or(false)
+    /// Associated and with an address: what the node needs. (Associated alone, which this
+    /// used to check, is also true while DHCP has not answered.)
+    pub fn is_up(&self) -> bool {
+        self.wifi.is_up().unwrap_or(false)
+    }
+
+    /// Leave the network, as a lost connection would (the diagnostics' `wifi-reconnect`).
+    #[cfg(feature = "diag")]
+    pub fn disconnect(&mut self) -> Result<()> {
+        self.wifi.disconnect().context("wifi disconnect")
     }
 
     /// Associate again with the network already configured by `connect` (after the access
@@ -438,7 +446,7 @@ const CONSOLE_STACK: usize = 6144;
 #[cfg(not(feature = "diag"))]
 const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | reboot | help";
 #[cfg(feature = "diag")]
-const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | reboot | help | diagnostics: heap-blocks | hog <KB> [<piece KB>] | publish | link-drop";
+const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | reboot | help | diagnostics: heap-blocks | hog <KB> [<piece KB>] | publish | link-drop | wifi-reconnect";
 
 /// The operator's drain switch (`drain on` / `drain off`), read by the node loop. Not stored:
 /// a reboot clears it.
@@ -465,6 +473,10 @@ pub static DIAG_PUBLISH: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 #[cfg(feature = "diag")]
 pub static DIAG_LINK_DROP: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// Diagnostics: leave the Wi-Fi network once and let the node recover (`wifi-reconnect`).
+#[cfg(feature = "diag")]
+pub static DIAG_WIFI_DROP: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 /// Node settings the console may store (see `node.rs` for what each means). Values take effect
@@ -689,6 +701,11 @@ fn console_command(command: &str, nvs: &EspDefaultNvsPartition) -> Result<()> {
                 heap_free(),
                 heap_largest()
             );
+        }
+        #[cfg(feature = "diag")]
+        "wifi-reconnect" => {
+            DIAG_WIFI_DROP.store(true, core::sync::atomic::Ordering::Relaxed);
+            println!("CONSOLE ok cmd=wifi-reconnect queued=1");
         }
         #[cfg(feature = "diag")]
         "hog" => {
