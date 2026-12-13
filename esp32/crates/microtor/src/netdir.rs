@@ -124,11 +124,13 @@ pub struct SectorScratch<S: Sectors> {
 }
 
 impl<S: Sectors> SectorScratch<S> {
-    /// `page` is the one-sector write buffer, allocated once.
+    /// `page`, the one-sector write buffer, is held only while a refresh writes records:
+    /// taken (fallibly) when one starts, given back once they are all in flash. From
+    /// hudsonhrh's 36292d4; it used to be held from boot, 4 KB less for everything else.
     pub fn new(flash: S) -> Self {
         Self {
             flash,
-            page: Vec::with_capacity(SECTOR),
+            page: Vec::new(),
             start: 0,
             flushed: 0,
             erases: 0,
@@ -167,10 +169,12 @@ impl<S: Sectors> Scratch for SectorScratch<S> {
         self.start = (self.start + used) % self.capacity().max(SECTOR);
         self.flushed = 0;
         self.page.clear();
-        Ok(())
+        crate::util::try_reserve_exact(&mut self.page, SECTOR)
     }
 
     fn append(&mut self, record: &[u8]) -> Result<()> {
+        let room = SECTOR.saturating_sub(self.page.len());
+        crate::util::try_reserve_exact(&mut self.page, room)?;
         // Records are 64 bytes, so a sector always fills exactly.
         self.page.extend_from_slice(record);
         if self.page.len() >= SECTOR {
@@ -180,7 +184,10 @@ impl<S: Sectors> Scratch for SectorScratch<S> {
     }
 
     fn seal(&mut self) -> Result<()> {
-        self.flush()
+        self.flush()?;
+        // The second pass only reads.
+        self.page = Vec::new();
+        Ok(())
     }
 
     fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<()> {
@@ -1292,6 +1299,33 @@ mod tests {
             scratch.seal(),
             Err(Error::Unavailable("scratch partition is full"))
         );
+    }
+
+    /// The sector buffer is held only while records are written, and a refresh that cannot
+    /// have it fails at its start instead of aborting.
+    #[test]
+    fn the_scratch_page_is_held_only_while_writing() {
+        let mut scratch = SectorScratch::new(Wear {
+            bytes: vec![0; 4 * SECTOR],
+            erases: vec![0; 4],
+        });
+        assert_eq!(scratch.page.capacity(), 0);
+        {
+            let _limit = crate::util::fail_allocations_above(1024);
+            assert_eq!(scratch.reset(), Err(crate::util::OUT_OF_MEMORY));
+        }
+        scratch.reset().unwrap();
+        assert_eq!(scratch.page.capacity(), SECTOR);
+        for _ in 0..SECTOR / ROUTER_RECORD_LEN + 1 {
+            scratch.append(&[1u8; ROUTER_RECORD_LEN]).unwrap();
+        }
+        assert_eq!(scratch.page.capacity(), SECTOR);
+        scratch.seal().unwrap();
+        assert_eq!(scratch.page.capacity(), 0);
+        assert_eq!(scratch.len(), SECTOR + ROUTER_RECORD_LEN);
+        let mut record = [0u8; ROUTER_RECORD_LEN];
+        scratch.read(SECTOR, &mut record).unwrap();
+        assert_eq!(record, [1u8; ROUTER_RECORD_LEN]);
     }
 
     /// A document starts only with 24 KB free and a 12 KB block; short of either it waits,

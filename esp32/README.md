@@ -55,7 +55,8 @@ benchmarks of the verifier.
   time. Only about thirty relays are kept in RAM.
 - **Flash as scratch space.** Finding the onion service's directories needs the ed25519
   identity of every HSDir (about 5,100). Their consensus entries go to a raw flash partition
-  during the first pass and are read back in batches for the second.
+  during the first pass, through a 4 KB sector buffer held only for that pass, and are read
+  back in batches for the second.
 - **Line tables in flash, not RAM.** arkworks precomputes about 50 KB of line tables per
   verification key and 24 KB per proof. The two tables that belong to the built-in key
   (`-gamma`, `-delta`), a comb for its `IC` points and `e(alpha, beta)` are compiled into

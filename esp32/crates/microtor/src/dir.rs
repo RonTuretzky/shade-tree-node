@@ -1048,6 +1048,9 @@ pub async fn dir_get_with(
     let stream = circ.begin_dir().await?;
     let (request, mut response) = exchange(path, decode)?;
     stream.write_all(request.as_bytes()).await?;
+    // A microdescriptor batch's request is 4 KB: not held while the answer arrives (from
+    // hudsonhrh's 36292d4).
+    drop(request);
     let mut buf = try_vec(2048)?;
     buf.resize(2048, 0);
     let mut total = 0;
@@ -1077,8 +1080,9 @@ pub async fn dir_get_with(
 /// `POST path` with `body`; succeeds on a 200.
 pub async fn dir_post(circ: &Circuit, path: &str, body: &[u8]) -> Result<()> {
     let stream = circ.begin_dir().await?;
+    // A compressed answer is refused below, so none is offered (from hudsonhrh's b0b2830).
     let head = format!(
-        "POST {path} HTTP/1.0\r\nContent-Length: {}\r\n\r\n",
+        "POST {path} HTTP/1.0\r\nAccept-Encoding: identity\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).await?;
