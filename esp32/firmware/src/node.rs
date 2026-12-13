@@ -359,7 +359,9 @@ pub fn run(mut platform: Platform) -> Result<()> {
             // A BOOT hold, released: restart into setup mode.
             crate::mode::button_service(&platform.nvs);
             // Offline for too long (see `Offline`): back to setup mode.
-            if offline.check(platform.wifi.is_up(), started.elapsed()) {
+            if offline.check(platform.wifi.is_up(), started.elapsed())
+                && crate::mode::reserve_offline_restart()
+            {
                 crate::mode::reboot_into_setup(&platform.nvs, crate::mode::Entry::Unreachable);
             }
             #[cfg(feature = "diag")]

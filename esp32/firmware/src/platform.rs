@@ -26,21 +26,29 @@ use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configura
 // Heap / stack / time
 // ---------------------------------------------------------------------------------------------
 
-/// Free bytes in the default heap right now.
+// The Heltec timer build enables external RAM for NimBLE. ESP-IDF counts
+// that RAM in MALLOC_CAP_DEFAULT even with CAPS_ALLOC. The Wi-Fi node must
+// still pace its work by available internal memory (stacks, Wi-Fi, DMA).
+#[cfg(all(feature = "ksj-timer", esp_idf_spiram, not(feature = "multicell")))]
+const NODE_HEAP: u32 = sys::MALLOC_CAP_DEFAULT | sys::MALLOC_CAP_INTERNAL;
+#[cfg(not(all(feature = "ksj-timer", esp_idf_spiram, not(feature = "multicell"))))]
+const NODE_HEAP: u32 = sys::MALLOC_CAP_DEFAULT;
+
+/// Free bytes available to the node right now.
 pub fn heap_free() -> usize {
-    unsafe { sys::esp_get_free_heap_size() as usize }
+    unsafe { sys::heap_caps_get_free_size(NODE_HEAP) }
 }
 
 /// Largest single allocation the default heap could satisfy right now (fragmentation gauge).
 pub fn heap_largest() -> usize {
-    unsafe { sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_DEFAULT) }
+    unsafe { sys::heap_caps_get_largest_free_block(NODE_HEAP) }
 }
 
 /// ESP-IDF's low-water mark of the free heap since boot. It is the sum of the per-region
 /// minimums, which need not have happened at the same time, so it is a pessimistic bound on
 /// the real minimum; use [`HeapDipWatch`] to measure one operation.
 pub fn heap_min_free() -> usize {
-    unsafe { sys::esp_get_minimum_free_heap_size() as usize }
+    unsafe { sys::heap_caps_get_minimum_free_size(NODE_HEAP) }
 }
 
 /// Measures how far the free heap dips during one operation, counting every allocation in the
@@ -737,6 +745,11 @@ fn console_loop(nvs: EspDefaultNvsPartition) {
 }
 
 fn console_command(command: &str, nvs: &EspDefaultNvsPartition) -> Result<()> {
+    #[cfg(feature = "ksj-timer")]
+    if command == "KEY" {
+        crate::ksj::key();
+        return Ok(());
+    }
     let mut words = command.split_whitespace();
     match words.next().unwrap_or("") {
         "wifi" => {

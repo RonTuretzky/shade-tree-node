@@ -1,0 +1,6 @@
+# Heltec V4 ESP32-S3R2. Keep ordinary malloc and the node's heap
+# measurements internal. Let the NimBLE host allocate in quad PSRAM.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_QUAD=y
+CONFIG_SPIRAM_USE_CAPS_ALLOC=y
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y

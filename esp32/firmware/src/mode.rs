@@ -86,6 +86,15 @@ pub fn served(nvs: &EspDefaultNvsPartition) {
     }
 }
 
+/// Defer an automatic restart during a local countdown or release. Explicit
+/// BOOT and serial requests keep their normal behavior.
+pub fn reserve_offline_restart() -> bool {
+    #[cfg(all(feature = "ksj-timer", not(feature = "multicell")))]
+    return crate::ksj::reserve_auto_restart();
+    #[cfg(any(not(feature = "ksj-timer"), feature = "multicell"))]
+    true
+}
+
 /// Store the marker and restart into setup mode.
 pub fn reboot_into_setup(nvs: &EspDefaultNvsPartition, entry: Entry) -> ! {
     let stored = EspNvs::new(nvs.clone(), platform::NVS_NAMESPACE, true)

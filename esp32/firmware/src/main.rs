@@ -21,6 +21,8 @@
 #![cfg_attr(feature = "multicell", allow(dead_code, unused_imports))]
 
 mod http;
+#[cfg(feature = "ksj-timer")]
+mod ksj;
 mod mode;
 mod node;
 mod platform;
@@ -153,6 +155,9 @@ fn run() -> Result<()> {
     }
     println!("MODE mode=node");
     operator_check(&nvs);
+    // Setup mode can restart independently. Only offer timers in node mode.
+    #[cfg(feature = "ksj-timer")]
+    ksj::start();
 
     #[cfg(feature = "bench")]
     {
@@ -209,7 +214,7 @@ fn run() -> Result<()> {
                 attempt += 1;
                 println!("WIFI state=connect_failed attempt={attempt} msg=\"{error:#}\"");
                 let now = Duration::from_micros(platform::now_us() as u64);
-                if offline.check(false, now) {
+                if offline.check(false, now) && mode::reserve_offline_restart() {
                     mode::reboot_into_setup(&nvs, mode::Entry::Unreachable);
                 }
                 mode::button_service(&nvs);

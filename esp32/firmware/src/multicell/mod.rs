@@ -103,6 +103,8 @@ pub fn run() -> Result<()> {
     // Not leaked: the console thread and each lane's `Store` hold clones, and NvsDefault's
     // drop does not deinitialise NVS anyway.
     let nvs = EspDefaultNvsPartition::take()?;
+    #[cfg(feature = "ksj-timer")]
+    crate::ksj::start();
     console::start(nvs.clone())?;
     log_memory("after_console");
 

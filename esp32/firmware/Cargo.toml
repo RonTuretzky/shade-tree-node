@@ -17,6 +17,8 @@ harness = false # no built-in test harness on the device
 
 [features]
 default = []
+# Local BLE companion, enabled only by tools/build-ksj.sh.
+ksj-timer = []
 # The setup page with the Decentral Park look instead of the neutral one (crates/setup,
 # feature of the same name): `cargo build --release --features brand-decentralpark`.
 brand-decentralpark = ["shadenode-setup/brand-decentralpark"]

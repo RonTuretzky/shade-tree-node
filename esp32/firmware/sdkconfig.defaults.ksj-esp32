@@ -1,0 +1,7 @@
+CONFIG_BTDM_CTRL_MODE_BLE_ONLY=y
+CONFIG_BTDM_CTRL_BLE_MAX_CONN=2
+# No PSRAM on the classic board. Two links using short, serialized GATT
+# operations. Keep the default packet sizes and fewer outstanding buffers.
+CONFIG_BT_NIMBLE_MSYS_2_BLOCK_COUNT=10
+CONFIG_BT_NIMBLE_TRANSPORT_ACL_FROM_LL_COUNT=12
+CONFIG_BT_NIMBLE_TRANSPORT_EVT_COUNT=16

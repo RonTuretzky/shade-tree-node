@@ -10,6 +10,8 @@ fn main() {
     // The multicell build checks that it got its component and its board sdkconfig (main.rs).
     // Declared for every build: rustc checks cfg names even under a disabled feature.
     for cfg in [
+        "esp_idf_comp_ksj_timer_enabled",
+        "esp_idf_bt_nimble_enabled",
         "esp_idf_comp_shadenet_multicell_enabled",
         "esp_idf_spiram",
         "esp_idf_lwip_ppp_support",

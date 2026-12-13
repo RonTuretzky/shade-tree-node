@@ -88,6 +88,11 @@ fn run(nvs: EspDefaultNvsPartition) {
 }
 
 fn command_line(command: &str, nvs: &EspDefaultNvsPartition) -> Result<()> {
+    #[cfg(feature = "ksj-timer")]
+    if command == "KEY" {
+        crate::ksj::key();
+        return Ok(());
+    }
     let mut words = command.split_whitespace();
     match words.next().unwrap_or("") {
         "lane" => {

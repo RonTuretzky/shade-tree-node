@@ -1,5 +1,7 @@
 # shadenet-esp32 firmware
 
+For the optional local door countdown, see [ShadeNet with KSJ Timelock](KSJ-TIMER.md).
+
 ESP-IDF `std` Rust firmware that runs a ShadeNet "Shade Tree node" on an ESP32. It supplies the
 device platform (boot, heap accounting, Wi-Fi station, NVS keys and settings, serial console,
 raw flash partition) and runs the portable node (`../crates/microtor`, `../crates/shadenode`)
