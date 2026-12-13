@@ -717,4 +717,74 @@ mod tests {
         assert!(built.as_str().len() > 25_000, "{}", built.as_str().len());
         assert_eq!(fill(built.as_str()).unwrap_err(), DESCRIPTOR_TOO_LARGE);
     }
+
+    // From hudsonhrh's 20adc7b and 5693eed (pull request #1 on the fork), adapted.
+
+    /// Once downloaded, a descriptor is checked and opened in its own buffer: nothing larger
+    /// than a certificate is allocated on the way.
+    #[test]
+    fn opening_a_received_descriptor_allocates_nothing_large() {
+        let now = 1_795_791_600;
+        let identity = EdExpanded::from_seed(&[9u8; 32]);
+        let blinded = identity.blind(20_784, 1440).unwrap();
+        let points = intros(3);
+        let built = build_descriptor(&identity.public, &blinded, &points, 1, now).unwrap();
+        let mut buf = descriptor_buffer().unwrap();
+        for chunk in built.as_str().as_bytes().chunks(511) {
+            append_descriptor(&mut buf, chunk).unwrap();
+        }
+        let (parsed, peak) = crate::test_alloc::largest_allocation(|| {
+            let outer = parse_outer(buf, &blinded.public, now)?;
+            parse_inner(outer, &identity.public, &blinded.public, now)
+        });
+        assert_eq!(parsed.unwrap(), points);
+        assert!(
+            peak < 2048,
+            "largest allocation while opening: {peak} bytes"
+        );
+    }
+
+    /// A layer is sealed in its plaintext's own buffer, and a tampered one is refused.
+    #[test]
+    fn sealing_a_padded_layer_reuses_its_buffer() {
+        for domain in [
+            b"hsdir-superencrypted-data".as_slice(),
+            b"hsdir-encrypted-data".as_slice(),
+        ] {
+            let mut plain = Vec::with_capacity(SUPERENCRYPTED_PAD + 48);
+            plain.resize(SUPERENCRYPTED_PAD, 37);
+            let address = plain.as_ptr();
+            let (sealed, peak) = crate::test_alloc::largest_allocation(|| {
+                seal_layer(plain, &[4; 32], &[7; 32], 23, domain)
+            });
+            let blob = sealed.unwrap();
+            assert_eq!(blob.as_ptr(), address);
+            assert!(peak < SUPERENCRYPTED_PAD, "{peak}");
+            let mut tampered = blob.clone();
+            tampered[37] ^= 1;
+            assert_eq!(
+                open_layer(tampered, &[4; 32], &[7; 32], 23, domain).err(),
+                Some(Error::Proto("descriptor layer mac"))
+            );
+            let opened = open_layer(blob, &[4; 32], &[7; 32], 23, domain).unwrap();
+            assert_eq!(opened.len(), SUPERENCRYPTED_PAD);
+            assert!(opened.iter().all(|&b| b == 37));
+        }
+    }
+
+    /// An object with no end line is an error, and one that ends is found where it lies.
+    #[test]
+    fn objects_are_found_in_place_or_refused() {
+        let text = "x\n-----BEGIN MESSAGE-----\nYQ==\n-----END MESSAGE-----\nnext";
+        let mut lines = text.lines();
+        lines.next();
+        let (start, end) = object_range(text, &mut lines).unwrap();
+        assert_eq!(&text[start..end], "YQ==\n");
+        assert_eq!(lines.next(), Some("next"));
+        let broken = "-----BEGIN MESSAGE-----\nYQ==";
+        assert_eq!(
+            object_range(broken, &mut broken.lines()),
+            Err(Error::Parse("descriptor object unterminated"))
+        );
+    }
 }

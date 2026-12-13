@@ -1153,6 +1153,41 @@ mod tests {
         assert_eq!(get_request(&path, true).err(), Some(OUT_OF_MEMORY));
     }
 
+    /// From hudsonhrh's b0b2830: an uncompressed document of any size streams through
+    /// without a large allocation (3.6 MB here, a consensus's size).
+    #[test]
+    fn an_identity_answer_streams_without_large_allocations() {
+        let chunk = [7u8; 2048];
+        let ((received, refused), largest) = crate::test_alloc::largest_allocation(|| {
+            let mut response = HttpResponse::new(Decode::Identity);
+            let mut bytes = 0;
+            let mut sink = |buf: &[u8]| {
+                bytes += buf.len();
+                Ok(())
+            };
+            response
+                .feed(
+                    b"HTTP/1.0 200 OK\r\nContent-Encoding: identity\r\n\r\n",
+                    &mut sink,
+                )
+                .unwrap();
+            for _ in 0..1800 {
+                response.feed(&chunk, &mut sink).unwrap();
+            }
+            let refused = HttpResponse::new(Decode::Identity).feed(
+                b"HTTP/1.0 200 OK\r\nContent-Encoding: deflate\r\n\r\n",
+                &mut |_| Ok(()),
+            );
+            (bytes, refused)
+        });
+        assert_eq!(received, 1800 * chunk.len());
+        assert_eq!(
+            refused,
+            Err(Error::Parse("compressed answer not asked for"))
+        );
+        assert!(largest < 4096, "allocated {largest} bytes");
+    }
+
     /// A server may answer deflate whatever was asked. To a request that did not offer it,
     /// that is refused at the header, before the inflater or its output buffer exist; to one
     /// that did, the body is inflated as before.
