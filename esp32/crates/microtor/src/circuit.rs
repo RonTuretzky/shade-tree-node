@@ -781,10 +781,7 @@ impl Circuit {
         let mut keys = [0u8; CIRC_KEYS_LEN];
         keys[..72].copy_from_slice(&k[20..]);
         keys[72..].copy_from_slice(&k[..20]);
-        core.borrow_mut()
-            .circ(circ.id)?
-            .crypto
-            .push(HopCrypto::relay_hop(&keys));
+        circ.install_hop(HopCrypto::relay_hop(&keys))?;
         Ok(circ)
     }
 
@@ -816,10 +813,7 @@ impl Circuit {
         }
         let reply = reply?;
         let keys = ntor.finish(&reply.data[2..66])?;
-        core.borrow_mut()
-            .circ(circ.id)?
-            .crypto
-            .push(HopCrypto::relay_hop(&keys));
+        circ.install_hop(HopCrypto::relay_hop(&keys))?;
         Ok(circ)
     }
 
@@ -841,11 +835,24 @@ impl Circuit {
             return Err(Error::Proto("short EXTENDED2"));
         }
         let keys = ntor.finish(&reply.data[2..66])?;
-        self.core
-            .borrow_mut()
-            .circ(self.id)?
-            .crypto
-            .push(HopCrypto::relay_hop(&keys));
+        self.install_hop(HopCrypto::relay_hop(&keys))
+    }
+
+    /// Add a hop whose handshake has completed. Without the memory for it the circuit alone
+    /// fails (closed, its keys freed, a DESTROY sent); other circuits are untouched and the
+    /// caller's usual retry builds another. From hudsonhrh's 4e95b75.
+    fn install_hop(&self, hop: HopCrypto) -> Result<()> {
+        let mut c = self.core.borrow_mut();
+        let circ = c.circ(self.id)?;
+        if let Err(e) = circ.crypto.try_push(hop) {
+            circ.crypto = CircCrypto::default();
+            circ.closed = Some(e.clone());
+            let link = circ.link;
+            if c.link_alive(link) {
+                let _ = c.send_cell(link, &Cell::new(self.id, cmd::DESTROY));
+            }
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -874,9 +881,9 @@ impl Circuit {
         keys: &[u8; crate::crypto::HS_KEYS_LEN],
         we_are_service: bool,
     ) -> Result<()> {
+        self.install_hop(HopCrypto::onion_hop(keys, we_are_service))?;
         let mut c = self.core.borrow_mut();
         let circ = c.circ(self.id)?;
-        circ.crypto.push(HopCrypto::onion_hop(keys, we_are_service));
         // The far end starts with fresh windows of its own.
         circ.deliver_window = CIRC_WINDOW_START;
         circ.package_window = CIRC_WINDOW_START;
@@ -1354,7 +1361,8 @@ mod tests {
         core.add_circ(id, link);
         let circ = core.circ(id).unwrap();
         circ.crypto
-            .push(HopCrypto::relay_hop(&[7u8; CIRC_KEYS_LEN]));
+            .try_push(HopCrypto::relay_hop(&[7u8; CIRC_KEYS_LEN]))
+            .unwrap();
         circ.streams.push(StreamState::new(5, 0, true));
     }
 
@@ -1427,6 +1435,38 @@ mod tests {
         assert!(core.deferred_for(link));
         core.drop_link(link, Error::Io(std::io::ErrorKind::BrokenPipe));
         assert!(!core.deferred_for(link));
+    }
+
+    /// From hudsonhrh's 4e95b75: a hop that cannot have its memory fails its own circuit
+    /// only, and another circuit can be built afterwards.
+    #[test]
+    fn a_failed_hop_allocation_retires_only_its_circuit() {
+        let core = Core::new();
+        // Only local circuit state is needed; both circuits name the same (absent) link.
+        let existing = Circuit::new_on(&core, 0);
+        existing
+            .install_hop(HopCrypto::relay_hop(&[2; CIRC_KEYS_LEN]))
+            .unwrap();
+        let failed = Circuit::new_on(&core, 0);
+        failed
+            .install_hop(HopCrypto::relay_hop(&[3; CIRC_KEYS_LEN]))
+            .unwrap();
+        let result =
+            crate::test_alloc::fail_one_allocation_of(crate::cell::HOP_STATE_BYTES, || {
+                failed.add_onion_hop(&[6; crate::crypto::HS_KEYS_LEN], true)
+            });
+        assert_eq!(result, Err(crate::util::OUT_OF_MEMORY));
+        assert_eq!(failed.check(), result);
+        assert_eq!(existing.kh(0).unwrap(), [2; 20]);
+        drop(failed);
+        core.borrow_mut().bury();
+        assert_eq!(core.borrow().circuit_count(), 1);
+        let retry = Circuit::new_on(&core, 0);
+        retry
+            .add_onion_hop(&[6; crate::crypto::HS_KEYS_LEN], true)
+            .unwrap();
+        assert_eq!(retry.hops(), 1);
+        assert!(existing.check().is_ok());
     }
 
     // From hudsonhrh's 0414fa2 (pull request #1 on the fork), adapted.
