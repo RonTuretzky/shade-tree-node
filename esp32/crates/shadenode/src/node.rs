@@ -540,6 +540,14 @@ impl Node {
         .await
     }
 
+    /// Check the fixture proof with the live verifier, as a client's proof is checked (heavy
+    /// slot, task, stack, `proof check:` log line), while the node serves. For the
+    /// diagnostics' `proof-probe`; from hudsonhrh's 7ef647f.
+    pub async fn reference_proof_self_test(&self) -> Result<bool, String> {
+        let job = self.state.borrow().verifier.reference_proof_job()?;
+        self.pairing(job).await
+    }
+
     /// Run the pairing off the event loop and wait for it.
     async fn pairing(&self, job: PairingJob) -> Result<bool, String> {
         let _heavy = microtor::rt::heavy().await;

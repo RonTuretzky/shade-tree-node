@@ -446,7 +446,7 @@ const CONSOLE_STACK: usize = 6144;
 #[cfg(not(feature = "diag"))]
 const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | reboot | help";
 #[cfg(feature = "diag")]
-const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | reboot | help | diagnostics: heap-blocks | hog <KB> [<piece KB>] | publish | link-drop | wifi-reconnect";
+const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | reboot | help | diagnostics: heap-blocks | hog <KB> [<piece KB>] | publish | link-drop | wifi-reconnect | proof-probe | heap-probe";
 
 /// The operator's drain switch (`drain on` / `drain off`), read by the node loop. Not stored:
 /// a reboot clears it.
@@ -473,6 +473,14 @@ pub static DIAG_PUBLISH: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 #[cfg(feature = "diag")]
 pub static DIAG_LINK_DROP: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// Diagnostics: check the fixture proof with the live verifier (`proof-probe`); run twelve
+/// empty jobs on job tasks, then sample the next six RPC calls' heap (`heap-probe`).
+#[cfg(feature = "diag")]
+pub static DIAG_PROOF_PROBE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "diag")]
+pub static DIAG_HEAP_PROBE: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 /// Diagnostics: leave the Wi-Fi network once and let the node recover (`wifi-reconnect`).
 #[cfg(feature = "diag")]
@@ -701,6 +709,16 @@ fn console_command(command: &str, nvs: &EspDefaultNvsPartition) -> Result<()> {
                 heap_free(),
                 heap_largest()
             );
+        }
+        #[cfg(feature = "diag")]
+        "proof-probe" => {
+            DIAG_PROOF_PROBE.store(true, core::sync::atomic::Ordering::Relaxed);
+            println!("CONSOLE ok cmd=proof-probe queued=1");
+        }
+        #[cfg(feature = "diag")]
+        "heap-probe" => {
+            DIAG_HEAP_PROBE.store(true, core::sync::atomic::Ordering::Relaxed);
+            println!("CONSOLE ok cmd=heap-probe queued=1");
         }
         #[cfg(feature = "diag")]
         "wifi-reconnect" => {

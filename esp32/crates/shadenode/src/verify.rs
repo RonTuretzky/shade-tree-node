@@ -148,6 +148,22 @@ impl Verifier {
         }
     }
 
+    /// A pairing job for the fixture proof (`firmware/fixtures/proof.json`, valid under the
+    /// built-in key), for the diagnostics' `proof-probe`: the live verifier, its task and its
+    /// stack, checked on a serving node. Touches no admission state. From hudsonhrh's 7ef647f.
+    pub fn reference_proof_job(&self) -> Result<PairingJob, String> {
+        let fixture: Value =
+            serde_json::from_slice(include_bytes!("../../../firmware/fixtures/proof.json"))
+                .map_err(|e| e.to_string())?;
+        let signals = &fixture["publicSignals"];
+        Ok(PairingJob {
+            key: self.key.clone(),
+            proof: fixture["proof"].clone(),
+            signals: ["y", "root", "nullifier", "x", "externalNullifier"]
+                .map(|name| js_string(signals.get(name))),
+        })
+    }
+
     pub fn artifact_ids(&self) -> Vec<String> {
         vec![self.artifact_id.clone()]
     }
@@ -303,5 +319,18 @@ pub fn pairing_refusal(result: Result<bool, String>) -> Option<Refusal> {
         Ok(true) => None,
         Ok(false) => Some(Refusal::reason("invalid-proof")),
         Err(message) => Some(Refusal::Reason(format!("verify-threw:{message}"))),
+    }
+}
+
+#[cfg(test)]
+mod reference_proof_tests {
+    use super::*;
+
+    /// From hudsonhrh's 7ef647f: the diagnostics' fixture proof passes the deployed key.
+    #[test]
+    fn the_reference_proof_verifies_with_the_builtin_key() {
+        let key = Arc::new(VerifyingKey::builtin().unwrap());
+        let verifier = Verifier::new(key, String::new(), 60, 1);
+        assert!(verifier.reference_proof_job().unwrap().run().unwrap());
     }
 }

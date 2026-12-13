@@ -185,7 +185,12 @@ fallible allocations, so it takes what it can) until `hog 0`; `publish`, which p
 descriptor again now; `link-drop`, which drops the link to the guard so it is rebuilt; and
 `wifi-reconnect`, which leaves the Wi-Fi network once so the node's recovery can be watched
 (`WIFI state=lost tor_transport=reset`, then `WIFI state=reconnected`, the introduction points
-again and a publish under the same onion; `uptime_s` in STATUS keeps counting).
+again and a publish under the same onion; `uptime_s` in STATUS keeps counting);
+`proof-probe`, which checks the fixture proof (`fixtures/proof.json`) with the live verifier
+while the node serves (`PROOF_PROBE valid=1 elapsed_ms=...`); and `heap-probe`, which runs
+twelve empty jobs on job tasks one after another and logs the free heap after each
+(`HEAP_PROBE task=N free=...`; a steady fall would be a leaking task, as every finished
+`std::thread` was), then the heap before and after each of the next six RPC calls.
 With those, a publish and a link rebuild were shown to fail cleanly and recover when memory
 was held back. The console has its own thread and answers while the main task is busy.
 

@@ -294,6 +294,9 @@ pub fn run(mut platform: Platform) -> Result<()> {
         });
     }
 
+    #[cfg(feature = "diag")]
+    start_probes(node.clone());
+
     let mut exec = Executor::new();
     let mut last_status = Instant::now();
     let mut last_wifi_check = Instant::now();
@@ -411,4 +414,67 @@ pub fn run(mut platform: Platform) -> Result<()> {
             heap_low = usize::MAX;
         }
     }
+}
+
+/// The diagnostics' `proof-probe` and `heap-probe`, from hudsonhrh's 7ef647f and 20adc7b.
+/// `proof-probe` checks the fixture proof with the live verifier while the node serves.
+/// `heap-probe` runs twelve empty jobs on job tasks with an HTTPS job's stack, one at a
+/// time, logging the free heap after each (a task that leaked, as every finished
+/// `std::thread` did, would show as a steady fall), then samples the next six RPC calls.
+#[cfg(feature = "diag")]
+fn start_probes(node: Node) {
+    use core::sync::atomic::Ordering::Relaxed;
+    microtor::rt::spawn(async move {
+        loop {
+            microtor::rt::sleep(Duration::from_secs(1)).await;
+            if platform::DIAG_PROOF_PROBE.swap(false, Relaxed) {
+                let started = Instant::now();
+                match node.reference_proof_self_test().await {
+                    Ok(valid) => println!(
+                        "PROOF_PROBE valid={} elapsed_ms={}",
+                        valid as u8,
+                        started.elapsed().as_millis()
+                    ),
+                    Err(error) => println!("PROOF_PROBE error=\"{error}\""),
+                }
+            }
+            if !platform::DIAG_HEAP_PROBE.swap(false, Relaxed) {
+                continue;
+            }
+            // Holding the heavy slot keeps proof checks and background jobs out of it.
+            let _heavy = microtor::rt::heavy().await;
+            println!(
+                "HEAP_PROBE baseline free={} largest={}",
+                platform::heap_free(),
+                platform::heap_largest()
+            );
+            for index in 1..=12 {
+                let job = shadenode::worker::spawn_once(
+                    platform::rtos_spawn,
+                    "probe",
+                    node.config().http_stack,
+                    platform::stack_high_water,
+                );
+                let stack_free = match job {
+                    Ok(pending) => pending.wait().await,
+                    Err(error) => Err(error),
+                };
+                let stack_free = match stack_free {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        println!("HEAP_PROBE task_error=\"{error}\"");
+                        break;
+                    }
+                };
+                // Give the idle task the moment it needs to free the finished task.
+                microtor::rt::sleep(Duration::from_millis(200)).await;
+                println!(
+                    "HEAP_PROBE task={index} free={} largest={} task_stack_free_min={stack_free}",
+                    platform::heap_free(),
+                    platform::heap_largest()
+                );
+            }
+            crate::http::sample_next_rpc_calls();
+        }
+    });
 }
