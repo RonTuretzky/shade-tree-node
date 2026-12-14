@@ -17,6 +17,16 @@ use crate::rt::{sleep, spawn, timeout};
 use crate::{Error, Result};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// The longest one guard search may block the event loop connecting (two whole connect
+/// timeouts). It tried the guard in use and then eight candidates at 8 s each, 72 s.
+const GUARD_SEARCH_BUDGET: Duration = Duration::from_secs(16);
+/// After a guard search that reached no guard, how long further calls fail at once rather
+/// than block the loop again: three introduction points, the spare and the uploads each
+/// asking in turn would otherwise keep it blocked for as long as the network is out.
+const GUARD_SEARCH_PAUSE: Duration = Duration::from_secs(10);
+/// The shortest connect worth starting with what is left of the budget.
+const GUARD_CONNECT_MIN: Duration = Duration::from_secs(1);
+const NO_GUARD: Error = Error::Unavailable("no guard reachable");
 const BUILD_TIMEOUT: Duration = Duration::from_secs(60);
 const BOOTSTRAP_ATTEMPTS: usize = 16;
 /// A spare circuit is replaced after this long, used or not.
@@ -68,6 +78,8 @@ struct Inner {
     keeping_spare: bool,
     /// No spare circuit is built before this (set when its memory was asked back).
     spare_after: Option<Instant>,
+    /// No guard search before this (set when one reached no guard).
+    guard_search_after: Option<Instant>,
 }
 
 /// A handle to the client; cheap to clone, single-threaded.
@@ -94,6 +106,7 @@ impl Tor {
                 spare: None,
                 keeping_spare: false,
                 spare_after: None,
+                guard_search_after: None,
             })),
         }
     }
@@ -104,13 +117,17 @@ impl Tor {
 
     /// The network under every link is gone (the station lost its Wi-Fi): drop every link,
     /// so every circuit fails now rather than when TCP gives up, minutes later or never.
-    /// The consensus and the guard choice stay, so the next circuit reconnects to the same
-    /// guard; the onion service then rebuilds its introduction points and publishes again.
+    /// The consensus and the guard choice stay: the next circuit tries the same guard first,
+    /// and keeps it unless another candidate answers when it does not (see
+    /// [`Tor::ensure_guard_within`]). The onion service then rebuilds its introduction points
+    /// and publishes again.
     pub fn reset_transport(&self) {
         self.core.borrow_mut().close_links();
         let mut inner = self.inner.borrow_mut();
         inner.observed_addr = None;
         inner.spare = None;
+        // A search that failed on the old network says nothing about the new one.
+        inner.guard_search_after = None;
     }
 
     pub fn netdir(&self) -> Result<Rc<NetDir>> {
@@ -195,24 +212,60 @@ impl Tor {
         }
     }
 
-    /// Make sure there is a live link to a guard; connects if needed.
+    /// Make sure there is a live link to a guard; connects if needed (see
+    /// [`Tor::ensure_guard_within`]).
     fn ensure_guard(&self) -> Result<(usize, RelayInfo)> {
+        self.ensure_guard_within(GUARD_SEARCH_BUDGET, CONNECT_TIMEOUT)
+    }
+
+    /// [`Tor::ensure_guard`] with its bounds: `budget` for the whole search, `per_guard` for
+    /// one TCP connect. Connecting blocks the event loop, so the search stops once its budget
+    /// is spent; a search that reached no guard is not repeated for [`GUARD_SEARCH_PAUSE`],
+    /// and calls meanwhile fail at once. The guard in use stays the guard: it is tried first,
+    /// and it is replaced only by a candidate that answers when it does not. A search in which
+    /// nothing answers (the access point back before the network behind it, say) keeps it.
+    fn ensure_guard_within(
+        &self,
+        budget: Duration,
+        per_guard: Duration,
+    ) -> Result<(usize, RelayInfo)> {
         if let Some(alive) = self.guard_alive() {
             return Ok(alive);
         }
+        if self
+            .inner
+            .borrow()
+            .guard_search_after
+            .is_some_and(|t| Instant::now() < t)
+        {
+            return Err(NO_GUARD);
+        }
         let netdir = self.netdir()?;
-        // The previous guard first, then the candidates in their stable order.
-        let previous = self.inner.borrow_mut().guard.take().map(|g| g.info);
-        let candidates = previous.iter().chain(netdir.guards.iter());
+        let previous = self.guard();
+        // The guard in use first, then the other candidates in their stable order.
+        let candidates = previous.iter().chain(
+            netdir
+                .guards
+                .iter()
+                .filter(|g| previous.as_ref().is_none_or(|p| p.rsa_id != g.rsa_id)),
+        );
+        let started = Instant::now();
+        let mut tried = 0;
         for info in candidates {
-            match connect_link(&self.core, info.addr, CONNECT_TIMEOUT) {
+            let Some(limit) = connect_limit(started + budget, Instant::now(), per_guard) else {
+                break;
+            };
+            tried += 1;
+            match connect_link(&self.core, info.addr, limit) {
                 Ok(link) => {
                     self.note_link(link);
                     log::info!("guard link up: {}", info.addr);
-                    self.inner.borrow_mut().guard = Some(Guard {
+                    let mut inner = self.inner.borrow_mut();
+                    inner.guard = Some(Guard {
                         link,
                         info: info.clone(),
                     });
+                    inner.guard_search_after = None;
                     return Ok((link, info.clone()));
                 }
                 // Short of memory here, not a guard that does not answer: trying the other
@@ -224,7 +277,18 @@ impl Tor {
                 Err(e) => log::info!("guard {} unreachable: {e}", info.addr),
             }
         }
-        Err(Error::Unavailable("no guard reachable"))
+        log::info!(
+            "no guard answered ({tried} tried in {} ms){}; not trying again for {} s",
+            started.elapsed().as_millis(),
+            if previous.is_some() {
+                ", the guard in use stays first"
+            } else {
+                ""
+            },
+            GUARD_SEARCH_PAUSE.as_secs()
+        );
+        self.inner.borrow_mut().guard_search_after = Some(Instant::now() + GUARD_SEARCH_PAUSE);
+        Err(NO_GUARD)
     }
 
     /// Fetch a fresh consensus and answer ring queries. The first call bootstraps through a
@@ -460,32 +524,106 @@ impl Tor {
     }
 }
 
+/// The connect timeout for the next guard candidate: `per_guard`, or what is left before
+/// `deadline` if that is less; `None` when too little is left to be worth a try.
+fn connect_limit(deadline: Instant, now: Instant, per_guard: Duration) -> Option<Duration> {
+    let left = deadline.saturating_duration_since(now);
+    (left >= GUARD_CONNECT_MIN.min(per_guard)).then(|| left.min(per_guard))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Out of memory for a link, the guard candidates are not tried one after another: the
-    /// first refusal ends it, and no other guard is contacted.
-    #[test]
-    fn a_link_without_memory_tries_no_other_guard() {
-        let tor = Tor::new(Box::<crate::netdir::MemScratch>::default(), [1; 32]);
-        let guard = |port: u16| RelayInfo {
-            rsa_id: [port as u8; 20],
+    fn relay_at(n: u8, addr: SocketAddrV4) -> RelayInfo {
+        RelayInfo {
+            rsa_id: [n; 20],
             ed_id: None,
             ntor_key: [0; 32],
-            addr: SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
-        };
+            addr,
+        }
+    }
+
+    fn tor_with_guards(guards: Vec<RelayInfo>) -> Tor {
+        let tor = Tor::new(Box::<crate::netdir::MemScratch>::default(), [1; 32]);
         tor.inner.borrow_mut().netdir = Some(Rc::new(NetDir {
             meta: ConsensusMeta::default(),
-            guards: vec![guard(1), guard(2), guard(3)],
+            guards,
             pool: Vec::new(),
             hsdirs: 0,
             fetched: Instant::now(),
             wire_bytes: 0,
             consensus_bytes: 0,
         }));
+        tor
+    }
+
+    /// A local port nothing listens on: a connect to it is refused at once.
+    fn closed_port() -> SocketAddrV4 {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let std::net::SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        addr
+    }
+
+    /// Out of memory for a link, the guard candidates are not tried one after another: the
+    /// first refusal ends it, and no other guard is contacted.
+    #[test]
+    fn a_link_without_memory_tries_no_other_guard() {
+        let guard = |port: u16| relay_at(port as u8, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
+        let tor = tor_with_guards(vec![guard(1), guard(2), guard(3)]);
         let _limit = crate::util::fail_allocations_above(4096);
         assert_eq!(tor.ensure_guard().err(), Some(crate::util::OUT_OF_MEMORY));
+    }
+
+    /// When no candidate answers, the guard in use stays the guard; the next search is put
+    /// off (a call meanwhile fails without connecting), until the transport is reset.
+    #[test]
+    fn a_search_that_reaches_no_guard_keeps_the_guard_in_use() {
+        let tor = tor_with_guards((1..=4).map(|n| relay_at(n, closed_port())).collect());
+        let in_use = relay_at(9, closed_port());
+        tor.inner.borrow_mut().guard = Some(Guard {
+            link: usize::MAX,
+            info: in_use.clone(),
+        });
+        assert_eq!(tor.ensure_guard().err(), Some(NO_GUARD));
+        assert_eq!(tor.guard(), Some(in_use.clone()));
+        assert!(tor.inner.borrow().guard_search_after.is_some());
+        // Put off: fails without a search (none could take less than a refused connect).
+        assert_eq!(tor.ensure_guard().err(), Some(NO_GUARD));
+        tor.reset_transport();
+        assert!(tor.inner.borrow().guard_search_after.is_none());
+        assert_eq!(tor.guard(), Some(in_use));
+    }
+
+    /// The search stops when its budget is spent, however many candidates are left, and the
+    /// last connect gets only what is left of it.
+    #[test]
+    fn a_guard_search_keeps_to_its_budget() {
+        let now = Instant::now();
+        let second = Duration::from_secs(1);
+        assert_eq!(
+            connect_limit(now + 16 * second, now, 8 * second),
+            Some(8 * second)
+        );
+        assert_eq!(
+            connect_limit(now + 3 * second, now, 8 * second),
+            Some(3 * second)
+        );
+        assert_eq!(connect_limit(now + second / 2, now, 8 * second), None);
+        assert_eq!(connect_limit(now, now + second, 8 * second), None);
+
+        // A search whose budget is spent tries no candidate, and keeps the guard in use.
+        let tor = tor_with_guards((1..=8).map(|n| relay_at(n, closed_port())).collect());
+        let in_use = relay_at(9, closed_port());
+        tor.inner.borrow_mut().guard = Some(Guard {
+            link: usize::MAX,
+            info: in_use.clone(),
+        });
+        let result = tor.ensure_guard_within(Duration::ZERO, CONNECT_TIMEOUT);
+        assert_eq!(result.err(), Some(NO_GUARD));
+        assert_eq!(tor.guard(), Some(in_use));
     }
 
     /// From hudsonhrh's 0414fa2: a bootstrap refresh's mirror link is closed when the refresh

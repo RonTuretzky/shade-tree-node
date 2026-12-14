@@ -178,8 +178,11 @@ benchmarks of the verifier.
   reconnecting, so every circuit fails then and there; TCP would have taken minutes to notice,
   or never (a new address, or a guard that closed the connection meanwhile), and the service
   would have looked published while no introduction reached it. The consensus and the guard
-  stay; once the network is back the introduction points are rebuilt through the same guard
-  and the descriptor is published again under the same onion address. A CREATE2 that the guard
+  stay; once the network is back the introduction points are rebuilt and the descriptor is
+  published again under the same onion address. The guard in use is tried first, and another
+  takes its place only if one answers while it does not: a search in which no guard answers
+  (the access point back before the network behind it) keeps it. A search blocks the loop
+  for 16 s at most, and one that found no guard is not repeated for 10 s. A CREATE2 that the guard
   does not answer while nothing at all arrives on its link drops that link too. (From pull
   request #1 on the fork, which measured on a board: Wi-Fi back 3.5 s after a forced
   disconnect, the same onion published again.)
