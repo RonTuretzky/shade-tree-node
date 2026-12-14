@@ -80,6 +80,8 @@ struct Inner {
     spare_after: Option<Instant>,
     /// No guard search before this (set when one reached no guard).
     guard_search_after: Option<Instant>,
+    /// How many times the transport has been reset (see [`Tor::transport_resets`]).
+    transport_resets: u64,
 }
 
 /// A handle to the client; cheap to clone, single-threaded.
@@ -107,6 +109,7 @@ impl Tor {
                 keeping_spare: false,
                 spare_after: None,
                 guard_search_after: None,
+                transport_resets: 0,
             })),
         }
     }
@@ -128,6 +131,13 @@ impl Tor {
         inner.spare = None;
         // A search that failed on the old network says nothing about the new one.
         inner.guard_search_after = None;
+        inner.transport_resets += 1;
+    }
+
+    /// How many times [`Tor::reset_transport`] has run: what was set up over the network
+    /// before the last one (introduction points, a published descriptor) is gone.
+    pub fn transport_resets(&self) -> u64 {
+        self.inner.borrow().transport_resets
     }
 
     pub fn netdir(&self) -> Result<Rc<NetDir>> {

@@ -186,7 +186,9 @@ benchmarks of the verifier.
   all as soon as it sees the loss anyway (`Tor::reset_transport`), which only makes that
   happen then rather than at the first pump after reconnecting. The consensus and the guard
   stay; once the network is back the introduction points are rebuilt and the descriptor is
-  published again under the same onion address. The guard in use is tried first, and another
+  published again under the same onion address. Until it is, the service does not count as
+  published: no announce goes to an Elder, and `NODE state=published` is printed again when it
+  is. The guard in use is tried first, and another
   takes its place only if one answers while it does not: a search in which no guard answers
   (the access point back before the network behind it) keeps it. A search blocks the loop
   for 16 s at most, and one that found no guard is not repeated for 10 s. A network that goes

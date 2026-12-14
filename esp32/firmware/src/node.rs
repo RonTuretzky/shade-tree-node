@@ -375,6 +375,10 @@ pub fn run(mut platform: Platform) -> Result<()> {
                 };
             }
         }
+        // Published again after the network came back: say so again.
+        if announced && !service.is_published() {
+            announced = false;
+        }
         if !announced && service.is_published() {
             announced = true;
             println!(

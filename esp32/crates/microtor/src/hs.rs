@@ -433,6 +433,8 @@ struct State {
     stats: ServiceStats,
     /// At least one descriptor upload has succeeded since the last change.
     reachable: bool,
+    /// [`Tor::transport_resets`] when the publish that made the service reachable began.
+    published_resets: u64,
     /// A refresh asked for from outside (the console), not yet started.
     refresh_requested: Option<RefreshMode>,
 }
@@ -482,6 +484,7 @@ impl OnionService {
                 seen_cookies: VecDeque::new(),
                 stats: ServiceStats::default(),
                 reachable: false,
+                published_resets: 0,
                 refresh_requested: None,
             })),
         }
@@ -503,9 +506,14 @@ impl OnionService {
         self.state.borrow().stats.clone()
     }
 
-    /// True once a descriptor naming live introduction points has been uploaded.
+    /// True once a descriptor naming live introduction points has been uploaded, and none
+    /// of its introduction points has been lost with the transport since: after
+    /// [`Tor::reset_transport`] it is false until a descriptor built afterwards has landed.
+    /// (It used to stay true through an outage, and an announce could name the service while
+    /// its published descriptor still listed the dead introduction points.)
     pub fn is_published(&self) -> bool {
-        self.state.borrow().reachable
+        let s = self.state.borrow();
+        s.reachable && s.published_resets == self.tor.transport_resets()
     }
 
     /// Give memory back when the application cannot get what it needs: close the rendezvous
@@ -1154,6 +1162,7 @@ impl OnionService {
     async fn publish(&self) {
         let _turn = crate::rt::background().await;
         let now = now_unix();
+        let resets = self.tor.transport_resets();
         let (intros, jobs) = {
             let mut s = self.state.borrow_mut();
             s.dirty = false;
@@ -1246,19 +1255,26 @@ impl OnionService {
             ok += tally.borrow().0;
             failed += tally.borrow().1;
         }
+        self.uploads_done(resets, ok, failed);
+        log::info!(
+            "descriptor published to {ok} directories ({failed} failed), {} introduction points",
+            intros.len()
+        );
+    }
+
+    /// What a publish that began after `resets` transport resets achieved: `ok` uploads that
+    /// landed, `failed` that did not.
+    fn uploads_done(&self, resets: u64, ok: u64, failed: u64) {
         let mut s = self.state.borrow_mut();
         s.stats.uploads_ok += ok;
         s.stats.uploads_failed += failed;
         if ok > 0 {
             s.reachable = true;
+            s.published_resets = resets;
         } else {
             // Nothing landed: try again soon.
             s.dirty = true;
         }
-        log::info!(
-            "descriptor published to {ok} directories ({failed} failed), {} introduction points",
-            intros.len()
-        );
     }
 
     async fn upload(&self, dir: &RelayInfo, descriptor: &Descriptor) -> Result<()> {
@@ -2156,6 +2172,26 @@ mod tests {
         // Memory granted: the slot follows.
         let got = run(async { room_then_heavy(async { Ok(()) }).await.map(drop) });
         assert_eq!(got, Ok(()));
+    }
+
+    /// A transport reset takes the service off the air until a publish begun after it lands;
+    /// one begun before it, or one that landed nowhere, does not put it back.
+    #[test]
+    fn a_transport_reset_unpublishes_until_the_next_publish() {
+        let svc = service();
+        assert!(!svc.is_published());
+        let before = svc.tor().transport_resets();
+        svc.uploads_done(before, 3, 1);
+        assert!(svc.is_published());
+        svc.tor().reset_transport();
+        assert!(!svc.is_published());
+        svc.uploads_done(before, 2, 0);
+        assert!(!svc.is_published(), "a publish begun before the reset");
+        let after = svc.tor().transport_resets();
+        svc.uploads_done(after, 0, 4);
+        assert!(!svc.is_published(), "nothing landed");
+        svc.uploads_done(after, 1, 3);
+        assert!(svc.is_published());
     }
 
     /// Introduction points that fail to come up, or come up and drop at once, back off to

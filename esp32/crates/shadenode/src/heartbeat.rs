@@ -198,10 +198,6 @@ impl Node {
     pub fn start_heartbeat(&self, config: HeartbeatConfig) {
         let node = self.clone();
         spawn(async move {
-            // Nothing to announce until clients could actually reach the onion.
-            while !node.service().is_published() {
-                sleep(Duration::from_secs(2)).await;
-            }
             let mut failures = 0u32;
             let mut routes: Vec<ElderRoute> = config
                 .elders
@@ -209,6 +205,13 @@ impl Node {
                 .map(|_| ElderRoute::default())
                 .collect();
             loop {
+                // Nothing to announce until clients could actually reach the onion: at boot,
+                // and after the network was lost until the descriptor is published again (an
+                // announce before that named a service whose descriptor listed dead
+                // introduction points).
+                while !node.service().is_published() {
+                    sleep(Duration::from_secs(2)).await;
+                }
                 let mut any_ok = false;
                 for (elder, route) in config.elders.iter().zip(routes.iter_mut()) {
                     let name = onion_address(elder);
