@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::bootstrap_data::{AUTHORITIES, FALLBACKS};
-use crate::circuit::{connect_link, Circuit, Core, RelayInfo, Shared};
+use crate::circuit::{connect_link, connect_link_by, Circuit, Core, RelayInfo, Shared};
 use crate::crypto::rand_u32;
 use crate::dir::{AuthCert, ConsensusMeta, Inflater};
 use crate::netdir::DirTurn;
@@ -18,7 +18,8 @@ use crate::{Error, Result};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// The longest one guard search may block the event loop connecting (two whole connect
-/// timeouts). It tried the guard in use and then eight candidates at 8 s each, 72 s.
+/// timeouts), the TLS and link handshakes included. It tried the guard in use and then eight
+/// candidates at 8 s each, 72 s, and each handshake could add 20 s more to that.
 const GUARD_SEARCH_BUDGET: Duration = Duration::from_secs(16);
 /// After a guard search that reached no guard, how long further calls fail at once rather
 /// than block the loop again: three introduction points, the spare and the uploads each
@@ -229,7 +230,7 @@ impl Tor {
     }
 
     /// [`Tor::ensure_guard`] with its bounds: `budget` for the whole search, `per_guard` for
-    /// one TCP connect. Connecting blocks the event loop, so the search stops once its budget
+    /// one candidate, handshakes included (see [`connect_link_by`]). Connecting blocks the event loop, so the search stops once its budget
     /// is spent; a search that reached no guard is not repeated for [`GUARD_SEARCH_PAUSE`],
     /// and calls meanwhile fail at once. The guard in use stays the guard: it is tried first,
     /// and it is replaced only by a candidate that answers when it does not. A search in which
@@ -266,7 +267,7 @@ impl Tor {
                 break;
             };
             tried += 1;
-            match connect_link(&self.core, info.addr, limit) {
+            match connect_link_by(&self.core, info.addr, limit, Instant::now() + limit) {
                 Ok(link) => {
                     self.note_link(link);
                     log::info!("guard link up: {}", info.addr);

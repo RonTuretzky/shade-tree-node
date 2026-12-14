@@ -167,6 +167,9 @@ impl Outbox {
 struct Sock {
     stream: Rc<TcpStream>,
     outbox: Rc<RefCell<Outbox>>,
+    /// While the link is being set up: when the whole setup must be done. A read does not
+    /// wait past it (see [`Link::connect_by`]).
+    setup_deadline: Rc<std::cell::Cell<Option<Instant>>>,
 }
 
 impl embedded_io::ErrorType for Sock {
@@ -179,7 +182,9 @@ impl embedded_io::Read for Sock {
         loop {
             match (&*self.stream).read(buf) {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if start.elapsed() > IO_TIMEOUT {
+                    let now = Instant::now();
+                    let past_setup = self.setup_deadline.get().is_some_and(|d| now >= d);
+                    if now.duration_since(start) > IO_TIMEOUT || past_setup {
                         return Err(std::io::ErrorKind::TimedOut.into());
                     }
                     // The relay may be waiting for our bytes before it sends the rest.
@@ -316,6 +321,8 @@ pub struct Link {
     _write_buf: Box<[u8]>,
     stream: Rc<TcpStream>,
     outbox: Rc<RefCell<Outbox>>,
+    /// Shared with the socket under the TLS layer (see [`Sock`]).
+    setup_deadline: Rc<std::cell::Cell<Option<Instant>>>,
     parser: CellParser,
     /// The TLS layer still holds decrypted bytes we have not taken.
     buffered: bool,
@@ -334,8 +341,20 @@ pub struct Link {
 
 impl Link {
     /// Connect, run the TLS handshake and the link handshake. Blocks for up to `timeout`
-    /// on the TCP connect and a few seconds on the handshakes.
+    /// on the TCP connect and up to 20 s on each handshake (see [`Link::connect_by`]).
     pub fn connect(peer: SocketAddrV4, timeout: Duration) -> Result<Self> {
+        Self::connect_by(peer, timeout, Instant::now() + timeout + 2 * IO_TIMEOUT)
+    }
+
+    /// [`Link::connect`] that is done, one way or the other, by `deadline`: the TCP connect
+    /// waits up to `timeout` or until then, and the TLS and link handshakes stop waiting at
+    /// it too. A relay that accepts the connection and then says nothing used to hold the
+    /// loop for 20 s in each handshake whatever the caller's bound.
+    pub fn connect_by(peer: SocketAddrV4, timeout: Duration, deadline: Instant) -> Result<Self> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Error::Timeout("link setup"));
+        }
         // 16.6 KB and 4.2 KB, allocated fallibly and before connecting: a link that cannot
         // have them is a failed attempt, which every caller already retries, not a restart,
         // and no relay sees a connection that was never going to be used.
@@ -346,8 +365,9 @@ impl Link {
         write_buf.resize(TLS_WRITE_BUF, 0);
         let write_buf = write_buf.into_boxed_slice();
         let outbox = Rc::new(RefCell::new(Outbox::new()?));
-        let stream = TcpStream::connect_timeout(&SocketAddr::V4(peer), timeout)?;
+        let stream = TcpStream::connect_timeout(&SocketAddr::V4(peer), timeout.min(left))?;
         let mut link = Self::assemble(peer, stream, read_buf, write_buf, outbox)?;
+        link.setup_deadline.set(Some(deadline));
         let config = TlsConfig::new();
         link.tls
             .open(TlsContext::new(
@@ -359,6 +379,7 @@ impl Link {
                 Error::Tls
             })?;
         link.handshake()?;
+        link.setup_deadline.set(None);
         Ok(link)
     }
 
@@ -382,9 +403,11 @@ impl Link {
                 core::slice::from_raw_parts_mut(write_buf.as_mut_ptr(), write_buf.len()),
             )
         };
+        let setup_deadline = Rc::new(std::cell::Cell::new(None));
         let sock = Sock {
             stream: stream.clone(),
             outbox: outbox.clone(),
+            setup_deadline: setup_deadline.clone(),
         };
         let tls: TlsConnection<'static, Sock, Aes128GcmSha256> =
             TlsConnection::new(sock, read_ref, write_ref);
@@ -394,6 +417,7 @@ impl Link {
             _write_buf: write_buf,
             stream,
             outbox,
+            setup_deadline,
             parser: CellParser::new(),
             buffered: false,
             dirty: false,
@@ -411,7 +435,8 @@ impl Link {
         self.write_all(&[0, 0, cmd::VERSIONS, 0, 4, 0, 4, 0, 5])?;
         self.flush_record()?;
 
-        let deadline = Instant::now() + IO_TIMEOUT;
+        let own = Instant::now() + IO_TIMEOUT;
+        let deadline = self.setup_deadline.get().map_or(own, |d| d.min(own));
         let mut version = 0u16;
         loop {
             if Instant::now() > deadline {
@@ -619,8 +644,35 @@ mod tests {
         let sock = Sock {
             stream: Rc::new(near),
             outbox: Rc::new(RefCell::new(Outbox::new().unwrap())),
+            setup_deadline: Rc::new(std::cell::Cell::new(None)),
         };
         (sock, far)
+    }
+
+    #[test]
+    fn a_relay_that_accepts_and_says_nothing_cannot_hold_the_setup_past_its_deadline() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let std::net::SocketAddr::V4(peer) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        // The far end accepts and keeps the connection open without a byte.
+        let held = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(3));
+            drop(conn);
+        });
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(400);
+        let result = Link::connect_by(peer, Duration::from_secs(8), deadline);
+        let took = started.elapsed();
+        assert!(result.is_err());
+        // Without the deadline the TLS open waits out `IO_TIMEOUT` (20 s).
+        assert!(took < Duration::from_millis(1500), "setup took {took:?}");
+        held.join().unwrap();
+
+        // A deadline already past refuses before connecting at all.
+        let result = Link::connect_by(peer, Duration::from_secs(8), Instant::now());
+        assert!(matches!(result, Err(Error::Timeout(_))));
     }
 
     /// Records of distinct content, so a lost, repeated or reordered byte shows.

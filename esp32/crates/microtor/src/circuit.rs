@@ -1315,6 +1315,24 @@ pub fn connect_link(core: &Shared, addr: SocketAddrV4, connect_timeout: Duration
     Ok(core.borrow_mut().add_link(link))
 }
 
+/// [`connect_link`] that blocks the loop until `deadline` at the latest, handshakes included
+/// (see [`Link::connect_by`]).
+pub fn connect_link_by(
+    core: &Shared,
+    addr: SocketAddrV4,
+    connect_timeout: Duration,
+    deadline: Instant,
+) -> Result<usize> {
+    let started = Instant::now();
+    let link = Link::connect_by(addr, connect_timeout, deadline)?;
+    log::debug!(
+        "link to {addr} up in {:?} (v{})",
+        started.elapsed(),
+        link.link_version
+    );
+    Ok(core.borrow_mut().add_link(link))
+}
+
 /// One turn of the event loop: cells in, every task polled once, cells out. Sleeps briefly
 /// when nothing moved. Returns the number of live tasks.
 pub fn turn(core: &Shared, exec: &mut crate::rt::Executor) -> usize {

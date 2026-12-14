@@ -191,7 +191,8 @@ benchmarks of the verifier.
   is. The guard in use is tried first, and another
   takes its place only if one answers while it does not: a search in which no guard answers
   (the access point back before the network behind it) keeps it. A search blocks the loop
-  for 16 s at most, and one that found no guard is not repeated for 10 s. A network that goes
+  for 16 s at most, the TLS and link handshakes included (a relay that accepts and then says
+  nothing no longer holds each handshake for its own 20 s), and one that found no guard is not repeated for 10 s. A network that goes
   away behind a station that stays associated is another matter, and TCP takes minutes to
   notice that: a CREATE2 that the guard does not answer while nothing at all arrives on its
   link drops that link. (From pull request #1 on the fork, which measured on a board: Wi-Fi
