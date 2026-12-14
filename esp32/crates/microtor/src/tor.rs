@@ -33,6 +33,10 @@ const BUILD_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest one bootstrap may block the event loop connecting to directory mirrors,
 /// handshakes included. It made up to 16 attempts at 8 s each, 128 s and more.
 const BOOTSTRAP_BUDGET: Duration = Duration::from_secs(16);
+/// The most attempts one bootstrap makes, four of them to authorities (see [`mirror_addr`]),
+/// however fast they fail: refusals that take milliseconds would otherwise make thousands
+/// within the budget, each taking and giving back a link's buffers.
+const BOOTSTRAP_ATTEMPTS: usize = 16;
 /// How many refreshes in a row must fail to get a circuit through a guard whose link is up
 /// before one goes through a directory mirror instead. A guard that rotated its onion key
 /// fails every time; one that refused once (overloaded, say) does not, and is not worth a
@@ -216,7 +220,10 @@ impl Tor {
         connect: &mut dyn FnMut(SocketAddrV4, Duration, Instant) -> Result<usize>,
     ) -> Result<usize> {
         let deadline = Instant::now() + budget;
-        while let Some(limit) = connect_limit(deadline, Instant::now(), per_mirror) {
+        for _ in 0..BOOTSTRAP_ATTEMPTS {
+            let Some(limit) = connect_limit(deadline, Instant::now(), per_mirror) else {
+                break;
+            };
             let addr = {
                 let mut inner = self.inner.borrow_mut();
                 let attempt = inner.mirror_attempts;
@@ -230,6 +237,10 @@ impl Tor {
                     return Ok(link);
                 }
                 Err(e) if e == crate::util::OUT_OF_MEMORY => return Err(e),
+                Err(e) if no_network(&e) => {
+                    log::info!("no directory mirror tried further: {e}");
+                    return Err(e);
+                }
                 Err(e) => log::debug!("directory mirror {addr}: {e}"),
             }
         }
@@ -357,6 +368,7 @@ impl Tor {
             match try_one(info, per_guard / 2) {
                 Some(Ok(link)) => reached = Some((link, info.clone())),
                 Some(Err(e)) if e == crate::util::OUT_OF_MEMORY => return Err(self.no_memory(e)),
+                Some(Err(e)) if no_network(&e) => return Err(self.no_network_here(e)),
                 Some(Err(e)) => log::info!("guard in use {} unreachable: {e}", info.addr),
                 None => {}
             }
@@ -375,6 +387,7 @@ impl Tor {
                         break;
                     }
                     Err(e) if e == crate::util::OUT_OF_MEMORY => return Err(self.no_memory(e)),
+                    Err(e) if no_network(&e) => return Err(self.no_network_here(e)),
                     Err(e) => {
                         log::info!("guard {} unreachable: {e}", info.addr);
                         self.inner.borrow_mut().guard_cursor = (at + 1) % count;
@@ -407,6 +420,18 @@ impl Tor {
         );
         self.inner.borrow_mut().guard_search_after = Some(Instant::now() + GUARD_SEARCH_PAUSE);
         Err(NO_GUARD)
+    }
+
+    /// This station has no network (see [`no_network`]), not a guard that does not answer:
+    /// the search stops, the cursor stays where it is, and the search is put off as after
+    /// one that reached no guard.
+    fn no_network_here(&self, e: Error) -> Error {
+        log::info!(
+            "guard search stopped: {e}; not trying again for {} s",
+            GUARD_SEARCH_PAUSE.as_secs()
+        );
+        self.inner.borrow_mut().guard_search_after = Some(Instant::now() + GUARD_SEARCH_PAUSE);
+        e
     }
 
     /// Short of memory for a link, not a guard that does not answer: trying the other
@@ -726,6 +751,17 @@ impl Tor {
         }
         netdir.pick(&all)
     }
+}
+
+/// Whether a connect failed because this station has no network now (no address, no route),
+/// rather than because the relay is down: the next relay would fail the same way at once. A
+/// station that has just lost its address fails every connect within a millisecond.
+fn no_network(e: &Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        e,
+        Error::Io(HostUnreachable | NetworkUnreachable | NetworkDown | AddrNotAvailable)
+    )
 }
 
 /// How long tunnels must have carried no bulk traffic for a refresh to open a mirror link
@@ -1133,6 +1169,71 @@ mod tests {
                 .add_link(crate::link::loopback_test_link()))
         });
         assert_eq!(tor.inner.borrow().guard_refresh_failures, 0);
+    }
+
+    /// A bootstrap makes at most [`BOOTSTRAP_ATTEMPTS`] attempts however fast they fail, and
+    /// stops at the first that says the station has no network, or no memory for a link.
+    #[test]
+    fn a_bootstrap_makes_a_bounded_number_of_attempts() {
+        let tor = tor_with_guards(Vec::new());
+        let attempts = std::cell::Cell::new(0);
+        let failing = |kind: std::io::ErrorKind| {
+            attempts.set(0);
+            let started = Instant::now();
+            let result = tor.bootstrap_link_by(BUDGET, PER, &mut |_, _, _| {
+                attempts.set(attempts.get() + 1);
+                Err(Error::Io(kind))
+            });
+            assert!(result.is_err());
+            assert!(started.elapsed() < PER, "instant failures, no waiting");
+            attempts.get()
+        };
+        assert_eq!(
+            failing(std::io::ErrorKind::ConnectionRefused),
+            BOOTSTRAP_ATTEMPTS
+        );
+        assert_eq!(failing(std::io::ErrorKind::NetworkUnreachable), 1);
+        assert_eq!(failing(std::io::ErrorKind::HostUnreachable), 1);
+
+        let mut tries = 0;
+        let oom = tor.bootstrap_link_by(BUDGET, PER, &mut |_, _, _| {
+            tries += 1;
+            Err(crate::util::OUT_OF_MEMORY)
+        });
+        assert_eq!((oom.err(), tries), (Some(crate::util::OUT_OF_MEMORY), 1));
+    }
+
+    /// A guard search tries each candidate once at most, and stops at the first failure that
+    /// says the station has no network, leaving its cursor where it was.
+    #[test]
+    fn a_guard_search_is_bounded_by_its_candidates_and_stops_without_a_network() {
+        let tor = tor_with_guards(vec![local(9), local(1), local(2), local(3)]);
+        use_guard(&tor, local(9));
+        let mut tried = Vec::new();
+        let refused = tor.ensure_guard_by(BUDGET, PER, &mut |addr, _, _| {
+            tried.push(addr.port() as u8);
+            Err(Error::Io(std::io::ErrorKind::ConnectionRefused))
+        });
+        assert_eq!(refused.err(), Some(NO_GUARD));
+        assert_eq!(tried, [9, 1, 2, 3]);
+
+        // With a guard in use and without one: the first no-network failure ends it.
+        for in_use in [true, false] {
+            let tor = tor_with_guards(vec![local(9), local(1), local(2), local(3)]);
+            if in_use {
+                use_guard(&tor, local(9));
+            }
+            tor.inner.borrow_mut().guard_cursor = 1;
+            let mut tried = 0;
+            let unreachable = tor.ensure_guard_by(BUDGET, PER, &mut |_, _, _| {
+                tried += 1;
+                Err(Error::Io(std::io::ErrorKind::NetworkUnreachable))
+            });
+            assert!(unreachable.is_err());
+            assert_eq!(tried, 1);
+            assert_eq!(tor.inner.borrow().guard_cursor, 1);
+            assert!(tor.inner.borrow().guard_search_after.is_some());
+        }
     }
 
     /// From hudsonhrh's 0414fa2: a bootstrap refresh's mirror link is closed when the refresh
