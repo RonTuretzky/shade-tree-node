@@ -851,25 +851,27 @@ impl OnionService {
     async fn intro_task(self, slot: usize) {
         let mut attempt = 0u32;
         loop {
-            match self.intro_once(slot).await {
-                Ok(()) => attempt = 0,
-                Err(e) => {
-                    log::info!("introduction point {slot}: {e}");
-                    attempt += 1;
-                }
-            }
-            {
+            let e = match self.intro_once(slot).await {
+                Ok(never) => match never {},
+                Err(e) => e,
+            };
+            log::info!("introduction point {slot}: {e}");
+            let held = {
                 let mut s = self.state.borrow_mut();
                 s.intro_relays[slot] = None;
-                if s.intros[slot].take().is_some() {
+                let lost = s.intros[slot].take();
+                if lost.is_some() {
                     s.dirty = true;
                 }
-            }
-            sleep(backoff(attempt.min(5))).await;
+                lost.map(|intro| intro.age())
+            };
+            attempt = next_intro_attempt(attempt, held);
+            sleep(backoff(attempt)).await;
         }
     }
 
-    async fn intro_once(&self, slot: usize) -> Result<()> {
+    /// Runs until the introduction point is lost, which is the only way it ends.
+    async fn intro_once(&self, slot: usize) -> Result<core::convert::Infallible> {
         // Avoid relays other slots already use or are building to.
         let used: Vec<RelayInfo> = self
             .state
@@ -1501,9 +1503,30 @@ async fn connect_via(
 }
 
 impl IntroSlot {
-    #[allow(dead_code)]
     fn age(&self) -> Duration {
         self.established.elapsed()
+    }
+}
+
+/// The longest wait before an introduction point is built again: `backoff(5)`, 64 s.
+const INTRO_BACKOFF_MAX: u32 = 5;
+
+/// How long an introduction point must have been up for its loss to start the backoff
+/// afresh: as long as the longest wait, so a relay that keeps accepting and then dropping
+/// the circuit never has it rebuilt more often than a fully backed-off slot would.
+const INTRO_HEALTHY: Duration = Duration::from_secs(2 << INTRO_BACKOFF_MAX);
+
+/// The backoff step after an introduction point is lost or fails to come up. `held`: how long
+/// it had been established, `None` if it never was. One that held for [`INTRO_HEALTHY`]
+/// counts as the first failure since boot; anything shorter as one more in a row. The reset
+/// used to be on an `Ok` that the introduction loop never returns, so after five losses a
+/// slot waited 64 s before every rebuild for the rest of the node's life, every recovery
+/// from a lost network included.
+fn next_intro_attempt(attempt: u32, held: Option<Duration>) -> u32 {
+    if held.is_some_and(|h| h >= INTRO_HEALTHY) {
+        1
+    } else {
+        attempt.saturating_add(1).min(INTRO_BACKOFF_MAX)
     }
 }
 
@@ -2133,6 +2156,39 @@ mod tests {
         // Memory granted: the slot follows.
         let got = run(async { room_then_heavy(async { Ok(()) }).await.map(drop) });
         assert_eq!(got, Ok(()));
+    }
+
+    /// Introduction points that fail to come up, or come up and drop at once, back off to
+    /// 64 s; one that held for 64 s starts the backoff afresh, so a node that lost its
+    /// network rebuilds after 4 s however many losses came before.
+    #[test]
+    fn the_intro_backoff_resets_after_a_healthy_introduction_point() {
+        assert_eq!(INTRO_HEALTHY, backoff(INTRO_BACKOFF_MAX));
+        let mut attempt = 0;
+        let mut waits = Vec::new();
+        for held in [
+            None,
+            Some(Duration::ZERO),
+            None,
+            Some(Duration::from_secs(1)),
+            None,
+            None,
+        ] {
+            attempt = next_intro_attempt(attempt, held);
+            waits.push(backoff(attempt).as_secs());
+        }
+        assert_eq!(waits, [4, 8, 16, 32, 64, 64]);
+        // Just short of healthy: still backing off.
+        let short = next_intro_attempt(attempt, Some(INTRO_HEALTHY - Duration::from_millis(1)));
+        assert_eq!(backoff(short), Duration::from_secs(64));
+        // Held for an hour, then lost with the network: the first wait again.
+        let healthy = next_intro_attempt(attempt, Some(Duration::from_secs(3600)));
+        assert_eq!(backoff(healthy), Duration::from_secs(4));
+        // And a relay that accepts and drops after that backs off from there.
+        assert_eq!(
+            backoff(next_intro_attempt(healthy, Some(Duration::ZERO))),
+            Duration::from_secs(8)
+        );
     }
 
     /// A joined rendezvous circuit closed underneath its wait for streams ends that wait on
