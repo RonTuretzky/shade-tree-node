@@ -237,10 +237,11 @@ impl Tor {
         if self.lane.is_bound() {
             let link_addr = self.core.borrow().link(link).and_then(|l| l.lane_addr);
             if let Some(why) = self.lane_lost(link_addr) {
-                log::warn!("guard link dropped: {why}");
-                self.core
-                    .borrow_mut()
-                    .drop_link(link, Error::Unavailable("lane down"));
+                // The network under every link of this lane is gone, as when a station
+                // loses its Wi-Fi: the same reset, so the service counts as unpublished until
+                // a descriptor built on the new link has landed.
+                log::warn!("lane lost, every link dropped: {why}");
+                self.reset_transport();
                 return None;
             }
         }
@@ -713,6 +714,37 @@ mod tests {
         );
         std::thread::sleep(Duration::from_millis(50));
         assert!(listener.accept().is_err(), "nothing connected");
+    }
+
+    /// A bound lane whose interface comes back with another address (a PPP reconnect) has
+    /// lost every link made from the old one: the transport is reset, once, and the guard
+    /// choice stays.
+    #[test]
+    fn a_lane_with_a_new_address_resets_the_transport() {
+        use crate::link::loopback_test_link;
+        let lane = Lane::bound("cell1", || {
+            Ok(crate::net::Via {
+                ifname: "lo0".into(),
+                addr: Ipv4Addr::new(10, 0, 0, 2),
+                dns: Vec::new(),
+            })
+        });
+        let tor = Tor::with_lane(Box::<crate::netdir::MemScratch>::default(), [1; 32], lane);
+        // A link made before the lane had this address (the test link records none).
+        let link = tor.core.borrow_mut().add_link(loopback_test_link());
+        let in_use = relay_at(9, closed_port());
+        tor.inner.borrow_mut().guard = Some(Guard {
+            link,
+            info: in_use.clone(),
+        });
+        assert_eq!(tor.transport_resets(), 0);
+        assert!(tor.guard_alive().is_none());
+        assert!(!tor.core.borrow().link_alive(link));
+        assert_eq!(tor.transport_resets(), 1);
+        assert_eq!(tor.guard(), Some(in_use));
+        // The dead link is not a second loss.
+        assert!(tor.guard_alive().is_none());
+        assert_eq!(tor.transport_resets(), 1);
     }
 
     /// When no candidate answers, the guard in use stays the guard; the next search is put
