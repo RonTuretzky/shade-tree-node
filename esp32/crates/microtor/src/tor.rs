@@ -229,6 +229,42 @@ impl Tor {
         }
     }
 
+    /// Take the guard in use's details from the consensus: a relay that moved or rotated its
+    /// onion key is reached at its new address and with its new key, rather than with what
+    /// was known when it was chosen. A guard the consensus no longer lists (among the guard
+    /// candidates, or the sampled pool) is kept while its link works, and given up once its
+    /// link is down, so the next search chooses among the listed candidates.
+    fn sync_guard(&self) {
+        let Ok(netdir) = self.netdir() else { return };
+        let mut inner = self.inner.borrow_mut();
+        let Some(guard) = inner.guard.as_mut() else {
+            return;
+        };
+        let id = guard.info.rsa_id;
+        let listed = netdir
+            .guards
+            .iter()
+            .chain(netdir.pool.iter().map(|r| &r.info))
+            .find(|g| g.rsa_id == id);
+        match listed {
+            Some(info) if *info != guard.info => {
+                let changed = |yes: bool| if yes { "changed" } else { "same" };
+                log::info!(
+                    "guard in use updated from the consensus: address {}, keys {}",
+                    changed(info.addr != guard.info.addr),
+                    changed(info.ntor_key != guard.info.ntor_key || info.ed_id != guard.info.ed_id)
+                );
+                guard.info = info.clone();
+            }
+            Some(_) => {}
+            None if self.core.borrow().link_alive(guard.link) => {}
+            None => {
+                log::info!("the guard in use is no longer listed; choosing another");
+                inner.guard = None;
+            }
+        }
+    }
+
     /// Make sure there is a live link to a guard; connects if needed (see
     /// [`Tor::ensure_guard_within`]).
     fn ensure_guard(&self) -> Result<(usize, RelayInfo)> {
@@ -280,6 +316,7 @@ impl Tor {
             return Err(NO_GUARD);
         }
         let netdir = self.netdir()?;
+        self.sync_guard();
         let previous = self.guard();
         let others = || {
             netdir
@@ -383,10 +420,24 @@ impl Tor {
         turn: &mut DirTurn,
     ) -> Result<()> {
         let mirror;
-        let circ = match self.guard_alive() {
-            Some((link, guard)) => {
+        // Through the guard if it builds; otherwise through a directory mirror. A guard whose
+        // link is up but which refuses the CREATE2 (a rotated onion key, say) would otherwise
+        // fail every refresh, and the refresh is what brings its new key.
+        let through_guard = match self.guard_alive() {
+            Some((link, guard)) => match Circuit::create(&self.core, link, &guard).await {
+                Ok(circ) => Some(circ),
+                Err(e) if e == crate::util::OUT_OF_MEMORY => return Err(e),
+                Err(e) => {
+                    log::info!("refresh: no circuit through the guard ({e}); using a mirror");
+                    None
+                }
+            },
+            None => None,
+        };
+        let circ = match through_guard {
+            Some(circ) => {
                 mirror = None;
-                Circuit::create(&self.core, link, &guard).await?
+                circ
             }
             None => {
                 let link = self.bootstrap_link()?;
@@ -457,6 +508,8 @@ impl Tor {
             .iter()
             .map(|q| (q.target, q.relays().cloned().collect()))
             .collect();
+        drop(inner);
+        self.sync_guard();
         Ok(())
     }
 
@@ -651,8 +704,9 @@ mod tests {
     /// off (a call meanwhile fails without connecting), until the transport is reset.
     #[test]
     fn a_search_that_reaches_no_guard_keeps_the_guard_in_use() {
-        let tor = tor_with_guards((1..=4).map(|n| relay_at(n, closed_port())).collect());
         let in_use = relay_at(9, closed_port());
+        let listed = (1..=4).map(|n| relay_at(n, closed_port()));
+        let tor = tor_with_guards(listed.chain([in_use.clone()]).collect());
         tor.inner.borrow_mut().guard = Some(Guard {
             link: usize::MAX,
             info: in_use.clone(),
@@ -685,8 +739,9 @@ mod tests {
         assert_eq!(connect_limit(now, now + second, 8 * second), None);
 
         // A search whose budget is spent tries no candidate, and keeps the guard in use.
-        let tor = tor_with_guards((1..=8).map(|n| relay_at(n, closed_port())).collect());
         let in_use = relay_at(9, closed_port());
+        let listed = (1..=8).map(|n| relay_at(n, closed_port()));
+        let tor = tor_with_guards(listed.chain([in_use.clone()]).collect());
         tor.inner.borrow_mut().guard = Some(Guard {
             link: usize::MAX,
             info: in_use.clone(),
@@ -803,6 +858,59 @@ mod tests {
         tor.inner.borrow_mut().guard_cursor = 1;
         tor.reset_transport();
         assert_eq!(tor.inner.borrow().guard_cursor, 0);
+    }
+
+    /// Replace the consensus's guard candidates, as a refresh would.
+    fn list_guards(tor: &Tor, guards: Vec<RelayInfo>) {
+        let mut inner = tor.inner.borrow_mut();
+        let netdir = inner.netdir.as_mut().unwrap();
+        Rc::get_mut(netdir).unwrap().guards = guards;
+    }
+
+    /// A guard in use that the consensus now lists at another address is reached there; the
+    /// old address is not tried.
+    #[test]
+    fn a_guard_that_moved_is_reached_at_its_new_address() {
+        let moved = relay_at(9, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 19));
+        let tor = tor_with_guards(vec![moved.clone(), local(1)]);
+        use_guard(&tor, local(9));
+        let (reached, tried) = search(&tor, &[]);
+        assert_eq!((reached, tried.as_slice()), (Some(9), &[19][..]));
+        assert_eq!(tor.guard(), Some(moved));
+    }
+
+    /// A guard in use whose link is up takes its new onion key from each refreshed
+    /// consensus, without its link being touched.
+    #[test]
+    fn a_guard_that_rotated_its_key_is_used_with_the_new_one() {
+        let tor = tor_with_guards(vec![local(9), local(1)]);
+        let (reached, _) = search(&tor, &[]);
+        assert_eq!(reached, Some(9));
+        let (link, _) = tor.guard_alive().unwrap();
+        let rotated = RelayInfo {
+            ntor_key: [7; 32],
+            ..local(9)
+        };
+        list_guards(&tor, vec![rotated.clone(), local(1)]);
+        tor.sync_guard();
+        assert_eq!(tor.guard_alive(), Some((link, rotated)));
+    }
+
+    /// A guard the consensus no longer lists is kept while its link works, and given up once
+    /// the link is down: the next search does not try it.
+    #[test]
+    fn a_delisted_guard_is_kept_while_its_link_works_and_no_longer() {
+        let tor = tor_with_guards(vec![local(9), local(1), local(2)]);
+        let (reached, _) = search(&tor, &[]);
+        assert_eq!(reached, Some(9));
+        list_guards(&tor, vec![local(1), local(2)]);
+        tor.sync_guard();
+        assert_eq!(tor.guard().map(|g| g.rsa_id[0]), Some(9));
+        assert!(tor.guard_alive().is_some());
+
+        lose_guard_link(&tor);
+        let (reached, tried) = search(&tor, &[1]);
+        assert_eq!((reached, tried.as_slice()), (Some(2), &[1, 2][..]));
     }
 
     /// From hudsonhrh's 0414fa2: a bootstrap refresh's mirror link is closed when the refresh

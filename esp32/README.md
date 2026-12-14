@@ -193,7 +193,11 @@ benchmarks of the verifier.
   search in which no guard answers (the access point back before the network behind it) keeps
   it. The other candidates are tried from where the last search stopped, so silent ones at the
   head of the list cannot use up every search; that goes back to the head when a guard is
-  reached, with a new consensus and when the transport is reset. A search blocks the loop
+  reached, with a new consensus and when the transport is reset. The guard in use takes its address and
+  keys from each new consensus (a relay that moved or rotated its onion key is still reached),
+  and one the consensus no longer lists is given up once its link is down. A refresh whose
+  circuit through the guard fails goes through a directory mirror instead, so a guard that
+  refuses CREATE2 cannot keep the node from the consensus that would fix it. A search blocks the loop
   for 16 s at most, the TLS and link handshakes included (a relay that accepts and then says
   nothing no longer holds each handshake for its own 20 s), and one that found no guard is not repeated for 10 s. A network that goes
   away behind a station that stays associated is another matter, and TCP takes minutes to
