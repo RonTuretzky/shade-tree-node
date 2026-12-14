@@ -23,10 +23,10 @@ use crate::rt::note_progress;
 use crate::{Error, Result};
 
 /// The largest TLS record a relay may send, plus header and tag.
-const TLS_READ_BUF: usize = 16_640;
+pub(crate) const TLS_READ_BUF: usize = 16_640;
 /// One outgoing record, 4,176 bytes. The buffer also holds the record's header and tag, so
 /// a record carries a little under eight cells (7.87).
-const TLS_WRITE_BUF: usize = 8 * CELL_LEN + 64;
+pub(crate) const TLS_WRITE_BUF: usize = 8 * CELL_LEN + 64;
 /// Variable-length cells after the handshake are padding; nothing legitimate is larger.
 const MAX_VAR_CELL: usize = 8 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(20);

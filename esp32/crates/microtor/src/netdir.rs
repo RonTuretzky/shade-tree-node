@@ -453,7 +453,7 @@ fn md_path_into<'a>(path: &mut String, digests: impl Iterator<Item = &'a [u8; 32
 /// the request path (4 KB for a microdescriptor batch), the parser's line and the response
 /// head. Every one of those is allocated fallibly; this check keeps a document from starting
 /// when they would fail, and leaves the rest of the node its margin.
-const DOCUMENT_FREE: usize = 24 * 1024;
+pub(crate) const DOCUMENT_FREE: usize = 24 * 1024;
 const DOCUMENT_BLOCK: usize = 12 * 1024;
 /// How long a document waits for that memory before the refresh gives up and is retried
 /// later. Busy tunnels give memory back within a second or two as their buffers drain.

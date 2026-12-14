@@ -33,6 +33,14 @@ const BUILD_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest one bootstrap may block the event loop connecting to directory mirrors,
 /// handshakes included. It made up to 16 attempts at 8 s each, 128 s and more.
 const BOOTSTRAP_BUDGET: Duration = Duration::from_secs(16);
+/// How many refreshes in a row must fail to get a circuit through a guard whose link is up
+/// before one goes through a directory mirror instead. A guard that rotated its onion key
+/// fails every time; one that refused once (overloaded, say) does not, and is not worth a
+/// second link.
+const GUARD_REFRESH_FAILURES: u32 = 2;
+/// What a directory mirror's link takes: its TLS buffers, its outbox and its cell parser.
+const MIRROR_LINK_BYTES: usize =
+    crate::link::TLS_READ_BUF + 2 * crate::link::TLS_WRITE_BUF + 4 * 1024;
 /// A spare circuit is replaced after this long, used or not.
 const SPARE_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 const SPARE_BUILD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -91,6 +99,9 @@ struct Inner {
     /// each bootstrap goes on from where the last one stopped (see [`mirror_addr`]).
     mirror_attempts: usize,
     mirror_start: usize,
+    /// Refreshes in a row that got no circuit through the guard (see
+    /// [`GUARD_REFRESH_FAILURES`]).
+    guard_refresh_failures: u32,
 }
 
 /// A handle to the client; cheap to clone, single-threaded.
@@ -121,6 +132,7 @@ impl Tor {
                 guard_cursor: 0,
                 mirror_attempts: 0,
                 mirror_start: rand_u32() as usize,
+                guard_refresh_failures: 0,
             })),
         }
     }
@@ -193,17 +205,8 @@ impl Tor {
     }
 
     /// Connect to some directory mirror, for the very first fetch or when the guard cannot
-    /// be used for one. Blocks the loop for [`BOOTSTRAP_BUDGET`] at most.
-    fn bootstrap_link(&self) -> Result<usize> {
-        self.bootstrap_link_by(
-            BOOTSTRAP_BUDGET,
-            CONNECT_TIMEOUT,
-            &mut |addr, limit, deadline| connect_link_by(&self.core, addr, limit, deadline),
-        )
-    }
-
-    /// [`Tor::bootstrap_link`] with its bounds (`budget` in all, `per_mirror` for one,
-    /// handshakes included) and its connector. The mirrors are tried in turn from where the
+    /// be used for one, blocking the loop for `budget` at most ([`BOOTSTRAP_BUDGET`] outside
+    /// tests); `per_mirror` for one, handshakes included. The mirrors are tried in turn from where the
     /// last bootstrap stopped, so a bootstrap that did not get through does not try the same
     /// ones again; every fourth attempt goes to an authority.
     fn bootstrap_link_by(
@@ -389,6 +392,7 @@ impl Tor {
             });
             inner.guard_search_after = None;
             inner.guard_cursor = 0;
+            inner.guard_refresh_failures = 0;
             return Ok((link, info));
         }
         log::info!(
@@ -435,33 +439,46 @@ impl Tor {
         make_queries: &mut dyn FnMut(&ConsensusMeta) -> Vec<RingQuery>,
         turn: &mut DirTurn,
     ) -> Result<()> {
-        let mirror;
-        // Through the guard if it builds; otherwise through a directory mirror. A guard whose
-        // link is up but which refuses the CREATE2 (a rotated onion key, say) would otherwise
-        // fail every refresh, and the refresh is what brings its new key.
-        let through_guard = match self.guard_alive() {
+        self.refresh_with_by(make_queries, turn, &mut |addr, limit, deadline| {
+            connect_link_by(&self.core, addr, limit, deadline)
+        })
+        .await
+    }
+
+    /// [`Tor::refresh_with`] with the connector for a directory mirror's link.
+    async fn refresh_with_by(
+        &self,
+        make_queries: &mut dyn FnMut(&ConsensusMeta) -> Vec<RingQuery>,
+        turn: &mut DirTurn,
+        connect: &mut dyn FnMut(SocketAddrV4, Duration, Instant) -> Result<usize>,
+    ) -> Result<()> {
+        let mut mirror = None;
+        // Through the guard if it builds. A guard whose link is up but which refuses the
+        // CREATE2 every time (a rotated onion key, say) would fail every refresh, and the
+        // refresh is what brings its new key: after a few such failures, and when a second
+        // link is affordable, the refresh goes through a directory mirror (see
+        // [`Tor::mirror_instead`]).
+        let circ = match self.guard_alive() {
             Some((link, guard)) => match Circuit::create(&self.core, link, &guard).await {
-                Ok(circ) => Some(circ),
+                Ok(circ) => {
+                    self.inner.borrow_mut().guard_refresh_failures = 0;
+                    circ
+                }
                 Err(e) if e == crate::util::OUT_OF_MEMORY => return Err(e),
                 Err(e) => {
-                    log::info!("refresh: no circuit through the guard ({e}); using a mirror");
-                    None
+                    let link = self.mirror_instead(e, turn, connect)?;
+                    let id = link.id;
+                    mirror = Some(link);
+                    Circuit::create_fast(&self.core, id).await?
                 }
             },
-            None => None,
-        };
-        let circ = match through_guard {
-            Some(circ) => {
-                mirror = None;
-                circ
-            }
             None => {
-                let link = self.bootstrap_link()?;
+                let id = self.bootstrap_link_by(BOOTSTRAP_BUDGET, CONNECT_TIMEOUT, connect)?;
                 mirror = Some(MirrorLink {
                     core: &self.core,
-                    id: link,
+                    id,
                 });
-                Circuit::create_fast(&self.core, link).await?
+                Circuit::create_fast(&self.core, id).await?
             }
         };
         let result = self.refresh_over(&circ, make_queries, turn).await;
@@ -479,6 +496,54 @@ impl Tor {
             log::info!("consensus refreshed, but no guard link yet: {e}");
         }
         Ok(())
+    }
+
+    /// A refresh got no circuit through a guard whose link is up (`e`): a directory mirror's
+    /// link for it instead, closed when the returned value drops; or `e` when a mirror is not
+    /// warranted or not affordable now. Not on the first such failure in a row (see
+    /// [`GUARD_REFRESH_FAILURES`]), not while any tunnel is open or tunnels carried bulk
+    /// traffic lately, and not without the room for the second link on top of what the
+    /// refresh itself takes, the 43 KB inflater given back first (the refresh then takes the
+    /// small-memory path, as when there was no room for it).
+    fn mirror_instead(
+        &self,
+        e: Error,
+        turn: &mut DirTurn,
+        connect: &mut dyn FnMut(SocketAddrV4, Duration, Instant) -> Result<usize>,
+    ) -> Result<MirrorLink<'_>> {
+        let failures = {
+            let mut inner = self.inner.borrow_mut();
+            inner.guard_refresh_failures = inner.guard_refresh_failures.saturating_add(1);
+            inner.guard_refresh_failures
+        };
+        if failures < GUARD_REFRESH_FAILURES {
+            log::info!("refresh: no circuit through the guard ({e}); {failures} in a row");
+            return Err(e);
+        }
+        if crate::rt::tunnels_open() > 0 || crate::rt::tunnels_bulk_within(MIRROR_QUIET) {
+            log::info!(
+                "refresh: no circuit through the guard ({e}); {failures} in a row, not using a mirror while tunnels are open"
+            );
+            return Err(e);
+        }
+        turn.inflater = None;
+        turn.background = None;
+        let free = crate::rt::free_heap().unwrap_or(usize::MAX);
+        let largest = crate::rt::largest_free().unwrap_or(usize::MAX);
+        if !mirror_affordable(free, largest) {
+            log::info!(
+                "refresh: no circuit through the guard ({e}); {failures} in a row, no room for a mirror ({free} bytes free, largest block {largest})"
+            );
+            return Err(e);
+        }
+        log::info!(
+            "refresh: no circuit through the guard ({e}); {failures} in a row, using a mirror"
+        );
+        let id = self.bootstrap_link_by(BOOTSTRAP_BUDGET, CONNECT_TIMEOUT, connect)?;
+        Ok(MirrorLink {
+            core: &self.core,
+            id,
+        })
     }
 
     async fn refresh_over(
@@ -661,6 +726,18 @@ impl Tor {
         }
         netdir.pick(&all)
     }
+}
+
+/// How long tunnels must have carried no bulk traffic for a refresh to open a mirror link
+/// beside the guard's.
+const MIRROR_QUIET: Duration = Duration::from_secs(10);
+
+/// Whether a directory mirror's link fits beside a refresh: its own memory, and still what a
+/// document and the scratch sector need after it (see [`crate::netdir`]), with a block for
+/// its largest buffer.
+fn mirror_affordable(free: usize, largest: usize) -> bool {
+    let wanted = MIRROR_LINK_BYTES + crate::netdir::DOCUMENT_FREE + crate::netdir::SECTOR;
+    free >= wanted && largest >= crate::link::TLS_READ_BUF
 }
 
 /// The `attempt`th directory mirror to try, the lists starting at `start`: fallback mirrors in
@@ -988,6 +1065,74 @@ mod tests {
                 .add_link(crate::link::loopback_test_link()))
         });
         assert!(tor.core.borrow().link_alive(link.unwrap()));
+    }
+
+    /// A refresh whose circuit through a live guard failed goes through a mirror only when
+    /// that is warranted and affordable: not on the first failure in a row, not with a tunnel
+    /// open, not without room for a second link; and then with the large inflater given
+    /// back, and its link closed when the refresh lets it go.
+    #[test]
+    fn a_refresh_falls_back_to_a_mirror_only_when_warranted_and_affordable() {
+        let tor = tor_with_guards(vec![local(1)]);
+        let _quiet = crate::rt::set_test_bulk(false);
+        let connects = std::cell::Cell::new(0);
+        let mut connect = |_, _, _| {
+            connects.set(connects.get() + 1);
+            Ok(tor
+                .core
+                .borrow_mut()
+                .add_link(crate::link::loopback_test_link()))
+        };
+        let refused = Error::Closed(0);
+        let mut turn = DirTurn::default();
+
+        // The first failure in a row: no mirror.
+        let first = tor.mirror_instead(refused.clone(), &mut turn, &mut connect);
+        assert_eq!(first.err(), Some(refused.clone()));
+        // A tunnel open: no mirror, however many failures.
+        {
+            let _open = crate::rt::set_test_tunnels_open(1);
+            let busy = tor.mirror_instead(refused.clone(), &mut turn, &mut connect);
+            assert_eq!(busy.err(), Some(refused.clone()));
+        }
+        // Short of memory for a second link beside the refresh: no mirror.
+        {
+            // Room for the refresh's document and sector, and the link, less one byte.
+            let refresh = crate::netdir::DOCUMENT_FREE + crate::netdir::SECTOR;
+            let free = refresh + MIRROR_LINK_BYTES - 1;
+            let _gauges = crate::rt::set_test_gauges(free, 40 * 1024);
+            let short = tor.mirror_instead(refused.clone(), &mut turn, &mut connect);
+            assert_eq!(short.err(), Some(refused.clone()));
+        }
+        assert_eq!(connects.get(), 0, "no mirror link was opened");
+
+        // Repeated failures, quiet tunnels, room: a mirror, the inflater given back.
+        turn.inflater = crate::dir::Inflater::try_new().ok();
+        assert!(turn.inflater.is_some());
+        let mirror = tor.mirror_instead(refused.clone(), &mut turn, &mut connect);
+        let mirror = mirror.expect("a mirror link");
+        assert_eq!(connects.get(), 1);
+        assert!(
+            turn.inflater.is_none(),
+            "the refresh takes the small-memory path"
+        );
+        let id = mirror.id;
+        assert!(tor.core.borrow().link_alive(id));
+        drop(mirror);
+        assert!(
+            !tor.core.borrow().link_alive(id),
+            "the mirror link is closed"
+        );
+
+        // A guard reached starts the count again.
+        tor.inner.borrow_mut().guard_search_after = None;
+        let _ = tor.ensure_guard_by(BUDGET, PER, &mut |_, _, _| {
+            Ok(tor
+                .core
+                .borrow_mut()
+                .add_link(crate::link::loopback_test_link()))
+        });
+        assert_eq!(tor.inner.borrow().guard_refresh_failures, 0);
     }
 
     /// From hudsonhrh's 0414fa2: a bootstrap refresh's mirror link is closed when the refresh

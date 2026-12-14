@@ -688,6 +688,36 @@ pub(crate) fn set_test_bulk(bulk: bool) -> impl Drop {
     Restore
 }
 
+/// How many tunnels are open now (relaying or not).
+pub fn tunnels_open() -> usize {
+    #[cfg(test)]
+    if let Some(open) = TEST_OPEN.with(Cell::get) {
+        return open;
+    }
+    OPEN_TUNNELS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .len()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_OPEN: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// For tests: [`tunnels_open`] answers `open` on this thread until the guard drops.
+#[cfg(test)]
+pub(crate) fn set_test_tunnels_open(open: usize) -> impl Drop {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_OPEN.with(|o| o.set(None));
+        }
+    }
+    TEST_OPEN.with(|o| o.set(Some(open)));
+    Restore
+}
+
 static MEMORY_WANTED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
 /// A job could not have the memory it needs right now and is trying again (a proof check
