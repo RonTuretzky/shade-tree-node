@@ -863,18 +863,25 @@ impl OnionService {
                 Err(e) => e,
             };
             log::info!("introduction point {slot}: {e}");
-            let held = {
-                let mut s = self.state.borrow_mut();
-                s.intro_relays[slot] = None;
-                let lost = s.intros[slot].take();
-                if lost.is_some() {
-                    s.dirty = true;
-                }
-                lost.map(|intro| intro.age())
-            };
-            attempt = next_intro_attempt(attempt, held);
+            attempt = self.intro_ended(slot, attempt);
             sleep(backoff(attempt)).await;
         }
+    }
+
+    /// An introduction slot's attempt has ended (`attempt` was its count before): clear the
+    /// slot, mark the set changed if a point was lost, and return the attempt count for the
+    /// backoff before the next try (see [`next_intro_attempt`]).
+    fn intro_ended(&self, slot: usize, attempt: u32) -> u32 {
+        let held = {
+            let mut s = self.state.borrow_mut();
+            s.intro_relays[slot] = None;
+            let lost = s.intros[slot].take();
+            if lost.is_some() {
+                s.dirty = true;
+            }
+            lost.map(|intro| intro.age())
+        };
+        next_intro_attempt(attempt, held)
     }
 
     /// Runs until the introduction point is lost, which is the only way it ends.
@@ -2214,6 +2221,32 @@ mod tests {
     /// transport or on its own).
     fn intro_lost(svc: &OnionService, slot: usize) {
         svc.state.borrow_mut().intros[slot] = None;
+    }
+
+    /// What the introduction task does when an attempt ends: a point that held for
+    /// [`INTRO_HEALTHY`] starts the backoff afresh, one that held less or never came up
+    /// adds to it; a lost point clears its slot and marks the set changed.
+    #[test]
+    fn an_ended_introduction_attempt_clears_its_slot_and_sets_the_backoff() {
+        let svc = service();
+        svc.state.borrow_mut().dirty = false;
+        // Never came up.
+        assert_eq!(svc.intro_ended(0, 3), 4);
+        assert!(!svc.state.borrow().dirty);
+        // Came up and dropped at once.
+        intro_up(&svc, 0, 1);
+        assert_eq!(svc.intro_ended(0, 4), 5);
+        assert!(svc.state.borrow().intros[0].is_none());
+        assert!(svc.state.borrow().dirty);
+        // Held long enough.
+        intro_up(&svc, 1, 2);
+        svc.state.borrow_mut().intros[1]
+            .as_mut()
+            .unwrap()
+            .established = Instant::now() - INTRO_HEALTHY;
+        assert_eq!(svc.intro_ended(1, INTRO_BACKOFF_MAX), 1);
+        assert!(svc.state.borrow().intros[1].is_none());
+        assert!(svc.state.borrow().intro_relays[1].is_none());
     }
 
     /// The network goes: every introduction point is lost, and the service is off the air
