@@ -191,8 +191,8 @@ benchmarks of the verifier.
   published: no announce goes to an Elder, and `NODE state=published` is printed again when it
   is. (The service counts as published while at least one introduction point named in the
   last descriptor that landed is up, so the same holds when the points go without the
-  network going: a failed guard link, say.) The guard in use is tried first, for half a
-  candidate's time, and another takes its place only if one answers while it does not: a
+  network going: a failed guard link, say.) The guard in use is tried first, with as long as
+  any candidate gets until it has failed a search and half that afterwards, and another takes its place only if one answers while it does not: a
   search in which no guard answers (the access point back before the network behind it) keeps
   it. The other candidates are tried from where the last search stopped, so silent ones at the
   head of the list cannot use up every search; that goes back to the head when a guard is

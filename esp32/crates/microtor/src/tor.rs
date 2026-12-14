@@ -99,6 +99,9 @@ struct Inner {
     /// Where the next guard search starts among the candidates other than the guard in use
     /// (see [`Tor::ensure_guard_within`]).
     guard_cursor: usize,
+    /// The guard in use has failed a search since it was last reached or the transport was
+    /// reset: it gets half a candidate's time from then on (see [`Tor::ensure_guard_by`]).
+    guard_in_use_failed: bool,
     /// Directory mirrors tried so far, and where in the lists this node started (random):
     /// each bootstrap goes on from where the last one stopped (see [`mirror_addr`]).
     mirror_attempts: usize,
@@ -134,6 +137,7 @@ impl Tor {
                 spare_after: None,
                 guard_search_after: None,
                 guard_cursor: 0,
+                guard_in_use_failed: false,
                 mirror_attempts: 0,
                 mirror_start: rand_u32() as usize,
                 guard_refresh_failures: 0,
@@ -159,6 +163,7 @@ impl Tor {
         // A search that failed on the old network says nothing about the new one.
         inner.guard_search_after = None;
         inner.guard_cursor = 0;
+        inner.guard_in_use_failed = false;
     }
 
     pub fn netdir(&self) -> Result<Rc<NetDir>> {
@@ -317,9 +322,11 @@ impl Tor {
     ///
     /// Connecting blocks the event loop, so the search stops once its budget is spent; a
     /// search that reached no guard is not repeated for [`GUARD_SEARCH_PAUSE`], and calls
-    /// meanwhile fail at once. The guard in use stays the guard: it is tried first, for half
-    /// a candidate's time, and it is replaced only by a candidate that answers when it does
-    /// not. A search in which nothing answers (the access point back before the network
+    /// meanwhile fail at once. The guard in use stays the guard: it is tried first, and it is
+    /// replaced only by a candidate that answers when it does not. It gets a candidate's
+    /// whole time on the first search after it was reached or the transport was reset (a
+    /// shorter slice would lose it to a challenger over one more lost SYN), and half once it
+    /// has failed a search, so later searches leave time for the others. A search in which nothing answers (the access point back before the network
     /// behind it, say) keeps it.
     ///
     /// The other candidates are tried from a cursor that is kept across searches: each one
@@ -365,11 +372,19 @@ impl Tor {
         };
         let mut reached = None;
         if let Some(info) = previous.as_ref() {
-            match try_one(info, per_guard / 2) {
+            let slice = if self.inner.borrow().guard_in_use_failed {
+                per_guard / 2
+            } else {
+                per_guard
+            };
+            match try_one(info, slice) {
                 Some(Ok(link)) => reached = Some((link, info.clone())),
                 Some(Err(e)) if e == crate::util::OUT_OF_MEMORY => return Err(self.no_memory(e)),
                 Some(Err(e)) if no_network(&e) => return Err(self.no_network_here(e)),
-                Some(Err(e)) => log::info!("guard in use {} unreachable: {e}", info.addr),
+                Some(Err(e)) => {
+                    log::info!("guard in use {} unreachable: {e}", info.addr);
+                    self.inner.borrow_mut().guard_in_use_failed = true;
+                }
                 None => {}
             }
         }
@@ -405,6 +420,7 @@ impl Tor {
             });
             inner.guard_search_after = None;
             inner.guard_cursor = 0;
+            inner.guard_in_use_failed = false;
             inner.guard_refresh_failures = 0;
             return Ok((link, info));
         }
@@ -952,22 +968,47 @@ mod tests {
         });
     }
 
-    /// The guard in use and the first candidate silent, the next two reachable: the guard in
-    /// use gets half a candidate's time, so the same search still reaches the second
-    /// candidate. It used to spend the whole budget on the two silent ones, every time.
+    /// The guard in use and the first candidate silent, the next two reachable: the first
+    /// search gives the guard in use a candidate's whole time and so tries only it and the
+    /// first candidate; the second gives it half and reaches the second candidate. It used
+    /// to spend the whole budget on the two silent ones, every time.
     #[test]
     fn a_silent_guard_in_use_and_a_silent_candidate_do_not_stop_the_search() {
         let tor = tor_with_guards(vec![local(9), local(1), local(2), local(3)]);
         use_guard(&tor, local(9));
         let (reached, tried) = search(&tor, &[9, 1]);
-        assert_eq!(reached, Some(2));
-        assert_eq!(tried, [9, 1, 2]);
+        assert_eq!((reached, tried.as_slice()), (None, &[9, 1][..]));
+        let (reached, tried) = search(&tor, &[9, 1]);
+        assert_eq!((reached, tried.as_slice()), (Some(2), &[9, 2][..]));
         assert_eq!(tor.guard(), Some(local(2)));
         assert!(tor.guard_alive().is_some());
     }
 
+    /// The guard in use gets a challenger's whole slice on the first search after it was
+    /// reached or the transport was reset, so it survives as many lost SYNs as they do;
+    /// half once it has failed a search.
+    #[test]
+    fn the_guard_in_use_gets_a_whole_slice_until_it_has_failed_once() {
+        let tor = tor_with_guards(vec![local(9), local(1)]);
+        use_guard(&tor, local(9));
+        let slices = RefCell::new(Vec::new());
+        let once = |tor: &Tor| {
+            slices.borrow_mut().clear();
+            let _ = tor.ensure_guard_by(BUDGET, PER, &mut |addr, limit, _| {
+                slices.borrow_mut().push((addr.port() as u8, limit));
+                Err(Error::Io(std::io::ErrorKind::ConnectionRefused))
+            });
+            tor.inner.borrow_mut().guard_search_after = None;
+            slices.borrow().clone()
+        };
+        assert_eq!(once(&tor), [(9, PER), (1, PER)]);
+        assert_eq!(once(&tor), [(9, PER / 2), (1, PER)]);
+        tor.reset_transport();
+        assert_eq!(once(&tor), [(9, PER), (1, PER)]);
+    }
+
     /// More silent candidates than one search has time for: the next search starts where
-    /// the last one stopped, so a reachable candidate is reached within two searches, and
+    /// the last one stopped, so a reachable candidate is reached within three searches, and
     /// the guard in use is still tried first each time. The cursor goes back to the head
     /// when a guard is reached and when the transport is reset.
     #[test]
@@ -976,10 +1017,12 @@ mod tests {
         use_guard(&tor, local(9));
         let silent = [9, 1, 2, 3];
         let (reached, first) = search(&tor, &silent);
-        assert_eq!((reached, first.as_slice()), (None, &[9, 1, 2][..]));
+        assert_eq!((reached, first.as_slice()), (None, &[9, 1][..]));
         assert_eq!(tor.guard(), Some(local(9)), "the guard in use stays");
         let (reached, second) = search(&tor, &silent);
-        assert_eq!((reached, second.as_slice()), (Some(4), &[9, 3, 4][..]));
+        assert_eq!((reached, second.as_slice()), (None, &[9, 2, 3][..]));
+        let (reached, third) = search(&tor, &silent);
+        assert_eq!((reached, third.as_slice()), (Some(4), &[9, 4][..]));
         assert_eq!(tor.inner.borrow().guard_cursor, 0);
 
         // At boot there is no guard in use: two silent candidates, then the third.
@@ -994,8 +1037,8 @@ mod tests {
         let (_, tried) = search(&tor, &[1, 2, 3]);
         assert_eq!(
             tried,
-            [3, 1, 2],
-            "the guard in use, then the head of the list"
+            [3, 1],
+            "the guard in use (a whole slice again), then the head of the list"
         );
         tor.inner.borrow_mut().guard_cursor = 1;
         tor.reset_transport();
