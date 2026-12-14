@@ -59,6 +59,9 @@ pub trait Scratch {
     fn append(&mut self, record: &[u8]) -> Result<()>;
     /// Make appended records readable (flush any write buffer).
     fn seal(&mut self) -> Result<()>;
+    /// Let go of any write buffer, discarding records not yet sealed: the refresh writing
+    /// them has ended without sealing (it failed, stopped, or was dropped).
+    fn release(&mut self) {}
     fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<()>;
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool {
@@ -188,6 +191,10 @@ impl<S: Sectors> Scratch for SectorScratch<S> {
         // The second pass only reads.
         self.page = Vec::new();
         Ok(())
+    }
+
+    fn release(&mut self) {
+        self.page = Vec::new();
     }
 
     fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<()> {
@@ -490,11 +497,17 @@ fn document_room(free: usize, largest: usize) -> bool {
 /// Wait, up to `wait`, until the next document's memory is there (see [`DOCUMENT_FREE`]); a
 /// refresh that cannot have it fails here, before allocating, and is tried again later.
 async fn room_for_document(wait: Duration) -> Result<()> {
+    room_for_document_and(0, wait).await
+}
+
+/// [`room_for_document`] for a document that also takes `extra` bytes of its own as soon as it
+/// starts (the consensus: the scratch partition's sector buffer).
+async fn room_for_document_and(extra: usize, wait: Duration) -> Result<()> {
     let started = Instant::now();
     loop {
         let free = crate::rt::free_heap().unwrap_or(usize::MAX);
         let largest = crate::rt::largest_free().unwrap_or(usize::MAX);
-        if document_room(free, largest) {
+        if document_room(free.saturating_sub(extra), largest) {
             return Ok(());
         }
         if started.elapsed() >= wait {
@@ -813,6 +826,10 @@ pub async fn fetch_netdir<S: DocSource>(
     turn: &mut DirTurn,
 ) -> Result<(NetDir, Vec<RingQuery>)> {
     let started = Instant::now();
+    // The sector buffer is taken right after the memory check that counts it, and given back
+    // however the refresh ends (see `ScratchPage`).
+    room_for_document_and(SECTOR, DOCUMENT_WAIT.min(turn.left()?)).await?;
+    let mut scratch = ScratchPage(scratch);
     scratch.reset()?;
     let mut parser = ConsensusParser::new();
     if let Some((valid_after, allow_equal)) = turn.floor {
@@ -823,7 +840,6 @@ pub async fn fetch_netdir<S: DocSource>(
     let mut hsdirs = 0u32;
     let mut scratch_error = None;
 
-    room_for_document(DOCUMENT_WAIT.min(turn.left()?)).await?;
     let yielding = turn.yield_to_tunnels;
     let deflate = turn.inflater.is_some();
     let mut decoded = 0usize;
@@ -1008,6 +1024,30 @@ pub async fn fetch_netdir<S: DocSource>(
         },
         queries,
     ))
+}
+
+/// The scratch storage while one refresh writes it: its write buffer goes when the refresh
+/// ends, failed, stopped for tunnels or dropped as well as sealed. It used to stay until the
+/// next refresh's start, 4 KB held for nothing.
+struct ScratchPage<'a>(&'a mut dyn Scratch);
+
+impl Drop for ScratchPage<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+impl<'a> core::ops::Deref for ScratchPage<'a> {
+    type Target = dyn Scratch + 'a;
+    fn deref(&self) -> &Self::Target {
+        &*self.0
+    }
+}
+
+impl core::ops::DerefMut for ScratchPage<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut *self.0
+    }
 }
 
 /// How long to wait before retrying something that failed `attempt` times.
@@ -1326,6 +1366,124 @@ mod tests {
         let mut record = [0u8; ROUTER_RECORD_LEN];
         scratch.read(SECTOR, &mut record).unwrap();
         assert_eq!(record, [1u8; ROUTER_RECORD_LEN]);
+    }
+
+    /// The consensus's sector buffer is taken only after a memory check that counts it, and
+    /// given back however the refresh ends: short of memory, stopped for tunnels, failed part
+    /// way, or dropped. It used to be taken before the check and kept until the next refresh.
+    #[test]
+    fn the_scratch_page_is_given_back_however_a_refresh_ends() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        type Shared = Rc<RefCell<SectorScratch<Wear>>>;
+        /// The flash scratch, still in reach once the refresh using it is gone.
+        struct Observed(Shared);
+        impl Scratch for Observed {
+            fn reset(&mut self) -> Result<()> {
+                self.0.borrow_mut().reset()
+            }
+            fn append(&mut self, record: &[u8]) -> Result<()> {
+                self.0.borrow_mut().append(record)
+            }
+            fn seal(&mut self) -> Result<()> {
+                self.0.borrow_mut().seal()
+            }
+            fn release(&mut self) {
+                self.0.borrow_mut().release()
+            }
+            fn read(&mut self, offset: usize, buf: &mut [u8]) -> Result<()> {
+                self.0.borrow_mut().read(offset, buf)
+            }
+            fn len(&self) -> usize {
+                self.0.borrow().len()
+            }
+        }
+        let scratch = || -> Shared {
+            Rc::new(RefCell::new(SectorScratch::new(Wear {
+                bytes: vec![0; 8 * SECTOR],
+                erases: vec![0; 8],
+            })))
+        };
+        let refresh = |scratch: &Shared, answer: Answer, mut turn: DirTurn, limit: Duration| {
+            let (scratch, src) = (scratch.clone(), Canned::with(vec![answer]));
+            run_within(limit, async move {
+                let mut scratch = Observed(scratch);
+                fetch_netdir(
+                    &src,
+                    &[],
+                    &mut scratch,
+                    &[1; 32],
+                    &mut |_| Vec::new(),
+                    &mut turn,
+                )
+                .await
+                .err()
+            })
+        };
+        let soon = || DirTurn {
+            deadline: Instant::now() + Duration::from_millis(100),
+            ..Default::default()
+        };
+
+        // Enough for a document, not for the buffer as well: refused before taking it.
+        let s = scratch();
+        {
+            let _gauges = crate::rt::set_test_gauges(DOCUMENT_FREE + SECTOR - 1, usize::MAX);
+            let got = refresh(
+                &s,
+                Answer::Body(consensus_text()),
+                soon(),
+                Duration::from_secs(5),
+            );
+            assert_eq!(
+                got,
+                Some(Some(Error::Unavailable(
+                    "short of memory for a directory fetch"
+                )))
+            );
+        }
+        assert_eq!(s.borrow().page.capacity(), 0);
+
+        // Stopped for tunnels at the first chunk.
+        let s = scratch();
+        {
+            let _bulk = crate::rt::set_test_bulk(true);
+            let turn = DirTurn {
+                yield_to_tunnels: true,
+                ..Default::default()
+            };
+            let got = refresh(
+                &s,
+                Answer::Body(consensus_text()),
+                turn,
+                Duration::from_secs(5),
+            );
+            assert_eq!(got, Some(Some(TUNNELS_BUSY)));
+        }
+        assert_eq!(s.borrow().page.capacity(), 0);
+
+        // The directory failed part way.
+        let s = scratch();
+        let reset = Error::Io(std::io::ErrorKind::ConnectionReset);
+        let got = refresh(
+            &s,
+            Answer::Fail(reset.clone()),
+            DirTurn::default(),
+            Duration::from_secs(5),
+        );
+        assert_eq!(got, Some(Some(reset)));
+        assert_eq!(s.borrow().page.capacity(), 0);
+
+        // Dropped while the consensus is arriving.
+        let s = scratch();
+        let got = refresh(
+            &s,
+            Answer::Never,
+            DirTurn::default(),
+            Duration::from_millis(50),
+        );
+        assert_eq!(got, None, "the refresh ended by itself");
+        assert_eq!(s.borrow().page.capacity(), 0);
     }
 
     /// A document starts only with 24 KB free and a 12 KB block; short of either it waits,
