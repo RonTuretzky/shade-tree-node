@@ -337,7 +337,6 @@ pub fn run(mut platform: Platform) -> Result<()> {
             });
         }
         if last_wifi_check.elapsed() >= Duration::from_secs(5) {
-            last_wifi_check = Instant::now();
             node.set_draining(platform::DRAIN.load(core::sync::atomic::Ordering::Relaxed));
             #[cfg(feature = "diag")]
             if platform::DIAG_WIFI_DROP.swap(false, core::sync::atomic::Ordering::Relaxed) {
@@ -374,6 +373,9 @@ pub fn run(mut platform: Platform) -> Result<()> {
                     }
                 };
             }
+            // From the end of the check: a reconnect that took its full 23 s is followed by
+            // 5 s of the loop's own work, not by another check at once.
+            last_wifi_check = Instant::now();
         }
         // Published again after the network came back: say so again.
         if announced && !service.is_published() {

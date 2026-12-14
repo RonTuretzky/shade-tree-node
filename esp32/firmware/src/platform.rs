@@ -14,13 +14,19 @@ use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use esp_idf_svc::eventloop::EspSystemEventLoop;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+
+use esp_idf_svc::eventloop::{EspSubscription, EspSystemEventLoop, System};
 use esp_idf_svc::hal::modem::Modem;
 use esp_idf_svc::hal::task::thread::ThreadSpawnConfiguration;
 use esp_idf_svc::nvs::{EspDefaultNvsPartition, EspNvs, NvsDefault};
 use esp_idf_svc::sntp::{EspSntp, SyncStatus};
 use esp_idf_svc::sys;
-use esp_idf_svc::wifi::{AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi};
+use esp_idf_svc::wifi::{
+    AuthMethod, BlockingWifi, ClientConfiguration, Configuration, EspWifi, WifiEvent,
+};
+use shadenode::wifi::{recovery, wait_until, Check, Recovery};
 
 // ---------------------------------------------------------------------------------------------
 // Heap / stack / time
@@ -325,6 +331,10 @@ pub struct WifiStation {
     /// Since when the station has been associated without an address, as the node's Wi-Fi
     /// check saw it (see [`recovery`]).
     address_missing_since: Option<Instant>,
+    /// How many times the driver has said the station is not associated (a connect attempt
+    /// that failed, or an association lost), counted by `_disconnects`.
+    disconnects: Arc<AtomicU32>,
+    _disconnects: EspSubscription<'static, System>,
 }
 
 /// How long a disconnect may take before reconnecting goes ahead anyway. The blocking
@@ -334,31 +344,8 @@ const DISCONNECT_WAIT: Duration = Duration::from_secs(3);
 /// does nothing else meanwhile (it was 15 s each, plus the disconnect).
 const ASSOCIATE_WAIT: Duration = Duration::from_secs(10);
 const ADDRESS_WAIT: Duration = Duration::from_secs(10);
-/// How long a station may stay associated without an address before it leaves and joins
-/// again: DHCP that has not answered in this long is not going to.
-const ADDRESS_PATIENCE: Duration = Duration::from_secs(30);
-
-/// What to do about a station that is not up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Recovery {
-    /// Still associated, only the address missing (DHCP pending): wait for it, bounded, and
-    /// leave the association alone.
-    WaitForAddress,
-    /// Not associated, or associated without an address for [`ADDRESS_PATIENCE`]: leave and
-    /// join again.
-    Reassociate,
-}
-
-/// Which [`Recovery`] a station needs. `address_missing_for`: how long it has been associated
-/// without an address. Tearing down an association whose DHCP was merely slow restarted
-/// DHCP each time, so a lease that took longer than one wait never arrived.
-fn recovery(associated: bool, address_missing_for: Duration) -> Recovery {
-    if associated && address_missing_for < ADDRESS_PATIENCE {
-        Recovery::WaitForAddress
-    } else {
-        Recovery::Reassociate
-    }
-}
+/// How often a wait looks at the driver again.
+const WAIT_SLICE: Duration = Duration::from_millis(100);
 
 /// Result of one scan. SSIDs are deliberately not kept: the logs get shared.
 pub struct ScanSummary {
@@ -377,6 +364,13 @@ impl WifiStation {
         // Keep the driver's own copy of the station config in RAM: credentials live only under
         // our NVS namespace, and reconfiguring does not wear the flash.
         sys::esp!(unsafe { sys::esp_wifi_set_storage(sys::wifi_storage_t_WIFI_STORAGE_RAM) })?;
+        let disconnects = Arc::new(AtomicU32::new(0));
+        let counted = disconnects.clone();
+        let subscription = sysloop.subscribe::<WifiEvent, _>(move |event: WifiEvent| {
+            if matches!(event, WifiEvent::StaDisconnected(_)) {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+        })?;
         let mut wifi = BlockingWifi::wrap(esp_wifi, sysloop)?;
         // Placeholder station config (no SSID, open) so the driver can start and scan.
         wifi.set_configuration(&Configuration::Client(ClientConfiguration {
@@ -392,6 +386,8 @@ impl WifiStation {
         Ok(Self {
             wifi,
             address_missing_since: None,
+            disconnects,
+            _disconnects: subscription,
         })
     }
 
@@ -455,14 +451,51 @@ impl WifiStation {
             .wifi_mut()
             .disconnect()
             .context("wifi disconnect")?;
-        self.wifi
-            .wifi_wait_while(|| self.wifi.is_connected(), Some(DISCONNECT_WAIT))
-            .context("wifi disconnect")
+        let left = wait_until(Instant::now() + DISCONNECT_WAIT, WAIT_SLICE, || match self
+            .wifi
+            .is_connected()
+        {
+            Ok(false) => Check::Done,
+            _ => Check::Pending,
+        });
+        ensure!(left == Check::Done, "wifi disconnect: not confirmed");
+        Ok(())
+    }
+
+    /// Wait until `ready` (`Ok(true)`), for `limit` at most, giving up at once when the driver
+    /// reports the station not associated after `disconnects_before` such reports.
+    fn wait_for(
+        &self,
+        what: &str,
+        limit: Duration,
+        disconnects_before: u32,
+        ready: impl Fn(&BlockingWifi<EspWifi<'static>>) -> bool,
+    ) -> Result<()> {
+        let started = Instant::now();
+        let outcome = wait_until(started + limit, WAIT_SLICE, || {
+            if ready(&self.wifi) {
+                Check::Done
+            } else if self.disconnects.load(Ordering::Relaxed) != disconnects_before {
+                Check::Failed
+            } else {
+                Check::Pending
+            }
+        });
+        match outcome {
+            Check::Done => Ok(()),
+            Check::Failed => bail!(
+                "{what}: the driver gave up after {} ms",
+                started.elapsed().as_millis()
+            ),
+            Check::Pending => bail!("{what}: timed out after {} s", limit.as_secs()),
+        }
     }
 
     /// Get the station up again with the network already configured by `connect` (after the
     /// access point dropped it, a first attempt timed out, or DHCP has not answered); see
-    /// [`recovery`]. Blocks for at most 3 + 10 + 10 s.
+    /// [`recovery`]. Blocks for at most 3 + 10 + 10 s, and returns as soon as the driver
+    /// reports that the attempt failed (an access point it cannot find is reported after
+    /// its scan, 2 to 3 s in).
     pub fn reconnect(&mut self) -> Result<Ipv4Addr> {
         let associated = self.wifi.is_connected().unwrap_or(false);
         let missing_for = if associated {
@@ -479,19 +512,19 @@ impl WifiStation {
             if let Err(error) = self.leave() {
                 log::debug!("{error:#}; reconnecting anyway");
             }
+            let before = self.disconnects.load(Ordering::Relaxed);
             self.wifi.wifi_mut().connect().context("wifi connect")?;
-            self.wifi
-                .wifi_wait_while(
-                    || self.wifi.is_connected().map(|up| !up),
-                    Some(ASSOCIATE_WAIT),
-                )
-                .context("wifi connect")?;
+            self.wait_for("wifi connect", ASSOCIATE_WAIT, before, |wifi| {
+                wifi.is_connected().unwrap_or(false)
+            })?;
             // DHCP's patience counts from here.
             self.address_missing_since = Some(Instant::now());
         }
-        self.wifi
-            .ip_wait_while(|| self.wifi.is_up().map(|up| !up), Some(ADDRESS_WAIT))
-            .context("wait for DHCP")?;
+        // An association lost meanwhile ends this wait too.
+        let before = self.disconnects.load(Ordering::Relaxed);
+        self.wait_for("wait for DHCP", ADDRESS_WAIT, before, |wifi| {
+            wifi.is_up().unwrap_or(false)
+        })?;
         self.address_missing_since = None;
         Ok(self.wifi.wifi().sta_netif().get_ip_info()?.ip)
     }

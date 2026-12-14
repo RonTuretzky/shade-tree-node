@@ -16,4 +16,5 @@ pub mod rln;
 pub mod session;
 pub mod spent;
 pub mod verify;
+pub mod wifi;
 pub mod worker;
