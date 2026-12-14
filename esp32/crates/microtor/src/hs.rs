@@ -431,10 +431,10 @@ struct State {
     rend_slots: Vec<Rc<RendSlot>>,
     seen_cookies: VecDeque<[u8; 20]>,
     stats: ServiceStats,
-    /// At least one descriptor upload has succeeded since the last change.
-    reachable: bool,
-    /// [`Tor::transport_resets`] when the publish that made the service reachable began.
-    published_resets: u64,
+    /// The authentication keys of the introduction points named by the last descriptor that
+    /// landed somewhere (see [`OnionService::is_published`]).
+    /// Room for every slot is taken up front, so noting them never allocates.
+    published_keys: Vec<[u8; 32]>,
     /// A refresh asked for from outside (the console), not yet started.
     refresh_requested: Option<RefreshMode>,
 }
@@ -483,8 +483,7 @@ impl OnionService {
                 rend_slots: Vec::new(),
                 seen_cookies: VecDeque::new(),
                 stats: ServiceStats::default(),
-                reachable: false,
-                published_resets: 0,
+                published_keys: Vec::with_capacity(slots),
                 refresh_requested: None,
             })),
         }
@@ -506,14 +505,14 @@ impl OnionService {
         self.state.borrow().stats.clone()
     }
 
-    /// True once a descriptor naming live introduction points has been uploaded, and none
-    /// of its introduction points has been lost with the transport since: after
-    /// [`Tor::reset_transport`] it is false until a descriptor built afterwards has landed.
-    /// (It used to stay true through an outage, and an announce could name the service while
-    /// its published descriptor still listed the dead introduction points.)
+    /// True while the last descriptor that landed names at least one introduction point that
+    /// is still up: a client that fetches it can get through. When its points are all lost,
+    /// with the network or one by one, it is false until a descriptor naming live ones has
+    /// landed. (It used to stay true through an outage, and an announce could name the
+    /// service while its published descriptor listed only dead introduction points.)
     pub fn is_published(&self) -> bool {
         let s = self.state.borrow();
-        s.reachable && s.published_resets == self.tor.transport_resets()
+        s.published_keys.iter().any(|key| live_intro(&s, key))
     }
 
     /// Give memory back when the application cannot get what it needs: close the rendezvous
@@ -1162,7 +1161,6 @@ impl OnionService {
     async fn publish(&self) {
         let _turn = crate::rt::background().await;
         let now = now_unix();
-        let resets = self.tor.transport_resets();
         let (intros, jobs) = {
             let mut s = self.state.borrow_mut();
             s.dirty = false;
@@ -1255,22 +1253,32 @@ impl OnionService {
             ok += tally.borrow().0;
             failed += tally.borrow().1;
         }
-        self.uploads_done(resets, ok, failed);
+        self.uploads_done(&intros, ok, failed);
         log::info!(
             "descriptor published to {ok} directories ({failed} failed), {} introduction points",
             intros.len()
         );
     }
 
-    /// What a publish that began after `resets` transport resets achieved: `ok` uploads that
-    /// landed, `failed` that did not.
-    fn uploads_done(&self, resets: u64, ok: u64, failed: u64) {
+    /// What a publish of a descriptor naming `intros` achieved: `ok` uploads that landed,
+    /// `failed` that did not. The set was taken when the publish began, which can be before
+    /// the introduction tasks have seen their circuits close (a publish whose settle ended in
+    /// the same turn as a network loss). Such a descriptor does not count: each point
+    /// established has a fresh authentication key, so a dead point's key is never live again
+    /// and [`OnionService::is_published`] finds none of its keys.
+    fn uploads_done(&self, intros: &[IntroInfo], ok: u64, failed: u64) {
         let mut s = self.state.borrow_mut();
         s.stats.uploads_ok += ok;
         s.stats.uploads_failed += failed;
         if ok > 0 {
-            s.reachable = true;
-            s.published_resets = resets;
+            let mut keys = std::mem::take(&mut s.published_keys);
+            keys.clear();
+            for intro in intros {
+                if keys.len() < keys.capacity() {
+                    keys.push(intro.auth_key);
+                }
+            }
+            s.published_keys = keys;
         } else {
             // Nothing landed: try again soon.
             s.dirty = true;
@@ -1516,6 +1524,14 @@ async fn connect_via(
         stream,
         _circ: rend_circ,
     })
+}
+
+/// Whether an introduction point with this authentication key is up.
+fn live_intro(s: &State, auth_key: &[u8; 32]) -> bool {
+    s.intros
+        .iter()
+        .flatten()
+        .any(|i| i.info.auth_key == *auth_key)
 }
 
 impl IntroSlot {
@@ -2174,24 +2190,81 @@ mod tests {
         assert_eq!(got, Ok(()));
     }
 
-    /// A transport reset takes the service off the air until a publish begun after it lands;
-    /// one begun before it, or one that landed nowhere, does not put it back.
+    /// An introduction point as the introduction task records it, with `key` as its
+    /// authentication key.
+    fn intro_up(svc: &OnionService, slot: usize, key: u8) -> IntroInfo {
+        let info = IntroInfo {
+            relay: RelayInfo {
+                rsa_id: [key; 20],
+                ed_id: None,
+                ntor_key: [0; 32],
+                addr: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
+            },
+            auth_key: [key; 32],
+            enc_key: [0; 32],
+        };
+        svc.state.borrow_mut().intros[slot] = Some(IntroSlot {
+            info: info.clone(),
+            established: Instant::now(),
+        });
+        info
+    }
+
+    /// The introduction task's part when its point is lost (the circuit closed, with the
+    /// transport or on its own).
+    fn intro_lost(svc: &OnionService, slot: usize) {
+        svc.state.borrow_mut().intros[slot] = None;
+    }
+
+    /// The network goes: every introduction point is lost, and the service is off the air
+    /// until a descriptor naming live points lands. One built from the points lost with it,
+    /// or one that landed nowhere, does not put it back.
     #[test]
     fn a_transport_reset_unpublishes_until_the_next_publish() {
         let svc = service();
         assert!(!svc.is_published());
-        let before = svc.tor().transport_resets();
-        svc.uploads_done(before, 3, 1);
+        let before: Vec<IntroInfo> = (0..3).map(|n| intro_up(&svc, n, n as u8 + 1)).collect();
+        svc.uploads_done(&before, 3, 1);
         assert!(svc.is_published());
         svc.tor().reset_transport();
+        (0..3).for_each(|n| intro_lost(&svc, n));
         assert!(!svc.is_published());
-        svc.uploads_done(before, 2, 0);
-        assert!(!svc.is_published(), "a publish begun before the reset");
-        let after = svc.tor().transport_resets();
-        svc.uploads_done(after, 0, 4);
+        svc.uploads_done(&before, 2, 0);
+        assert!(!svc.is_published(), "a descriptor built before the loss");
+        let after: Vec<IntroInfo> = (0..3).map(|n| intro_up(&svc, n, n as u8 + 11)).collect();
+        assert!(!svc.is_published(), "points up, not yet published");
+        svc.uploads_done(&after, 0, 4);
         assert!(!svc.is_published(), "nothing landed");
-        svc.uploads_done(after, 1, 3);
+        svc.uploads_done(&after, 1, 3);
         assert!(svc.is_published());
+    }
+
+    /// The introduction points can go without a transport reset (the guard link failed, or
+    /// each circuit closed on its own): the service counts as published while one point of
+    /// the last landed descriptor is up, and not once none is. A descriptor whose points all
+    /// died between the start of its publish and its uploads landing does not count either.
+    #[test]
+    fn losing_the_published_introduction_points_unpublishes_without_a_reset() {
+        let svc = service();
+        let published: Vec<IntroInfo> = (0..3).map(|n| intro_up(&svc, n, n as u8 + 1)).collect();
+        svc.uploads_done(&published, 2, 0);
+        intro_lost(&svc, 0);
+        intro_lost(&svc, 1);
+        assert!(svc.is_published(), "one published point is still up");
+        intro_up(&svc, 0, 21);
+        intro_lost(&svc, 2);
+        assert!(
+            !svc.is_published(),
+            "the point that is up is not in the published descriptor"
+        );
+
+        // A publish begun with points that were dead by the time it landed.
+        let svc = service();
+        let stale: Vec<IntroInfo> = (0..3).map(|n| intro_up(&svc, n, n as u8 + 1)).collect();
+        (0..3).for_each(|n| intro_lost(&svc, n));
+        intro_up(&svc, 0, 31);
+        svc.uploads_done(&stale, 3, 0);
+        assert!(!svc.is_published());
     }
 
     /// Introduction points that fail to come up, or come up and drop at once, back off to
