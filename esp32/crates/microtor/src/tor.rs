@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use crate::bootstrap_data::{AUTHORITIES, FALLBACKS};
-use crate::circuit::{connect_link, connect_link_by, Circuit, Core, RelayInfo, Shared};
+use crate::circuit::{connect_link_by, Circuit, Core, RelayInfo, Shared};
 use crate::crypto::rand_u32;
 use crate::dir::{AuthCert, ConsensusMeta, Inflater};
 use crate::netdir::DirTurn;
@@ -30,7 +30,9 @@ const GUARD_SEARCH_PAUSE: Duration = Duration::from_secs(10);
 const GUARD_CONNECT_MIN_PART: u32 = 8;
 const NO_GUARD: Error = Error::Unavailable("no guard reachable");
 const BUILD_TIMEOUT: Duration = Duration::from_secs(60);
-const BOOTSTRAP_ATTEMPTS: usize = 16;
+/// The longest one bootstrap may block the event loop connecting to directory mirrors,
+/// handshakes included. It made up to 16 attempts at 8 s each, 128 s and more.
+const BOOTSTRAP_BUDGET: Duration = Duration::from_secs(16);
 /// A spare circuit is replaced after this long, used or not.
 const SPARE_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 const SPARE_BUILD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -85,6 +87,10 @@ struct Inner {
     /// Where the next guard search starts among the candidates other than the guard in use
     /// (see [`Tor::ensure_guard_within`]).
     guard_cursor: usize,
+    /// Directory mirrors tried so far, and where in the lists this node started (random):
+    /// each bootstrap goes on from where the last one stopped (see [`mirror_addr`]).
+    mirror_attempts: usize,
+    mirror_start: usize,
     /// How many times the transport has been reset (see [`Tor::transport_resets`]).
     transport_resets: u64,
 }
@@ -115,6 +121,8 @@ impl Tor {
                 spare_after: None,
                 guard_search_after: None,
                 guard_cursor: 0,
+                mirror_attempts: 0,
+                mirror_start: rand_u32() as usize,
                 transport_resets: 0,
             })),
         }
@@ -194,23 +202,41 @@ impl Tor {
         }
     }
 
-    /// Connect to some directory mirror for the very first fetch.
+    /// Connect to some directory mirror, for the very first fetch or when the guard cannot
+    /// be used for one. Blocks the loop for [`BOOTSTRAP_BUDGET`] at most.
     fn bootstrap_link(&self) -> Result<usize> {
-        for attempt in 0..BOOTSTRAP_ATTEMPTS {
-            // Mirrors first; the authorities only when several mirrors in a row failed.
-            let addr = if attempt < BOOTSTRAP_ATTEMPTS - 4 {
-                let f = &FALLBACKS[rand_u32() as usize % FALLBACKS.len()];
-                SocketAddrV4::new(Ipv4Addr::from(f.ip), f.or_port)
-            } else {
-                let a = &AUTHORITIES[rand_u32() as usize % AUTHORITIES.len()];
-                SocketAddrV4::new(Ipv4Addr::from(a.ip), a.or_port)
+        self.bootstrap_link_by(
+            BOOTSTRAP_BUDGET,
+            CONNECT_TIMEOUT,
+            &mut |addr, limit, deadline| connect_link_by(&self.core, addr, limit, deadline),
+        )
+    }
+
+    /// [`Tor::bootstrap_link`] with its bounds (`budget` in all, `per_mirror` for one,
+    /// handshakes included) and its connector. The mirrors are tried in turn from where the
+    /// last bootstrap stopped, so a bootstrap that did not get through does not try the same
+    /// ones again; every fourth attempt goes to an authority.
+    fn bootstrap_link_by(
+        &self,
+        budget: Duration,
+        per_mirror: Duration,
+        connect: &mut dyn FnMut(SocketAddrV4, Duration, Instant) -> Result<usize>,
+    ) -> Result<usize> {
+        let deadline = Instant::now() + budget;
+        while let Some(limit) = connect_limit(deadline, Instant::now(), per_mirror) {
+            let addr = {
+                let mut inner = self.inner.borrow_mut();
+                let attempt = inner.mirror_attempts;
+                inner.mirror_attempts = attempt.wrapping_add(1);
+                mirror_addr(attempt, inner.mirror_start)
             };
-            match connect_link(&self.core, addr, CONNECT_TIMEOUT) {
+            match connect(addr, limit, Instant::now() + limit) {
                 Ok(link) => {
                     self.note_link(link);
                     log::info!("bootstrapping through {addr}");
                     return Ok(link);
                 }
+                Err(e) if e == crate::util::OUT_OF_MEMORY => return Err(e),
                 Err(e) => log::debug!("directory mirror {addr}: {e}"),
             }
         }
@@ -647,6 +673,19 @@ impl Tor {
     }
 }
 
+/// The `attempt`th directory mirror to try, the lists starting at `start`: fallback mirrors in
+/// turn, and every fourth attempt an authority in turn.
+fn mirror_addr(attempt: usize, start: usize) -> SocketAddrV4 {
+    let (ip, port) = if attempt % 4 == 3 {
+        let a = &AUTHORITIES[start.wrapping_add(attempt / 4) % AUTHORITIES.len()];
+        (a.ip, a.or_port)
+    } else {
+        let f = &FALLBACKS[start.wrapping_add(attempt - attempt / 4) % FALLBACKS.len()];
+        (f.ip, f.or_port)
+    };
+    SocketAddrV4::new(Ipv4Addr::from(ip), port)
+}
+
 /// The time for the next guard candidate: `per_guard`, or what is left before `deadline` if
 /// that is less; `None` when too little is left to be worth a try (an eighth of `per_guard`).
 fn connect_limit(deadline: Instant, now: Instant, per_guard: Duration) -> Option<Duration> {
@@ -911,6 +950,54 @@ mod tests {
         lose_guard_link(&tor);
         let (reached, tried) = search(&tor, &[1]);
         assert_eq!((reached, tried.as_slice()), (Some(2), &[1, 2][..]));
+    }
+
+    /// Each bootstrap keeps to its budget, and the next goes on through the lists from where
+    /// the last stopped: no mirror is tried twice before the list comes round, and every
+    /// fourth attempt is an authority. It used to make 16 attempts at random, 8 s each.
+    #[test]
+    fn successive_bootstraps_keep_to_their_budget_and_move_on() {
+        let tor = tor_with_guards(Vec::new());
+        let start = tor.inner.borrow().mirror_start;
+        let tried = RefCell::new(Vec::new());
+        let mut silent = |addr, _limit, deadline: Instant| {
+            tried.borrow_mut().push(addr);
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            Err(Error::Io(std::io::ErrorKind::TimedOut))
+        };
+        for _ in 0..4 {
+            let started = Instant::now();
+            assert!(tor.bootstrap_link_by(BUDGET, PER, &mut silent).is_err());
+            let took = started.elapsed();
+            assert!(took < BUDGET + PER / 4, "the bootstrap took {took:?}");
+        }
+        let tried = tried.into_inner();
+        assert_eq!(tried.len(), 8, "two attempts in each budget");
+        let expected: Vec<_> = (0..8).map(|n| mirror_addr(n, start)).collect();
+        assert_eq!(tried, expected);
+        let authority = |a: &SocketAddrV4| {
+            AUTHORITIES
+                .iter()
+                .any(|x| Ipv4Addr::from(x.ip) == *a.ip() && x.or_port == a.port())
+        };
+        let kinds: Vec<bool> = tried.iter().map(authority).collect();
+        assert_eq!(
+            kinds,
+            [false, false, false, true, false, false, false, true]
+        );
+        let mut mirrors: Vec<_> = tried.iter().filter(|a| !authority(a)).collect();
+        mirrors.sort();
+        mirrors.dedup();
+        assert_eq!(mirrors.len(), 6, "no mirror tried twice");
+
+        // A mirror that answers ends the bootstrap with its link.
+        let link = tor.bootstrap_link_by(BUDGET, PER, &mut |_, _, _| {
+            Ok(tor
+                .core
+                .borrow_mut()
+                .add_link(crate::link::loopback_test_link()))
+        });
+        assert!(tor.core.borrow().link_alive(link.unwrap()));
     }
 
     /// From hudsonhrh's 0414fa2: a bootstrap refresh's mirror link is closed when the refresh
