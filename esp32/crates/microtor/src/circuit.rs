@@ -261,6 +261,14 @@ impl Core {
         }
     }
 
+    /// Whether circuit `id` on `link` is open: neither closed (by its relay, or with its link)
+    /// nor gone. Link ids are never reused, so a circuit of the same id elsewhere is not it.
+    pub fn circuit_open(&self, link: usize, id: u32) -> bool {
+        self.circs
+            .iter()
+            .any(|c| c.id == id && c.link == link && c.closed.is_none())
+    }
+
     pub fn circuit_count(&self) -> usize {
         self.circs.len()
     }
@@ -758,6 +766,12 @@ impl Circuit {
     }
 
     /// Fails once the circuit has been closed by either side.
+    /// The link this circuit is on, while it is open.
+    pub fn link(&self) -> Option<usize> {
+        let mut core = self.core.borrow_mut();
+        core.circ(self.id).ok().map(|c| c.link)
+    }
+
     pub fn check(&self) -> Result<()> {
         self.core.borrow_mut().circ(self.id).map(|_| ())
     }

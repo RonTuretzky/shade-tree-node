@@ -106,6 +106,8 @@ impl Default for ServiceConfig {
 struct IntroSlot {
     info: IntroInfo,
     established: Instant,
+    /// The introduction circuit: its link and id (see [`OnionService::is_published`]).
+    circuit: (usize, u32),
 }
 
 /// Blinded identity for one time period.
@@ -510,9 +512,20 @@ impl OnionService {
     /// with the network or one by one, it is false until a descriptor naming live ones has
     /// landed. (It used to stay true through an outage, and an announce could name the
     /// service while its published descriptor listed only dead introduction points.)
+    ///
+    /// A point counts as up only while its circuit is open, so a transport reset or a lost
+    /// link makes this false at once, before the introduction tasks have been polled to
+    /// notice: they are not polled while the station is off the network, and on the first
+    /// turn back a heartbeat spawned before them would otherwise announce on the stale answer.
     pub fn is_published(&self) -> bool {
         let s = self.state.borrow();
-        s.published_keys.iter().any(|key| live_intro(&s, key))
+        let core = self.tor.core().borrow();
+        s.published_keys.iter().any(|key| {
+            s.intros
+                .iter()
+                .flatten()
+                .any(|i| i.info.auth_key == *key && core.circuit_open(i.circuit.0, i.circuit.1))
+        })
     }
 
     /// Give memory back when the application cannot get what it needs: close the rendezvous
@@ -938,11 +951,15 @@ impl OnionService {
             auth_key: auth.public,
             enc_key: enc_public,
         };
+        let link = circ
+            .link()
+            .ok_or(Error::Closed(crate::cell::end_reason::DESTROY))?;
         {
             let mut s = self.state.borrow_mut();
             s.intros[slot] = Some(IntroSlot {
                 info: info.clone(),
                 established: Instant::now(),
+                circuit: (link, circ.id),
             });
             s.dirty = true;
         }
@@ -1539,14 +1556,6 @@ async fn connect_via(
         stream,
         _circ: rend_circ,
     })
-}
-
-/// Whether an introduction point with this authentication key is up.
-fn live_intro(s: &State, auth_key: &[u8; 32]) -> bool {
-    s.intros
-        .iter()
-        .flatten()
-        .any(|i| i.info.auth_key == *auth_key)
 }
 
 impl IntroSlot {
@@ -2219,6 +2228,14 @@ mod tests {
     /// An introduction point as the introduction task records it, with `key` as its
     /// authentication key.
     fn intro_up(svc: &OnionService, slot: usize, key: u8) -> IntroInfo {
+        // Its circuit, on a link of its own, held open for the rest of the test.
+        let core = svc.tor().core();
+        let link = core
+            .borrow_mut()
+            .add_link(crate::link::loopback_test_link());
+        let circ = crate::circuit::Circuit::new_on(core, link);
+        let circuit = (link, circ.id);
+        HELD_CIRCUITS.with(|held| held.borrow_mut().push(circ));
         let info = IntroInfo {
             relay: RelayInfo {
                 rsa_id: [key; 20],
@@ -2232,8 +2249,13 @@ mod tests {
         svc.state.borrow_mut().intros[slot] = Some(IntroSlot {
             info: info.clone(),
             established: Instant::now(),
+            circuit,
         });
         info
+    }
+
+    thread_local! {
+        static HELD_CIRCUITS: RefCell<Vec<crate::circuit::Circuit>> = const { RefCell::new(Vec::new()) };
     }
 
     /// The introduction task's part when its point is lost (the circuit closed, with the
@@ -2284,9 +2306,9 @@ mod tests {
         assert!(svc.state.borrow().intro_relays[1].is_none());
     }
 
-    /// The network goes: every introduction point is lost, and the service is off the air
-    /// until a descriptor naming live points lands. One built from the points lost with it,
-    /// or one that landed nowhere, does not put it back.
+    /// A transport reset takes the service off the air at once, until a descriptor naming
+    /// live points lands. One built from the points lost with it, or one that landed
+    /// nowhere, does not put it back.
     #[test]
     fn a_transport_reset_unpublishes_until_the_next_publish() {
         let svc = service();
@@ -2294,11 +2316,11 @@ mod tests {
         let before: Vec<IntroInfo> = (0..3).map(|n| intro_up(&svc, n, n as u8 + 1)).collect();
         svc.uploads_done(&before, 3, 1);
         assert!(svc.is_published());
+        // At once, before any introduction task has seen its circuit close.
         svc.tor().reset_transport();
-        (0..3).for_each(|n| intro_lost(&svc, n));
         assert!(!svc.is_published());
         svc.uploads_done(&before, 2, 0);
-        assert!(!svc.is_published(), "a descriptor built before the loss");
+        assert!(!svc.is_published(), "a descriptor built before the reset");
         let after: Vec<IntroInfo> = (0..3).map(|n| intro_up(&svc, n, n as u8 + 11)).collect();
         assert!(!svc.is_published(), "points up, not yet published");
         svc.uploads_done(&after, 0, 4);
@@ -2325,6 +2347,20 @@ mod tests {
             !svc.is_published(),
             "the point that is up is not in the published descriptor"
         );
+
+        // A published point's link drops: unpublished at once, its slot still filled.
+        let svc = service();
+        let published: Vec<IntroInfo> = (0..2).map(|n| intro_up(&svc, n, n as u8 + 1)).collect();
+        svc.uploads_done(&published, 1, 0);
+        let link_of = |slot: usize| svc.state.borrow().intros[slot].as_ref().unwrap().circuit.0;
+        let dead = Error::Closed(0);
+        svc.tor()
+            .core()
+            .borrow_mut()
+            .drop_link(link_of(0), dead.clone());
+        assert!(svc.is_published(), "the other point is still up");
+        svc.tor().core().borrow_mut().drop_link(link_of(1), dead);
+        assert!(!svc.is_published());
 
         // A publish begun with points that were dead by the time it landed.
         let svc = service();
