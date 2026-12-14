@@ -188,9 +188,12 @@ benchmarks of the verifier.
   stay; once the network is back the introduction points are rebuilt and the descriptor is
   published again under the same onion address. Until it is, the service does not count as
   published: no announce goes to an Elder, and `NODE state=published` is printed again when it
-  is. The guard in use is tried first, and another
-  takes its place only if one answers while it does not: a search in which no guard answers
-  (the access point back before the network behind it) keeps it. A search blocks the loop
+  is. The guard in use is tried first, for half a
+  candidate's time, and another takes its place only if one answers while it does not: a
+  search in which no guard answers (the access point back before the network behind it) keeps
+  it. The other candidates are tried from where the last search stopped, so silent ones at the
+  head of the list cannot use up every search; that goes back to the head when a guard is
+  reached, with a new consensus and when the transport is reset. A search blocks the loop
   for 16 s at most, the TLS and link handshakes included (a relay that accepts and then says
   nothing no longer holds each handshake for its own 20 s), and one that found no guard is not repeated for 10 s. A network that goes
   away behind a station that stays associated is another matter, and TCP takes minutes to

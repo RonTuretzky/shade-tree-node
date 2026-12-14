@@ -25,8 +25,9 @@ const GUARD_SEARCH_BUDGET: Duration = Duration::from_secs(16);
 /// than block the loop again: three introduction points, the spare and the uploads each
 /// asking in turn would otherwise keep it blocked for as long as the network is out.
 const GUARD_SEARCH_PAUSE: Duration = Duration::from_secs(10);
-/// The shortest connect worth starting with what is left of the budget.
-const GUARD_CONNECT_MIN: Duration = Duration::from_secs(1);
+/// The shortest connect worth starting with what is left of the budget, as a fraction of a
+/// whole one: 1 s of 8 s.
+const GUARD_CONNECT_MIN_PART: u32 = 8;
 const NO_GUARD: Error = Error::Unavailable("no guard reachable");
 const BUILD_TIMEOUT: Duration = Duration::from_secs(60);
 const BOOTSTRAP_ATTEMPTS: usize = 16;
@@ -81,6 +82,9 @@ struct Inner {
     spare_after: Option<Instant>,
     /// No guard search before this (set when one reached no guard).
     guard_search_after: Option<Instant>,
+    /// Where the next guard search starts among the candidates other than the guard in use
+    /// (see [`Tor::ensure_guard_within`]).
+    guard_cursor: usize,
     /// How many times the transport has been reset (see [`Tor::transport_resets`]).
     transport_resets: u64,
 }
@@ -110,6 +114,7 @@ impl Tor {
                 keeping_spare: false,
                 spare_after: None,
                 guard_search_after: None,
+                guard_cursor: 0,
                 transport_resets: 0,
             })),
         }
@@ -132,6 +137,7 @@ impl Tor {
         inner.spare = None;
         // A search that failed on the old network says nothing about the new one.
         inner.guard_search_after = None;
+        inner.guard_cursor = 0;
         inner.transport_resets += 1;
     }
 
@@ -230,15 +236,37 @@ impl Tor {
     }
 
     /// [`Tor::ensure_guard`] with its bounds: `budget` for the whole search, `per_guard` for
-    /// one candidate, handshakes included (see [`connect_link_by`]). Connecting blocks the event loop, so the search stops once its budget
-    /// is spent; a search that reached no guard is not repeated for [`GUARD_SEARCH_PAUSE`],
-    /// and calls meanwhile fail at once. The guard in use stays the guard: it is tried first,
-    /// and it is replaced only by a candidate that answers when it does not. A search in which
-    /// nothing answers (the access point back before the network behind it, say) keeps it.
+    /// one candidate, handshakes included (see [`connect_link_by`]).
     fn ensure_guard_within(
         &self,
         budget: Duration,
         per_guard: Duration,
+    ) -> Result<(usize, RelayInfo)> {
+        self.ensure_guard_by(budget, per_guard, &mut |addr, limit, deadline| {
+            connect_link_by(&self.core, addr, limit, deadline)
+        })
+    }
+
+    /// The guard search, with `connect(addr, timeout, deadline)` to make a link.
+    ///
+    /// Connecting blocks the event loop, so the search stops once its budget is spent; a
+    /// search that reached no guard is not repeated for [`GUARD_SEARCH_PAUSE`], and calls
+    /// meanwhile fail at once. The guard in use stays the guard: it is tried first, for half
+    /// a candidate's time, and it is replaced only by a candidate that answers when it does
+    /// not. A search in which nothing answers (the access point back before the network
+    /// behind it, say) keeps it.
+    ///
+    /// The other candidates are tried from a cursor that is kept across searches: each one
+    /// that did not answer moves it on, so the next search starts where this one stopped
+    /// instead of at the first candidate again. With every search starting there, two silent
+    /// candidates at the head of the list (or the guard in use and one) used up the budget
+    /// every time and the third was never tried. The cursor goes back to the head when a
+    /// guard is reached, when a new consensus is installed and when the transport is reset.
+    fn ensure_guard_by(
+        &self,
+        budget: Duration,
+        per_guard: Duration,
+        connect: &mut dyn FnMut(SocketAddrV4, Duration, Instant) -> Result<usize>,
     ) -> Result<(usize, RelayInfo)> {
         if let Some(alive) = self.guard_alive() {
             return Ok(alive);
@@ -253,40 +281,62 @@ impl Tor {
         }
         let netdir = self.netdir()?;
         let previous = self.guard();
-        // The guard in use first, then the other candidates in their stable order.
-        let candidates = previous.iter().chain(
+        let others = || {
             netdir
                 .guards
                 .iter()
-                .filter(|g| previous.as_ref().is_none_or(|p| p.rsa_id != g.rsa_id)),
-        );
+                .filter(|g| previous.as_ref().is_none_or(|p| p.rsa_id != g.rsa_id))
+        };
+        let count = others().count();
         let started = Instant::now();
+        let deadline = started + budget;
         let mut tried = 0;
-        for info in candidates {
-            let Some(limit) = connect_limit(started + budget, Instant::now(), per_guard) else {
-                break;
-            };
+        let mut try_one = |info: &RelayInfo, slice: Duration| -> Option<Result<usize>> {
+            let limit = connect_limit(deadline, Instant::now(), slice)?;
             tried += 1;
-            match connect_link_by(&self.core, info.addr, limit, Instant::now() + limit) {
-                Ok(link) => {
-                    self.note_link(link);
-                    log::info!("guard link up: {}", info.addr);
-                    let mut inner = self.inner.borrow_mut();
-                    inner.guard = Some(Guard {
-                        link,
-                        info: info.clone(),
-                    });
-                    inner.guard_search_after = None;
-                    return Ok((link, info.clone()));
-                }
-                // Short of memory here, not a guard that does not answer: trying the other
-                // candidates would only connect to guards this node does not use.
-                Err(e) if e == crate::util::OUT_OF_MEMORY => {
-                    log::info!("guard link not rebuilt: {e}");
-                    return Err(e);
-                }
-                Err(e) => log::info!("guard {} unreachable: {e}", info.addr),
+            Some(connect(info.addr, limit, Instant::now() + limit))
+        };
+        let mut reached = None;
+        if let Some(info) = previous.as_ref() {
+            match try_one(info, per_guard / 2) {
+                Some(Ok(link)) => reached = Some((link, info.clone())),
+                Some(Err(e)) if e == crate::util::OUT_OF_MEMORY => return Err(self.no_memory(e)),
+                Some(Err(e)) => log::info!("guard in use {} unreachable: {e}", info.addr),
+                None => {}
             }
+        }
+        if reached.is_none() {
+            let first = self.inner.borrow().guard_cursor;
+            for step in 0..count {
+                let at = (first + step) % count;
+                let Some(info) = others().nth(at) else { break };
+                let Some(result) = try_one(info, per_guard) else {
+                    break;
+                };
+                match result {
+                    Ok(link) => {
+                        reached = Some((link, info.clone()));
+                        break;
+                    }
+                    Err(e) if e == crate::util::OUT_OF_MEMORY => return Err(self.no_memory(e)),
+                    Err(e) => {
+                        log::info!("guard {} unreachable: {e}", info.addr);
+                        self.inner.borrow_mut().guard_cursor = (at + 1) % count;
+                    }
+                }
+            }
+        }
+        if let Some((link, info)) = reached {
+            self.note_link(link);
+            log::info!("guard link up: {}", info.addr);
+            let mut inner = self.inner.borrow_mut();
+            inner.guard = Some(Guard {
+                link,
+                info: info.clone(),
+            });
+            inner.guard_search_after = None;
+            inner.guard_cursor = 0;
+            return Ok((link, info));
         }
         log::info!(
             "no guard answered ({tried} tried in {} ms){}; not trying again for {} s",
@@ -300,6 +350,13 @@ impl Tor {
         );
         self.inner.borrow_mut().guard_search_after = Some(Instant::now() + GUARD_SEARCH_PAUSE);
         Err(NO_GUARD)
+    }
+
+    /// Short of memory for a link, not a guard that does not answer: trying the other
+    /// candidates would only connect to guards this node does not use.
+    fn no_memory(&self, e: Error) -> Error {
+        log::info!("guard link not rebuilt: {e}");
+        e
     }
 
     /// Fetch a fresh consensus and answer ring queries. The first call bootstraps through a
@@ -394,6 +451,8 @@ impl Tor {
         inner.scratch = Some(scratch);
         let (netdir, queries) = result?;
         inner.netdir = Some(Rc::new(netdir));
+        // The candidates may have changed: the next search starts at the head again.
+        inner.guard_cursor = 0;
         inner.ring = queries
             .iter()
             .map(|q| (q.target, q.relays().cloned().collect()))
@@ -535,11 +594,11 @@ impl Tor {
     }
 }
 
-/// The connect timeout for the next guard candidate: `per_guard`, or what is left before
-/// `deadline` if that is less; `None` when too little is left to be worth a try.
+/// The time for the next guard candidate: `per_guard`, or what is left before `deadline` if
+/// that is less; `None` when too little is left to be worth a try (an eighth of `per_guard`).
 fn connect_limit(deadline: Instant, now: Instant, per_guard: Duration) -> Option<Duration> {
     let left = deadline.saturating_duration_since(now);
-    (left >= GUARD_CONNECT_MIN.min(per_guard)).then(|| left.min(per_guard))
+    (left >= per_guard / GUARD_CONNECT_MIN_PART).then(|| left.min(per_guard))
 }
 
 #[cfg(test)]
@@ -635,6 +694,115 @@ mod tests {
         let result = tor.ensure_guard_within(Duration::ZERO, CONNECT_TIMEOUT);
         assert_eq!(result.err(), Some(NO_GUARD));
         assert_eq!(tor.guard(), Some(in_use));
+    }
+
+    /// A relay on the loopback whose port is its number (never connected to: see
+    /// [`fake_connect`]).
+    fn local(n: u8) -> RelayInfo {
+        relay_at(n, SocketAddrV4::new(Ipv4Addr::LOCALHOST, u16::from(n)))
+    }
+
+    /// A connector for the search tests: a relay in `silent` takes all the time it is given
+    /// and fails, as one that does not answer; any other answers at once with a link. Every
+    /// relay tried is noted in `tried`.
+    fn fake_connect<'a>(
+        tor: &'a Tor,
+        silent: &'a [u8],
+        tried: &'a RefCell<Vec<u8>>,
+    ) -> impl FnMut(SocketAddrV4, Duration, Instant) -> Result<usize> + 'a {
+        move |addr, _limit, deadline| {
+            let n = addr.port() as u8;
+            tried.borrow_mut().push(n);
+            if silent.contains(&n) {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                Err(Error::Io(std::io::ErrorKind::TimedOut))
+            } else {
+                Ok(tor
+                    .core
+                    .borrow_mut()
+                    .add_link(crate::link::loopback_test_link()))
+            }
+        }
+    }
+
+    /// The search's bounds in these tests: a tenth of 8 s per candidate and of 16 s in all.
+    const PER: Duration = Duration::from_millis(800);
+    const BUDGET: Duration = Duration::from_millis(1600);
+
+    /// One search with the fake connector; the guard it reached, if any, and what it tried.
+    fn search(tor: &Tor, silent: &[u8]) -> (Option<u8>, Vec<u8>) {
+        let tried = RefCell::new(Vec::new());
+        let started = Instant::now();
+        let result = tor.ensure_guard_by(BUDGET, PER, &mut fake_connect(tor, silent, &tried));
+        let took = started.elapsed();
+        assert!(took < BUDGET + PER / 4, "the search took {took:?}");
+        // The pause after a failed search is over by the next one.
+        tor.inner.borrow_mut().guard_search_after = None;
+        (result.ok().map(|(_, g)| g.rsa_id[0]), tried.into_inner())
+    }
+
+    /// Mark the guard in use as down, as when its link has failed.
+    fn lose_guard_link(tor: &Tor) {
+        if let Some((link, _)) = tor.guard_alive() {
+            tor.core.borrow_mut().drop_link(link, Error::Closed(0));
+        }
+    }
+
+    fn use_guard(tor: &Tor, info: RelayInfo) {
+        tor.inner.borrow_mut().guard = Some(Guard {
+            link: usize::MAX,
+            info,
+        });
+    }
+
+    /// The guard in use and the first candidate silent, the next two reachable: the guard in
+    /// use gets half a candidate's time, so the same search still reaches the second
+    /// candidate. It used to spend the whole budget on the two silent ones, every time.
+    #[test]
+    fn a_silent_guard_in_use_and_a_silent_candidate_do_not_stop_the_search() {
+        let tor = tor_with_guards(vec![local(9), local(1), local(2), local(3)]);
+        use_guard(&tor, local(9));
+        let (reached, tried) = search(&tor, &[9, 1]);
+        assert_eq!(reached, Some(2));
+        assert_eq!(tried, [9, 1, 2]);
+        assert_eq!(tor.guard(), Some(local(2)));
+        assert!(tor.guard_alive().is_some());
+    }
+
+    /// More silent candidates than one search has time for: the next search starts where
+    /// the last one stopped, so a reachable candidate is reached within two searches, and
+    /// the guard in use is still tried first each time. The cursor goes back to the head
+    /// when a guard is reached and when the transport is reset.
+    #[test]
+    fn successive_guard_searches_move_on_through_the_candidates() {
+        let tor = tor_with_guards(vec![local(9), local(1), local(2), local(3), local(4)]);
+        use_guard(&tor, local(9));
+        let silent = [9, 1, 2, 3];
+        let (reached, first) = search(&tor, &silent);
+        assert_eq!((reached, first.as_slice()), (None, &[9, 1, 2][..]));
+        assert_eq!(tor.guard(), Some(local(9)), "the guard in use stays");
+        let (reached, second) = search(&tor, &silent);
+        assert_eq!((reached, second.as_slice()), (Some(4), &[9, 3, 4][..]));
+        assert_eq!(tor.inner.borrow().guard_cursor, 0);
+
+        // At boot there is no guard in use: two silent candidates, then the third.
+        let tor = tor_with_guards(vec![local(1), local(2), local(3)]);
+        let (reached, first) = search(&tor, &[1, 2]);
+        assert_eq!((reached, first.as_slice()), (None, &[1, 2][..]));
+        let (reached, second) = search(&tor, &[1, 2]);
+        assert_eq!((reached, second.as_slice()), (Some(3), &[3][..]));
+
+        // Once the guard is reached and lost again, the search starts at the head.
+        lose_guard_link(&tor);
+        let (_, tried) = search(&tor, &[1, 2, 3]);
+        assert_eq!(
+            tried,
+            [3, 1, 2],
+            "the guard in use, then the head of the list"
+        );
+        tor.inner.borrow_mut().guard_cursor = 1;
+        tor.reset_transport();
+        assert_eq!(tor.inner.borrow().guard_cursor, 0);
     }
 
     /// From hudsonhrh's 0414fa2: a bootstrap refresh's mirror link is closed when the refresh
