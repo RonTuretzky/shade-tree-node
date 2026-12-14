@@ -787,7 +787,7 @@ impl Circuit {
         let mut keys = [0u8; CIRC_KEYS_LEN];
         keys[..72].copy_from_slice(&k[20..]);
         keys[72..].copy_from_slice(&k[..20]);
-        circ.install_hop(HopCrypto::relay_hop(&keys))?;
+        circ.install_hop(Ok(HopCrypto::relay_hop(&keys)))?;
         Ok(circ)
     }
 
@@ -819,7 +819,7 @@ impl Circuit {
         }
         let reply = reply?;
         let keys = ntor.finish(&reply.data[2..66])?;
-        circ.install_hop(HopCrypto::relay_hop(&keys))?;
+        circ.install_hop(Ok(HopCrypto::relay_hop(&keys)))?;
         Ok(circ)
     }
 
@@ -841,16 +841,17 @@ impl Circuit {
             return Err(Error::Proto("short EXTENDED2"));
         }
         let keys = ntor.finish(&reply.data[2..66])?;
-        self.install_hop(HopCrypto::relay_hop(&keys))
+        self.install_hop(Ok(HopCrypto::relay_hop(&keys)))
     }
 
     /// Add a hop whose handshake has completed. Without the memory for it the circuit alone
     /// fails (closed, its keys freed, a DESTROY sent); other circuits are untouched and the
-    /// caller's usual retry builds another. From hudsonhrh's 4e95b75.
-    fn install_hop(&self, hop: HopCrypto) -> Result<()> {
+    /// caller's usual retry builds another. From hudsonhrh's 4e95b75. `hop` is the hop's
+    /// state, or the failure to allocate it (the onion hop's SHA3 states).
+    fn install_hop(&self, hop: Result<HopCrypto>) -> Result<()> {
         let mut c = self.core.borrow_mut();
         let circ = c.circ(self.id)?;
-        if let Err(e) = circ.crypto.try_push(hop) {
+        if let Err(e) = hop.and_then(|hop| circ.crypto.try_push(hop)) {
             circ.crypto = CircCrypto::default();
             circ.closed = Some(e.clone());
             let link = circ.link;
@@ -1141,12 +1142,16 @@ impl Stream {
         let stream = circ.streams.iter().find(|s| s.id == self.id)?;
         let link = c.link(circ.link);
         let high_water = crate::rt::limits().stream_high_water;
-        let others_blocking = c.circs.iter().any(|other| {
-            other
-                .streams
+        // By the rule `rx_blocked` applies: a closed circuit's streams stop no reading.
+        let others_blocking =
+            c.circs
                 .iter()
-                .any(|s| s.inbuf.len() > high_water && (other.id, s.id) != (self.circ, self.id))
-        });
+                .filter(|other| other.closed.is_none())
+                .any(|other| {
+                    other.streams.iter().any(|s| {
+                        s.inbuf.len() > high_water && (other.id, s.id) != (self.circ, self.id)
+                    })
+                });
         Some(StreamStatus {
             stream_window: stream.package_window,
             circ_window: circ.package_window,
@@ -1451,11 +1456,11 @@ mod tests {
         // Only local circuit state is needed; both circuits name the same (absent) link.
         let existing = Circuit::new_on(&core, 0);
         existing
-            .install_hop(HopCrypto::relay_hop(&[2; CIRC_KEYS_LEN]))
+            .install_hop(Ok(HopCrypto::relay_hop(&[2; CIRC_KEYS_LEN])))
             .unwrap();
         let failed = Circuit::new_on(&core, 0);
         failed
-            .install_hop(HopCrypto::relay_hop(&[3; CIRC_KEYS_LEN]))
+            .install_hop(Ok(HopCrypto::relay_hop(&[3; CIRC_KEYS_LEN])))
             .unwrap();
         let result =
             crate::test_alloc::fail_one_allocation_of(crate::cell::HOP_STATE_BYTES, || {
@@ -1473,6 +1478,72 @@ mod tests {
             .unwrap();
         assert_eq!(retry.hops(), 1);
         assert!(existing.check().is_ok());
+    }
+
+    /// The onion hop's two SHA3 states are allocated fallibly too: without the memory for
+    /// one, the circuit alone fails, as it does without the memory for the hop.
+    #[test]
+    fn a_failed_onion_digest_allocation_retires_only_its_circuit() {
+        let core = Core::new();
+        let existing = Circuit::new_on(&core, 0);
+        existing
+            .install_hop(Ok(HopCrypto::relay_hop(&[2; CIRC_KEYS_LEN])))
+            .unwrap();
+        let failed = Circuit::new_on(&core, 0);
+        failed
+            .install_hop(Ok(HopCrypto::relay_hop(&[3; CIRC_KEYS_LEN])))
+            .unwrap();
+        let sha3 = core::mem::size_of::<sha3::Sha3_256>();
+        assert_ne!(sha3, crate::cell::HOP_STATE_BYTES);
+        let result = crate::test_alloc::fail_one_allocation_of(sha3, || {
+            failed.add_onion_hop(&[6; crate::crypto::HS_KEYS_LEN], true)
+        });
+        assert_eq!(result, Err(crate::util::OUT_OF_MEMORY));
+        assert_eq!(failed.check(), result);
+        assert!(existing.check().is_ok());
+        let retry = Circuit::new_on(&core, 0);
+        retry
+            .add_onion_hop(&[6; crate::crypto::HS_KEYS_LEN], true)
+            .unwrap();
+        assert_eq!(retry.hops(), 1);
+    }
+
+    /// A stream's status does not blame a closed circuit's unread data for reads that stop:
+    /// reading does not stop for it (see `rx_blocked`).
+    #[test]
+    fn a_closed_circuits_queued_data_is_not_reported_as_blocking_reads() {
+        let shared = Core::new();
+        let (old, mine) = {
+            let mut core = shared.borrow_mut();
+            let old = core.add_link(crate::link::loopback_test_link());
+            let full = core.new_circ(old);
+            let mut stream = StreamState::new(1, 0, true);
+            stream
+                .inbuf
+                .resize(crate::rt::limits().stream_high_water + 1, 0);
+            core.circ(full).unwrap().streams.push(stream);
+            let link = core.add_link(crate::link::loopback_test_link());
+            let mine = core.new_circ(link);
+            core.circ(mine)
+                .unwrap()
+                .streams
+                .push(StreamState::new(1, 0, true));
+            (old, mine)
+        };
+        let graveyard = shared.borrow().graveyard.clone();
+        let stream = Stream {
+            core: shared.clone(),
+            graveyard,
+            circ: mine,
+            id: 1,
+            hop: 0,
+        };
+        assert!(stream.status().unwrap().reads_blocked_by_other);
+        shared
+            .borrow_mut()
+            .drop_link(old, Error::Io(std::io::ErrorKind::BrokenPipe));
+        assert!(!shared.borrow().rx_blocked());
+        assert!(!stream.status().unwrap().reads_blocked_by_other);
     }
 
     // From hudsonhrh's 0414fa2 (pull request #1 on the fork), adapted.

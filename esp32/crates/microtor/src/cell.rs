@@ -148,10 +148,17 @@ impl Cipher {
 // The larger variant is boxed so a relay hop (three of every circuit's hops) is not sized
 // for the onion hop's SHA3 state. The common variant stays inline: it is touched for every
 // cell.
-#[derive(Clone)]
 enum Running {
     Sha1(Sha1),
-    Sha3(Box<Sha3_256>),
+    Sha3(HopBox<Sha3_256>),
+}
+
+/// The onion hop's SHA3 state in a block of its own, allocated fallibly like the hop itself.
+fn sha3_box(state: Sha3_256) -> crate::Result<HopBox<Sha3_256>> {
+    if crate::util::refused(core::mem::size_of::<Sha3_256>()) {
+        return Err(crate::util::OUT_OF_MEMORY);
+    }
+    HopBox::try_new(state).map_err(|_| crate::util::OUT_OF_MEMORY)
 }
 
 impl Running {
@@ -159,6 +166,35 @@ impl Running {
         match self {
             Running::Sha1(h) => h.update(data),
             Running::Sha3(h) => h.update(data),
+        }
+    }
+
+    /// Take `data` in if the digest it leads to starts with `claimed` (a cell this hop
+    /// recognizes), and return that digest; otherwise leave the state as it was. The trial
+    /// state is a copy on the stack: cloning the boxed SHA3 state allocated once per cell.
+    fn update_if(&mut self, data: &[u8], claimed: &[u8; 4]) -> Option<[u8; 20]> {
+        fn first_20(digest: &[u8]) -> [u8; 20] {
+            digest[..20].try_into().unwrap()
+        }
+        match self {
+            Running::Sha1(h) => {
+                let mut trial = h.clone();
+                trial.update(data);
+                let digest = first_20(&trial.clone().finalize());
+                (digest[..4] == *claimed).then(|| {
+                    *h = trial;
+                    digest
+                })
+            }
+            Running::Sha3(h) => {
+                let mut trial: Sha3_256 = (**h).clone();
+                trial.update(data);
+                let digest = first_20(&trial.clone().finalize());
+                (digest[..4] == *claimed).then(|| {
+                    **h = trial;
+                    digest
+                })
+            }
         }
     }
 
@@ -204,8 +240,9 @@ impl HopCrypto {
     }
 
     /// The virtual hop at the far end of a rendezvous circuit, from `Df | Db | Kf | Kb`.
-    /// The client is the initiator, so a service sends with the backward keys.
-    pub fn onion_hop(keys: &[u8; HS_KEYS_LEN], we_are_service: bool) -> Self {
+    /// The client is the initiator, so a service sends with the backward keys. Fails with
+    /// [`crate::util::OUT_OF_MEMORY`] if its two SHA3 states cannot have their blocks.
+    pub fn onion_hop(keys: &[u8; HS_KEYS_LEN], we_are_service: bool) -> crate::Result<Self> {
         let zero_iv = [0u8; 16];
         let mut df = Sha3_256::new();
         df.update(&keys[..32]);
@@ -218,13 +255,13 @@ impl HopCrypto {
         } else {
             (kf, kb, df, db)
         };
-        Self {
+        Ok(Self {
             send_cipher: Cipher(send_cipher),
             recv_cipher: Cipher(recv_cipher),
-            send_digest: Running::Sha3(Box::new(send_digest)),
-            recv_digest: Running::Sha3(Box::new(recv_digest)),
+            send_digest: Running::Sha3(sha3_box(send_digest)?),
+            recv_digest: Running::Sha3(sha3_box(recv_digest)?),
             kh: [0u8; 20],
-        }
+        })
     }
 }
 
@@ -288,11 +325,7 @@ impl CircCrypto {
             }
             let claimed: [u8; 4] = payload[5..9].try_into().unwrap();
             payload[5..9].fill(0);
-            let mut candidate = h.recv_digest.clone();
-            candidate.update(payload);
-            let digest = candidate.peek();
-            if digest[..4] == claimed {
-                h.recv_digest = candidate;
+            if let Some(digest) = h.recv_digest.update_if(payload, &claimed) {
                 return Some((i, digest));
             }
             payload[5..9].copy_from_slice(&claimed);
@@ -366,7 +399,7 @@ mod tests {
                     .unwrap();
             }
             crypto
-                .try_push(HopCrypto::onion_hop(&[7; HS_KEYS_LEN], true))
+                .try_push(HopCrypto::onion_hop(&[7; HS_KEYS_LEN], true).unwrap())
                 .unwrap();
         });
         assert_eq!(crypto.len(), 4);
@@ -377,9 +410,13 @@ mod tests {
     fn onion_hop_pairs_up() {
         let keys = [5u8; HS_KEYS_LEN];
         let mut service = CircCrypto::default();
-        service.try_push(HopCrypto::onion_hop(&keys, true)).unwrap();
+        service
+            .try_push(HopCrypto::onion_hop(&keys, true).unwrap())
+            .unwrap();
         let mut client = CircCrypto::default();
-        client.try_push(HopCrypto::onion_hop(&keys, false)).unwrap();
+        client
+            .try_push(HopCrypto::onion_hop(&keys, false).unwrap())
+            .unwrap();
         let mut payload = [0u8; PAYLOAD_LEN];
         build_relay(&mut payload, relay::BEGIN, 1, b":80\0");
         let sent = client.encrypt_outbound(0, &mut payload);

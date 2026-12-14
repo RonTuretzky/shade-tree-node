@@ -225,7 +225,7 @@ fn relay(
         keys[72..].copy_from_slice(&k[..20]);
         let mut c = CircCrypto::default();
         c.try_push(mirror(&keys)).unwrap();
-        c.try_push(HopCrypto::onion_hop(&hs_keys(n), false))
+        c.try_push(HopCrypto::onion_hop(&hs_keys(n), false).unwrap())
             .unwrap();
         crypto.insert(circ_id, c);
         order.push(circ_id);
