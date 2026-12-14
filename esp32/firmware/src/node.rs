@@ -348,11 +348,17 @@ pub fn run(mut platform: Platform) -> Result<()> {
             if platform.wifi.is_up() {
                 wifi_up = true;
             } else {
-                // The links to the guard did not see the network go. TCP may take minutes to
-                // say so, or never (a new address, a guard that closed meanwhile), and the
-                // service would look published while unreachable. Drop them all now; the
-                // introduction points are rebuilt once the network is back and the descriptor
-                // is published again, under the same onion address.
+                // The links are dead already: when the station leaves the network ESP-IDF
+                // takes its address away (esp_netif_down clears it), and lwIP aborts
+                // every TCP connection bound to the old address then, as it does when the
+                // address changes (tcp_netif_ip_addr_changed), so each link fails at its next
+                // read or write. Dropping them here only makes that happen now rather than at
+                // the first pump after reconnecting, and forgets the spare, the observed
+                // address and a guard search put off on the old network. What matters is
+                // above and below: `is_up` (associated and with an address), and not turning
+                // the loop while the network is down.
+                // The introduction points are rebuilt once it is back and the descriptor is
+                // published again, under the same onion address.
                 if wifi_up {
                     tor.reset_transport();
                     println!("WIFI state=lost tor_transport=reset");

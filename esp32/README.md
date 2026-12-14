@@ -173,19 +173,27 @@ benchmarks of the verifier.
   about four pauses (up to 6 s each, 4 s apart), roughly 35 s with the proof-check slot
   held, during which proofs wait and tunnels are paused for about 20 s in all, never more
   than 6 s at a time.
-- **Losing the network drops every link at once.** The node checks the station every 5 s
-  (associated and with an address). When it has gone, every link is dropped before
-  reconnecting, so every circuit fails then and there; TCP would have taken minutes to notice,
-  or never (a new address, or a guard that closed the connection meanwhile), and the service
-  would have looked published while no introduction reached it. The consensus and the guard
+- **Losing the network is noticed within 5 s, and the service comes back.** The node checks
+  the station every 5 s, and checks that it is associated and has an address (association
+  alone, which it used to check, is also true while DHCP has not answered). While the network
+  is down the loop sleeps instead of turning, and rejoins: a station still associated waits
+  for its address rather than leaving, and one attempt blocks the loop for 23 s at most. A
+  board whose network dropped again during the SNTP wait at boot starts the node, which
+  reconnects; it used to wait there for good. The links need no help to fail: when the station
+  leaves the network ESP-IDF takes its address away, and lwIP (ESP-IDF v5.5.5's) aborts every
+  TCP connection bound to the old address then, as it does when the address changes, so each
+  link fails at its next read or write and every circuit on it with it. The node drops them
+  all as soon as it sees the loss anyway (`Tor::reset_transport`), which only makes that
+  happen then rather than at the first pump after reconnecting. The consensus and the guard
   stay; once the network is back the introduction points are rebuilt and the descriptor is
   published again under the same onion address. The guard in use is tried first, and another
   takes its place only if one answers while it does not: a search in which no guard answers
   (the access point back before the network behind it) keeps it. A search blocks the loop
-  for 16 s at most, and one that found no guard is not repeated for 10 s. A CREATE2 that the guard
-  does not answer while nothing at all arrives on its link drops that link too. (From pull
-  request #1 on the fork, which measured on a board: Wi-Fi back 3.5 s after a forced
-  disconnect, the same onion published again.)
+  for 16 s at most, and one that found no guard is not repeated for 10 s. A network that goes
+  away behind a station that stays associated is another matter, and TCP takes minutes to
+  notice that: a CREATE2 that the guard does not answer while nothing at all arrives on its
+  link drops that link. (From pull request #1 on the fork, which measured on a board: Wi-Fi
+  back 3.5 s after a forced disconnect, the same onion published again.)
 - **Deep-stack jobs get a FreeRTOS task each, not a `std::thread`.** A proof check needs
   18.6 KB of stack and an HTTPS request blocks, so both leave the event loop. A proof check
   gets 32 KB of stack, an HTTPS request 12 KB (it uses at most 4.7 KB). On this ESP-IDF
