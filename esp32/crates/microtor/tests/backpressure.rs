@@ -225,8 +225,9 @@ fn relay(
         keys[..72].copy_from_slice(&k[20..]);
         keys[72..].copy_from_slice(&k[..20]);
         let mut c = CircCrypto::default();
-        c.push(mirror(&keys));
-        c.push(HopCrypto::onion_hop(&hs_keys(n), false));
+        c.try_push(mirror(&keys)).unwrap();
+        c.try_push(HopCrypto::onion_hop(&hs_keys(n), false).unwrap())
+            .unwrap();
         crypto.insert(circ_id, c);
         order.push(circ_id);
     }
@@ -368,6 +369,9 @@ fn flood(limits: Limits, circuits: usize, lane: Lane) {
                             continue;
                         }
                     }
+                    // A quiet moment on a circuit still open; a closed one ends the task,
+                    // whatever its close reason (a timeout reason would answer every wait).
+                    Err(microtor::Error::Timeout(_)) if circ.check().is_err() => return,
                     Err(microtor::Error::Timeout(_)) if !held.is_empty() => {}
                     Err(microtor::Error::Timeout(_)) => continue,
                     Err(_) => return,

@@ -64,3 +64,77 @@ impl From<std::io::Error> for Error {
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
+
+/// The unit tests' allocator: the system's, which on the requesting test thread can also
+/// report the largest single allocation made in a stretch of code, or refuse one allocation
+/// of a given size. (`util::fail_allocations_above` refuses only through `util`'s fallible
+/// helpers; this sees every allocation.) From hudsonhrh's b0b2830 and 4e95b75.
+#[cfg(test)]
+mod test_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    struct ObservedAllocator;
+
+    thread_local! {
+        static LARGEST_ALLOCATION: Cell<Option<usize>> = const { Cell::new(None) };
+        static FAIL_NEXT_SIZE: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    fn reject_allocation(bytes: usize) -> bool {
+        let _ = LARGEST_ALLOCATION.try_with(|peak| {
+            if let Some(previous) = peak.get() {
+                peak.set(Some(previous.max(bytes)));
+            }
+        });
+        FAIL_NEXT_SIZE
+            .try_with(|target| {
+                if target.get() == Some(bytes) {
+                    target.set(None);
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false)
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: ObservedAllocator = ObservedAllocator;
+
+    unsafe impl GlobalAlloc for ObservedAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if reject_allocation(layout.size()) {
+                return std::ptr::null_mut();
+            }
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            if reject_allocation(size) {
+                return std::ptr::null_mut();
+            }
+            unsafe { System.realloc(ptr, layout, size) }
+        }
+    }
+
+    /// Run `f` with the next allocation of exactly `bytes` on this thread refused; the test
+    /// fails if none was made.
+    pub(crate) fn fail_one_allocation_of<R>(bytes: usize, f: impl FnOnce() -> R) -> R {
+        FAIL_NEXT_SIZE.with(|target| {
+            assert_eq!(target.replace(Some(bytes)), None);
+            let result = f();
+            assert!(target.take().is_none(), "no matching allocation");
+            result
+        })
+    }
+
+    /// Run `f` and return the largest single allocation it made on this thread.
+    pub(crate) fn largest_allocation<R>(f: impl FnOnce() -> R) -> (R, usize) {
+        LARGEST_ALLOCATION.with(|peak| peak.set(Some(0)));
+        let result = f();
+        let peak = LARGEST_ALLOCATION.with(|peak| peak.take().unwrap());
+        (result, peak)
+    }
+}

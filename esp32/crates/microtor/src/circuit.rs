@@ -133,8 +133,65 @@ struct Deferred {
     reason: Option<u8>,
 }
 
+/// The open links, each under an id that is never given to another link. Ids outlive their
+/// links in places (a circuit, a refresh's bootstrap mirror, the spare): when ids were slot
+/// numbers that were reused, closing a link that had already failed could close the link that
+/// had since taken its slot, a new guard link among them.
+struct Links {
+    entries: Vec<(usize, Link)>,
+    next_id: usize,
+}
+
+impl Links {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            next_id: 0,
+        }
+    }
+
+    fn insert(&mut self, link: Link) -> usize {
+        let id = self.next_id;
+        // 2^32 links at one a second is 136 years.
+        self.next_id = id.wrapping_add(1);
+        self.entries.push((id, link));
+        id
+    }
+
+    fn get(&self, id: usize) -> Option<&Link> {
+        self.entries.iter().find(|e| e.0 == id).map(|e| &e.1)
+    }
+
+    fn get_mut(&mut self, id: usize) -> Option<&mut Link> {
+        self.entries
+            .iter_mut()
+            .find(|e| e.0 == id)
+            .map(|e| &mut e.1)
+    }
+
+    fn remove(&mut self, id: usize) -> bool {
+        match self.entries.iter().position(|e| e.0 == id) {
+            Some(pos) => {
+                self.entries.swap_remove(pos);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The id of the link at `pos` (`0..len`). Callers walk the positions from the last one
+    /// down, so a link dropped on the way (`swap_remove`) moves only one already visited.
+    fn id_at(&self, pos: usize) -> Option<usize> {
+        self.entries.get(pos).map(|e| e.0)
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 pub struct Core {
-    links: Vec<Option<Link>>,
+    links: Links,
     circs: Vec<Circ>,
     /// Task replies waiting for a backed-up link, oldest first.
     deferred: VecDeque<Deferred>,
@@ -154,7 +211,7 @@ type Graveyard = Rc<RefCell<Vec<(u32, u16)>>>;
 impl Core {
     pub fn new() -> Shared {
         Rc::new(RefCell::new(Self {
-            links: Vec::new(),
+            links: Links::new(),
             circs: Vec::new(),
             deferred: VecDeque::new(),
             graveyard: Rc::new(RefCell::new(Vec::new())),
@@ -165,36 +222,43 @@ impl Core {
         }))
     }
 
+    /// Add a link; the returned id is never given to another link.
     pub fn add_link(&mut self, link: Link) -> usize {
-        if let Some(i) = self.links.iter().position(Option::is_none) {
-            self.links[i] = Some(link);
-            i
-        } else {
-            self.links.push(Some(link));
-            self.links.len() - 1
+        self.links.insert(link)
+    }
+
+    pub fn link(&self, id: usize) -> Option<&Link> {
+        self.links.get(id)
+    }
+
+    pub fn link_alive(&self, id: usize) -> bool {
+        self.link(id).is_some()
+    }
+
+    /// Drop a link and fail every circuit on it. A link already gone is left alone.
+    pub fn drop_link(&mut self, id: usize, why: Error) {
+        if !self.links.remove(id) {
+            return;
         }
-    }
-
-    pub fn link(&self, idx: usize) -> Option<&Link> {
-        self.links.get(idx).and_then(Option::as_ref)
-    }
-
-    pub fn link_alive(&self, idx: usize) -> bool {
-        self.link(idx).is_some()
-    }
-
-    /// Drop a link and fail every circuit on it.
-    pub fn drop_link(&mut self, idx: usize, why: Error) {
-        if let Some(slot) = self.links.get_mut(idx) {
-            *slot = None;
-        }
-        for c in self.circs.iter_mut().filter(|c| c.link == idx) {
+        for c in self.circs.iter_mut().filter(|c| c.link == id) {
             c.closed.get_or_insert(why.clone());
         }
-        // Their circuits are closed, so these could never be sent; left queued they would
-        // hold back stream data on whatever link takes this slot next (see `deferred_for`).
-        self.deferred.retain(|d| d.link != idx);
+        // Their circuits are closed, so these could never be sent.
+        self.deferred.retain(|d| d.link != id);
         note_progress();
+    }
+
+    /// Drop every link (the network under them is gone): every circuit fails, and the next
+    /// one connects afresh.
+    pub fn close_links(&mut self) {
+        while let Some(id) = self
+            .links
+            .len()
+            .checked_sub(1)
+            .and_then(|p| self.links.id_at(p))
+        {
+            self.drop_link(id, Error::Io(std::io::ErrorKind::NotConnected));
+        }
     }
 
     pub fn circuit_count(&self) -> usize {
@@ -214,7 +278,7 @@ impl Core {
     }
 
     fn send_cell(&mut self, link: usize, cell: &Cell) -> Result<()> {
-        let result = match self.links.get_mut(link).and_then(Option::as_mut) {
+        let result = match self.links.get_mut(link) {
             Some(l) => l.send_cell(cell),
             None => Err(Error::Io(std::io::ErrorKind::NotConnected)),
         };
@@ -313,6 +377,16 @@ impl Core {
         else {
             return;
         };
+        if self.circs[pos].closed.is_none()
+            && matches!(
+                cell.cmd,
+                cmd::RELAY | cmd::RELAY_EARLY | cmd::CREATED_FAST | cmd::CREATED2 | cmd::DESTROY
+            )
+        {
+            if let Some(l) = self.links.get_mut(link) {
+                l.circuit_cells_in = l.circuit_cells_in.wrapping_add(1);
+            }
+        }
         match cell.cmd {
             cmd::RELAY | cmd::RELAY_EARLY => {
                 let circ = &mut self.circs[pos];
@@ -446,8 +520,11 @@ impl Core {
     /// 500-cell window leaves a device with this little memory.
     fn rx_blocked(&self) -> bool {
         let high_water = crate::rt::limits().stream_high_water;
+        // A closed circuit's streams hold data nobody will read from this link: left in,
+        // they would stop every link, a new guard's included, until their handles go.
         self.circs
             .iter()
+            .filter(|c| c.closed.is_none())
             .flat_map(|c| c.streams.iter())
             .any(|s| s.inbuf.len() > high_water)
     }
@@ -551,13 +628,16 @@ pub fn pump(core: &Shared) {
     // A DESTROY goes at once; a dead stream's END waits like any task reply.
     c.bury();
     c.send_deferred();
-    for idx in 0..c.links.len() {
-        if let Some(link) = c.links[idx].as_ref() {
+    for pos in (0..c.links.len()).rev() {
+        let Some(idx) = c.links.id_at(pos) else {
+            continue;
+        };
+        if let Some(link) = c.links.get(idx) {
             link.report_congestion(idx);
         }
         // While the socket's buffer is full, take in only a few cells a turn: each may be
         // answered at once, and the answers queue in the outbox.
-        let congested = c.links[idx].as_ref().is_some_and(Link::congested);
+        let congested = c.links.get(idx).is_some_and(Link::congested);
         let limit = if congested {
             cells_per_turn.min(CONGESTED_CELLS_PER_TURN)
         } else {
@@ -565,11 +645,11 @@ pub fn pump(core: &Shared) {
         };
         for _ in 0..limit {
             // Checked before every cell: what a cell provokes is queued at once.
-            let backlogged = c.links[idx].as_ref().is_some_and(Link::backlogged);
+            let backlogged = c.links.get(idx).is_some_and(Link::backlogged);
             if c.rx_blocked() || backlogged {
                 break;
             }
-            let next = match c.links[idx].as_mut() {
+            let next = match c.links.get_mut(idx) {
                 Some(link) => link.next_cell(),
                 None => break,
             };
@@ -597,8 +677,11 @@ fn flush_locked(c: &mut Core) {
 }
 
 fn flush_links(c: &mut Core) {
-    for idx in 0..c.links.len() {
-        let result = match c.links[idx].as_mut() {
+    for pos in (0..c.links.len()).rev() {
+        let Some(idx) = c.links.id_at(pos) else {
+            continue;
+        };
+        let result = match c.links.get_mut(idx) {
             Some(link) => link.flush(),
             None => continue,
         };
@@ -628,8 +711,20 @@ impl Drop for Circuit {
     }
 }
 
+/// Why the circuits on a guard link that stopped answering were closed (see
+/// [`Circuit::create`]). A transport failure, not an [`Error::Timeout`]: every circuit on the
+/// link carries this as its close reason, and a task that waits on a circuit with a timeout of
+/// its own reads a `Timeout` as "nothing yet, wait again".
+pub const SILENT_GUARD: Error = Error::Io(std::io::ErrorKind::TimedOut);
+
+/// Whether a link received nothing for its circuits between two readings of
+/// `circuit_cells_in` (`None`: the link was gone).
+fn first_hop_silent(before: Option<u64>, after: Option<u64>) -> bool {
+    before.is_some() && before == after
+}
+
 impl Circuit {
-    fn new_on(core: &Shared, link: usize) -> Self {
+    pub(crate) fn new_on(core: &Shared, link: usize) -> Self {
         let (id, graveyard) = {
             let mut c = core.borrow_mut();
             (c.new_circ(link), c.graveyard.clone())
@@ -692,10 +787,7 @@ impl Circuit {
         let mut keys = [0u8; CIRC_KEYS_LEN];
         keys[..72].copy_from_slice(&k[20..]);
         keys[72..].copy_from_slice(&k[..20]);
-        core.borrow_mut()
-            .circ(circ.id)?
-            .crypto
-            .push(HopCrypto::relay_hop(&keys));
+        circ.install_hop(Ok(HopCrypto::relay_hop(&keys)))?;
         Ok(circ)
     }
 
@@ -709,12 +801,25 @@ impl Circuit {
         body[4..].copy_from_slice(&skin);
         let cell = Cell::with_payload(circ.id, cmd::CREATE2, &body);
         core.borrow_mut().send_cell(link, &cell)?;
-        let reply = circ.recv_ctrl(relay::X_CREATED, "CREATED2").await?;
+        let before = core.borrow().link(link).map(|l| l.circuit_cells_in);
+        let reply = circ.recv_ctrl(relay::X_CREATED, "CREATED2").await;
+        if matches!(reply, Err(Error::Timeout(_))) {
+            // Only the guard answers a CREATE2. If nothing at all came in for any circuit on
+            // its link while we waited, the link is dead without having said so (the station
+            // lost its network and TCP has not noticed): drop it, so the next circuit
+            // connects again instead of every build waiting out its timeout on it. Not while
+            // we had stopped reading it ourselves.
+            let mut c = core.borrow_mut();
+            let after = c.link(link).map(|l| l.circuit_cells_in);
+            let reading = !c.rx_blocked() && !c.link(link).is_some_and(Link::backlogged);
+            if reading && first_hop_silent(before, after) {
+                log::warn!("guard did not answer CREATE2 and its link is silent; reconnecting");
+                c.drop_link(link, SILENT_GUARD);
+            }
+        }
+        let reply = reply?;
         let keys = ntor.finish(&reply.data[2..66])?;
-        core.borrow_mut()
-            .circ(circ.id)?
-            .crypto
-            .push(HopCrypto::relay_hop(&keys));
+        circ.install_hop(Ok(HopCrypto::relay_hop(&keys)))?;
         Ok(circ)
     }
 
@@ -736,11 +841,25 @@ impl Circuit {
             return Err(Error::Proto("short EXTENDED2"));
         }
         let keys = ntor.finish(&reply.data[2..66])?;
-        self.core
-            .borrow_mut()
-            .circ(self.id)?
-            .crypto
-            .push(HopCrypto::relay_hop(&keys));
+        self.install_hop(Ok(HopCrypto::relay_hop(&keys)))
+    }
+
+    /// Add a hop whose handshake has completed. Without the memory for it the circuit alone
+    /// fails (closed, its keys freed, a DESTROY sent); other circuits are untouched and the
+    /// caller's usual retry builds another. From hudsonhrh's 4e95b75. `hop` is the hop's
+    /// state, or the failure to allocate it (the onion hop's SHA3 states).
+    fn install_hop(&self, hop: Result<HopCrypto>) -> Result<()> {
+        let mut c = self.core.borrow_mut();
+        let circ = c.circ(self.id)?;
+        if let Err(e) = hop.and_then(|hop| circ.crypto.try_push(hop)) {
+            circ.crypto = CircCrypto::default();
+            circ.closed = Some(e.clone());
+            let link = circ.link;
+            if c.link_alive(link) {
+                let _ = c.send_cell(link, &Cell::new(self.id, cmd::DESTROY));
+            }
+            return Err(e);
+        }
         Ok(())
     }
 
@@ -769,9 +888,9 @@ impl Circuit {
         keys: &[u8; crate::crypto::HS_KEYS_LEN],
         we_are_service: bool,
     ) -> Result<()> {
+        self.install_hop(HopCrypto::onion_hop(keys, we_are_service))?;
         let mut c = self.core.borrow_mut();
         let circ = c.circ(self.id)?;
-        circ.crypto.push(HopCrypto::onion_hop(keys, we_are_service));
         // The far end starts with fresh windows of its own.
         circ.deliver_window = CIRC_WINDOW_START;
         circ.package_window = CIRC_WINDOW_START;
@@ -1023,12 +1142,16 @@ impl Stream {
         let stream = circ.streams.iter().find(|s| s.id == self.id)?;
         let link = c.link(circ.link);
         let high_water = crate::rt::limits().stream_high_water;
-        let others_blocking = c.circs.iter().any(|other| {
-            other
-                .streams
+        // By the rule `rx_blocked` applies: a closed circuit's streams stop no reading.
+        let others_blocking =
+            c.circs
                 .iter()
-                .any(|s| s.inbuf.len() > high_water && (other.id, s.id) != (self.circ, self.id))
-        });
+                .filter(|other| other.closed.is_none())
+                .any(|other| {
+                    other.streams.iter().any(|s| {
+                        s.inbuf.len() > high_water && (other.id, s.id) != (self.circ, self.id)
+                    })
+                });
         Some(StreamStatus {
             stream_window: stream.package_window,
             circ_window: circ.package_window,
@@ -1259,7 +1382,8 @@ mod tests {
         core.add_circ(id, link);
         let circ = core.circ(id).unwrap();
         circ.crypto
-            .push(HopCrypto::relay_hop(&[7u8; CIRC_KEYS_LEN]));
+            .try_push(HopCrypto::relay_hop(&[7u8; CIRC_KEYS_LEN]))
+            .unwrap();
         circ.streams.push(StreamState::new(5, 0, true));
     }
 
@@ -1314,13 +1438,14 @@ mod tests {
         assert!(core.deferred.is_empty());
     }
 
-    /// A dropped link's replies can never be sent; they must not hold back stream data on a
-    /// link that later takes the same slot.
+    /// A dropped link's replies can never be sent: they go with it.
     #[test]
     fn a_dropped_link_takes_its_deferred_replies_with_it() {
         let shared = Core::new();
         let mut core = shared.borrow_mut();
-        circuit_with_id(&mut core, 0x8000_0001, 0);
+        let link = core.add_link(crate::link::loopback_test_link());
+        assert_eq!(link, 0);
+        circuit_with_id(&mut core, 0x8000_0001, link);
         defer(
             &mut core,
             0x8000_0001,
@@ -1328,8 +1453,188 @@ mod tests {
             5,
             Some(end_reason::DONE),
         );
-        assert!(core.deferred_for(0));
-        core.drop_link(0, Error::Io(std::io::ErrorKind::BrokenPipe));
-        assert!(!core.deferred_for(0));
+        assert!(core.deferred_for(link));
+        core.drop_link(link, Error::Io(std::io::ErrorKind::BrokenPipe));
+        assert!(!core.deferred_for(link));
+    }
+
+    /// From hudsonhrh's 4e95b75: a hop that cannot have its memory fails its own circuit
+    /// only, and another circuit can be built afterwards.
+    #[test]
+    fn a_failed_hop_allocation_retires_only_its_circuit() {
+        let core = Core::new();
+        // Only local circuit state is needed; both circuits name the same (absent) link.
+        let existing = Circuit::new_on(&core, 0);
+        existing
+            .install_hop(Ok(HopCrypto::relay_hop(&[2; CIRC_KEYS_LEN])))
+            .unwrap();
+        let failed = Circuit::new_on(&core, 0);
+        failed
+            .install_hop(Ok(HopCrypto::relay_hop(&[3; CIRC_KEYS_LEN])))
+            .unwrap();
+        let result =
+            crate::test_alloc::fail_one_allocation_of(crate::cell::HOP_STATE_BYTES, || {
+                failed.add_onion_hop(&[6; crate::crypto::HS_KEYS_LEN], true)
+            });
+        assert_eq!(result, Err(crate::util::OUT_OF_MEMORY));
+        assert_eq!(failed.check(), result);
+        assert_eq!(existing.kh(0).unwrap(), [2; 20]);
+        drop(failed);
+        core.borrow_mut().bury();
+        assert_eq!(core.borrow().circuit_count(), 1);
+        let retry = Circuit::new_on(&core, 0);
+        retry
+            .add_onion_hop(&[6; crate::crypto::HS_KEYS_LEN], true)
+            .unwrap();
+        assert_eq!(retry.hops(), 1);
+        assert!(existing.check().is_ok());
+    }
+
+    /// The onion hop's two SHA3 states are allocated fallibly too: without the memory for
+    /// one, the circuit alone fails, as it does without the memory for the hop.
+    #[test]
+    fn a_failed_onion_digest_allocation_retires_only_its_circuit() {
+        let core = Core::new();
+        let existing = Circuit::new_on(&core, 0);
+        existing
+            .install_hop(Ok(HopCrypto::relay_hop(&[2; CIRC_KEYS_LEN])))
+            .unwrap();
+        let failed = Circuit::new_on(&core, 0);
+        failed
+            .install_hop(Ok(HopCrypto::relay_hop(&[3; CIRC_KEYS_LEN])))
+            .unwrap();
+        let sha3 = core::mem::size_of::<sha3::Sha3_256>();
+        assert_ne!(sha3, crate::cell::HOP_STATE_BYTES);
+        let result = crate::test_alloc::fail_one_allocation_of(sha3, || {
+            failed.add_onion_hop(&[6; crate::crypto::HS_KEYS_LEN], true)
+        });
+        assert_eq!(result, Err(crate::util::OUT_OF_MEMORY));
+        assert_eq!(failed.check(), result);
+        assert!(existing.check().is_ok());
+        let retry = Circuit::new_on(&core, 0);
+        retry
+            .add_onion_hop(&[6; crate::crypto::HS_KEYS_LEN], true)
+            .unwrap();
+        assert_eq!(retry.hops(), 1);
+    }
+
+    /// A stream's status does not blame a closed circuit's unread data for reads that stop:
+    /// reading does not stop for it (see `rx_blocked`).
+    #[test]
+    fn a_closed_circuits_queued_data_is_not_reported_as_blocking_reads() {
+        let shared = Core::new();
+        let (old, mine) = {
+            let mut core = shared.borrow_mut();
+            let old = core.add_link(crate::link::loopback_test_link());
+            let full = core.new_circ(old);
+            let mut stream = StreamState::new(1, 0, true);
+            stream
+                .inbuf
+                .resize(crate::rt::limits().stream_high_water + 1, 0);
+            core.circ(full).unwrap().streams.push(stream);
+            let link = core.add_link(crate::link::loopback_test_link());
+            let mine = core.new_circ(link);
+            core.circ(mine)
+                .unwrap()
+                .streams
+                .push(StreamState::new(1, 0, true));
+            (old, mine)
+        };
+        let graveyard = shared.borrow().graveyard.clone();
+        let stream = Stream {
+            core: shared.clone(),
+            graveyard,
+            circ: mine,
+            id: 1,
+            hop: 0,
+        };
+        assert!(stream.status().unwrap().reads_blocked_by_other);
+        shared
+            .borrow_mut()
+            .drop_link(old, Error::Io(std::io::ErrorKind::BrokenPipe));
+        assert!(!shared.borrow().rx_blocked());
+        assert!(!stream.status().unwrap().reads_blocked_by_other);
+    }
+
+    // From hudsonhrh's 0414fa2 (pull request #1 on the fork), adapted.
+
+    /// A link that failed and is closed again later (by a refresh that used it, say) cannot
+    /// close the link that came after it.
+    #[test]
+    fn a_late_close_cannot_touch_a_replacement_link() {
+        let shared = Core::new();
+        let mut core = shared.borrow_mut();
+        let old = core.add_link(crate::link::loopback_test_link());
+        let other = core.add_link(crate::link::loopback_test_link());
+        core.drop_link(old, Error::Timeout("old guard"));
+        let replacement = core.add_link(crate::link::loopback_test_link());
+        assert_ne!(replacement, old);
+        core.drop_link(old, Error::Timeout("late close"));
+        assert!(core.link_alive(other));
+        assert!(core.link_alive(replacement));
+    }
+
+    /// Losing the network fails the circuits on every link, and a link made afterwards works.
+    #[test]
+    fn network_loss_fails_existing_circuits_and_leaves_replacement_usable() {
+        use crate::{link::loopback_test_link, netdir::MemScratch, tor::Tor};
+        let tor = Tor::new(Box::<MemScratch>::default(), [0; 32]);
+        let old_guard = tor.core().borrow_mut().add_link(loopback_test_link());
+        let old_mirror = tor.core().borrow_mut().add_link(loopback_test_link());
+        let intro = Circuit::new_on(tor.core(), old_guard);
+        let directory = Circuit::new_on(tor.core(), old_mirror);
+        tor.reset_transport();
+        assert!(intro.check().is_err());
+        assert!(directory.check().is_err());
+        assert!(!tor.core().borrow().link_alive(old_mirror));
+        let new_guard = tor.core().borrow_mut().add_link(loopback_test_link());
+        let replacement = Circuit::new_on(tor.core(), new_guard);
+        tor.core()
+            .borrow_mut()
+            .drop_link(old_guard, Error::Timeout("old circuit"));
+        assert!(replacement.check().is_ok());
+        assert!(tor.core().borrow().link_alive(new_guard));
+    }
+
+    /// Link padding is not a sign of a working link; a cell for an open circuit is.
+    #[test]
+    fn padding_does_not_count_as_a_working_circuit() {
+        let shared = Core::new();
+        let mut core = shared.borrow_mut();
+        let link = core.add_link(crate::link::loopback_test_link());
+        let circ = core.new_circ(link);
+        core.on_cell(link, Cell::new(0, cmd::PADDING));
+        core.on_cell(link, Cell::new(circ, cmd::PADDING));
+        assert_eq!(core.link(link).unwrap().circuit_cells_in, 0);
+        core.on_cell(link, Cell::new(circ, cmd::CREATED_FAST));
+        assert_eq!(core.link(link).unwrap().circuit_cells_in, 1);
+    }
+
+    #[test]
+    fn a_first_hop_timeout_needs_a_live_link_without_progress() {
+        assert!(first_hop_silent(Some(10), Some(10)));
+        assert!(!first_hop_silent(Some(10), Some(11)));
+        assert!(!first_hop_silent(Some(10), None));
+        assert!(!first_hop_silent(None, None));
+    }
+
+    /// Data a closed circuit's stream still holds does not stop reading on the link that
+    /// replaced its own.
+    #[test]
+    fn a_closed_circuits_queued_data_does_not_block_its_replacement() {
+        let shared = Core::new();
+        let mut core = shared.borrow_mut();
+        let old = core.add_link(crate::link::loopback_test_link());
+        let id = core.new_circ(old);
+        let mut stream = StreamState::new(1, 0, true);
+        stream
+            .inbuf
+            .resize(crate::rt::limits().stream_high_water + 1, 0);
+        core.circ(id).unwrap().streams.push(stream);
+        assert!(core.rx_blocked());
+        core.drop_link(old, Error::Timeout("test"));
+        core.add_link(crate::link::loopback_test_link());
+        assert!(!core.rx_blocked());
+        assert!(!core.circs[0].streams[0].inbuf.is_empty());
     }
 }

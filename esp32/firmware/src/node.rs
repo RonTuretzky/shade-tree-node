@@ -309,9 +309,13 @@ pub fn run(mut platform: Platform) -> Result<()> {
         });
     }
 
+    #[cfg(feature = "diag")]
+    start_probes(node.clone());
+
     let mut exec = Executor::new();
     let mut last_status = Instant::now();
     let mut last_wifi_check = Instant::now();
+    let mut wifi_up = true;
     let mut announced = false;
     // Since when the saved network has not answered; after 10 minutes, setup mode.
     let mut offline = shadenode_setup::device::Offline::default();
@@ -319,7 +323,12 @@ pub fn run(mut platform: Platform) -> Result<()> {
     // low-water mark since boot, which boot itself usually sets.
     let mut heap_low = usize::MAX;
     loop {
-        turn(tor.core(), &mut exec);
+        if wifi_up {
+            turn(tor.core(), &mut exec);
+        } else {
+            // Nothing to send or receive; a guard connect would only fail.
+            std::thread::sleep(Duration::from_millis(100));
+        }
         heap_low = heap_low.min(platform::heap_free());
         // The same low-water reading for the job reports (a refresh logs the lowest it saw).
         microtor::rt::note_heap();
@@ -349,17 +358,49 @@ pub fn run(mut platform: Platform) -> Result<()> {
             node.set_draining(platform::DRAIN.load(core::sync::atomic::Ordering::Relaxed));
             // A BOOT hold, released: restart into setup mode.
             crate::mode::button_service(&platform.nvs);
-            let connected = platform.wifi.is_connected();
-            if offline.check(connected, started.elapsed()) {
+            // Offline for too long (see `Offline`): back to setup mode.
+            if offline.check(platform.wifi.is_up(), started.elapsed()) {
                 crate::mode::reboot_into_setup(&platform.nvs, crate::mode::Entry::Unreachable);
             }
-            if !connected {
-                // The Tor link notices on its own and reconnects once the network is back.
-                match platform.wifi.reconnect() {
-                    Ok(_) => println!("WIFI state=reconnected"),
-                    Err(error) => println!("WIFI state=reconnect_failed msg=\"{error:#}\""),
+            #[cfg(feature = "diag")]
+            if platform::DIAG_WIFI_DROP.swap(false, core::sync::atomic::Ordering::Relaxed) {
+                if let Err(error) = platform.wifi.disconnect() {
+                    println!("WIFI state=disconnect_failed msg=\"{error:#}\"");
                 }
             }
+            if platform.wifi.is_up() {
+                wifi_up = true;
+            } else {
+                // The links are dead already: when the station leaves the network ESP-IDF
+                // takes its address away (esp_netif_down clears it), and lwIP aborts
+                // every TCP connection bound to the old address then, as it does when the
+                // address changes (tcp_netif_ip_addr_changed), so each link fails at its next
+                // read or write. Dropping them here only makes that happen now rather than at
+                // the first pump after reconnecting, and forgets the spare, the observed
+                // address and a guard search put off on the old network. What matters is
+                // above and below: `is_up` (associated and with an address), and not turning
+                // the loop while the network is down.
+                // The introduction points are rebuilt once it is back and the descriptor is
+                // published again, under the same onion address.
+                if wifi_up {
+                    tor.reset_transport();
+                    println!("WIFI state=lost tor_transport=reset");
+                }
+                wifi_up = match platform.wifi.reconnect() {
+                    Ok(ip) => {
+                        println!("WIFI state=reconnected ip={ip}");
+                        true
+                    }
+                    Err(error) => {
+                        println!("WIFI state=reconnect_failed msg=\"{error:#}\"");
+                        false
+                    }
+                };
+            }
+        }
+        // Published again after the network came back: say so again.
+        if announced && !service.is_published() {
+            announced = false;
         }
         if !announced && service.is_published() {
             announced = true;
@@ -377,7 +418,7 @@ pub fn run(mut platform: Platform) -> Result<()> {
                 "STATUS uptime_s={} unix={} wifi={} intro_points={} circuits={} tunnels={} admitted={} refused={} bytes_up={} bytes_down={} verify_ms={} rendezvous={} publishes={} refreshes={} refresh_failed={} consensus_left_s={} consensus_bytes={} roots={} sessions={} tickets={} draining={} heap_free={} heap_largest={} heap_low={} heap_min={} stack_free_min={}",
                 started.elapsed().as_secs(),
                 now_unix(),
-                platform.wifi.is_connected() as u8,
+                platform.wifi.is_up() as u8,
                 service.intro_count(),
                 tor.core().borrow().circuit_count(),
                 stats.tunnels_open,
@@ -406,4 +447,67 @@ pub fn run(mut platform: Platform) -> Result<()> {
             heap_low = usize::MAX;
         }
     }
+}
+
+/// The diagnostics' `proof-probe` and `heap-probe`, from hudsonhrh's 7ef647f and 20adc7b.
+/// `proof-probe` checks the fixture proof with the live verifier while the node serves.
+/// `heap-probe` runs twelve empty jobs on job tasks with an HTTPS job's stack, one at a
+/// time, logging the free heap after each (a task that leaked, as every finished
+/// `std::thread` did, would show as a steady fall), then samples the next six RPC calls.
+#[cfg(feature = "diag")]
+fn start_probes(node: Node) {
+    use core::sync::atomic::Ordering::Relaxed;
+    microtor::rt::spawn(async move {
+        loop {
+            microtor::rt::sleep(Duration::from_secs(1)).await;
+            if platform::DIAG_PROOF_PROBE.swap(false, Relaxed) {
+                let started = Instant::now();
+                match node.reference_proof_self_test().await {
+                    Ok(valid) => println!(
+                        "PROOF_PROBE valid={} elapsed_ms={}",
+                        valid as u8,
+                        started.elapsed().as_millis()
+                    ),
+                    Err(error) => println!("PROOF_PROBE error=\"{error}\""),
+                }
+            }
+            if !platform::DIAG_HEAP_PROBE.swap(false, Relaxed) {
+                continue;
+            }
+            // Holding the heavy slot keeps proof checks and background jobs out of it.
+            let _heavy = microtor::rt::heavy().await;
+            println!(
+                "HEAP_PROBE baseline free={} largest={}",
+                platform::heap_free(),
+                platform::heap_largest()
+            );
+            for index in 1..=12 {
+                let job = shadenode::worker::spawn_once(
+                    platform::rtos_spawn,
+                    "probe",
+                    node.config().http_stack,
+                    platform::stack_high_water,
+                );
+                let stack_free = match job {
+                    Ok(pending) => pending.wait().await,
+                    Err(error) => Err(error),
+                };
+                let stack_free = match stack_free {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        println!("HEAP_PROBE task_error=\"{error}\"");
+                        break;
+                    }
+                };
+                // Give the idle task the moment it needs to free the finished task.
+                microtor::rt::sleep(Duration::from_millis(200)).await;
+                println!(
+                    "HEAP_PROBE task={index} free={} largest={} task_stack_free_min={stack_free}",
+                    platform::heap_free(),
+                    platform::heap_largest()
+                );
+            }
+            crate::http::sample_next_rpc_calls();
+        }
+    });
 }

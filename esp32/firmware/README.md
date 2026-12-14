@@ -313,7 +313,7 @@ UART0, 115200 8N1. ESP-IDF log lines (`I (123) tag: ...`) are interleaved with s
 | `BENCH_ROUND` | one verification: time, heap dip |
 | `BENCH phase=...` | timings of one benchmark pass (`verify_ms` is the median) |
 | `BENCH_MEM phase=...` | heap and stack figures of that pass, in bytes |
-| `WIFI state=...` | `started`, `scanned`, `no_credentials`, `connected`, `connect_failed` |
+| `WIFI state=...` | `started`, `scanned`, `no_credentials`, `connected`, `connect_failed`; while serving `lost`, `reconnected`, `reconnect_failed` |
 | `SNTP` | whether the clock was set (only after a successful connect) |
 | `STACK` | never-used stack bytes of the main task and the two idle tasks |
 | `CONSOLE` | console replies |
@@ -340,7 +340,15 @@ image, not one to leave serving) the console also has `heap-blocks`, which print
 lines, the block layout of each region that has a free block of 2 KB or more; `hog <KB>
 [<piece KB>]`, which holds that much heap (in pieces of the given size, else one block;
 fallible allocations, so it takes what it can) until `hog 0`; `publish`, which publishes the
-descriptor again now; and `link-drop`, which drops the link to the guard so it is rebuilt.
+descriptor again now; `link-drop`, which drops the link to the guard so it is rebuilt; and
+`wifi-reconnect`, which leaves the Wi-Fi network once so the node's recovery can be watched
+(`WIFI state=lost tor_transport=reset`, then `WIFI state=reconnected`, the introduction points
+again and a publish under the same onion; `uptime_s` in STATUS keeps counting);
+`proof-probe`, which checks the fixture proof (`fixtures/proof.json`) with the live verifier
+while the node serves (`PROOF_PROBE valid=1 elapsed_ms=...`); and `heap-probe`, which runs
+twelve empty jobs on job tasks one after another and logs the free heap after each
+(`HEAP_PROBE task=N free=...`; a steady fall would be a leaking task, as every finished
+`std::thread` was), then the heap before and after each of the next six RPC calls.
 With those, a publish and a link rebuild were shown to fail cleanly and recover when memory
 was held back. The console has its own thread and answers while the main task is busy, in
 both modes; `refresh`, `publish` and `link-drop` act on the node and do nothing in setup mode.

@@ -23,7 +23,7 @@ brand-decentralpark = ["shadenode-setup/brand-decentralpark"]
 # Test-only console commands for provoking memory shortage and looking at the heap's layout
 # (`hog`, `heap-blocks`, `publish`, `link-drop`). Not for a node left serving: `hog` holds
 # memory until told otherwise, and `heap-blocks` formats with ordinary allocations.
-diag = []
+diag = ["shadenode/diag"]
 # One ShadeNet node per cellular modem on the LILYGO T-SIM7670G-S3 (onboard SIM7670G + one USB
 # PPP modem), each node's traffic through its own modem only, no Wi-Fi (src/multicell/). Build
 # it only with tools/build-multicell.sh, which adds the modem component and the board's

@@ -545,8 +545,25 @@ impl Node {
         .await
     }
 
-    /// Run the pairing off the event loop and wait for it.
+    /// Check the fixture proof with the live verifier, as a client's proof is checked (heavy
+    /// slot, task, stack, `proof check:` log line), while the node serves. For the
+    /// diagnostics' `proof-probe`; from hudsonhrh's 7ef647f. The node's own statistics
+    /// (`verify_ms_last`) are left to clients' proofs.
+    #[cfg(any(test, feature = "diag"))]
+    pub async fn reference_proof_self_test(&self) -> Result<bool, String> {
+        let job = self.state.borrow().verifier.reference_proof_job()?;
+        self.pairing_timed(job).await.0
+    }
+
+    /// Run the pairing of a client's proof off the event loop and wait for it.
     async fn pairing(&self, job: PairingJob) -> Result<bool, String> {
+        let (result, verify_ms) = self.pairing_timed(job).await;
+        self.state.borrow_mut().stats.verify_ms_last = verify_ms;
+        result
+    }
+
+    /// Run a pairing off the event loop; the result and how long it took, in ms.
+    async fn pairing_timed(&self, job: PairingJob) -> (Result<bool, String>, u64) {
         let _heavy = microtor::rt::heavy().await;
         let started = Instant::now();
         let outcome = self.heavy_job(move || job.run_timed()).await;
@@ -564,10 +581,8 @@ impl Node {
             }
             Err(e) => Err(format!("verifier unavailable: {e}")),
         };
-        let mut s = self.state.borrow_mut();
-        s.stats.verify_ms_last = verify_ms;
         note_progress();
-        result
+        (result, verify_ms)
     }
 
     fn gate_refusal(&self, refusal: Refusal) -> String {
@@ -1260,6 +1275,30 @@ fn canonical(verified: Verified) -> Verified {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The diagnostics' proof-probe checks the fixture proof as a client's would be checked,
+    /// and leaves the node's own statistics alone: `verify_ms_last` in the STATUS line is
+    /// the last client proof's.
+    #[test]
+    fn the_proof_probe_leaves_the_nodes_statistics_alone() {
+        let tor = microtor::tor::Tor::new(Box::<microtor::netdir::MemScratch>::default(), [1; 32]);
+        let service = OnionService::new(tor, &[2; 32], microtor::hs::ServiceConfig::default());
+        let node = Node::new(service, NodeConfig::default()).unwrap();
+        node.state.borrow_mut().stats.verify_ms_last = 12_345;
+        let out = Rc::new(RefCell::new(None));
+        let (n, o) = (node.clone(), out.clone());
+        spawn(async move {
+            *o.borrow_mut() = Some(n.reference_proof_self_test().await);
+        });
+        let mut exec = microtor::rt::Executor::new();
+        let started = Instant::now();
+        while out.borrow().is_none() && started.elapsed() < Duration::from_secs(120) {
+            exec.turn();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(out.borrow_mut().take(), Some(Ok(true)));
+        assert_eq!(node.stats().verify_ms_last, 12_345);
+    }
 
     #[test]
     fn envelope_depth_is_bounded_before_parsing() {

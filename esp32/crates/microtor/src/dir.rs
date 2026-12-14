@@ -1048,6 +1048,9 @@ pub async fn dir_get_with(
     let stream = circ.begin_dir().await?;
     let (request, mut response) = exchange(path, decode)?;
     stream.write_all(request.as_bytes()).await?;
+    // A microdescriptor batch's request is 4 KB: not held while the answer arrives (from
+    // hudsonhrh's 36292d4).
+    drop(request);
     let mut buf = try_vec(2048)?;
     buf.resize(2048, 0);
     let mut total = 0;
@@ -1077,8 +1080,9 @@ pub async fn dir_get_with(
 /// `POST path` with `body`; succeeds on a 200.
 pub async fn dir_post(circ: &Circuit, path: &str, body: &[u8]) -> Result<()> {
     let stream = circ.begin_dir().await?;
+    // A compressed answer is refused below, so none is offered (from hudsonhrh's b0b2830).
     let head = format!(
-        "POST {path} HTTP/1.0\r\nContent-Length: {}\r\n\r\n",
+        "POST {path} HTTP/1.0\r\nAccept-Encoding: identity\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).await?;
@@ -1147,6 +1151,41 @@ mod tests {
         );
         let _limit = crate::util::fail_allocations_above(2048);
         assert_eq!(get_request(&path, true).err(), Some(OUT_OF_MEMORY));
+    }
+
+    /// From hudsonhrh's b0b2830: an uncompressed document of any size streams through
+    /// without a large allocation (3.6 MB here, a consensus's size).
+    #[test]
+    fn an_identity_answer_streams_without_large_allocations() {
+        let chunk = [7u8; 2048];
+        let ((received, refused), largest) = crate::test_alloc::largest_allocation(|| {
+            let mut response = HttpResponse::new(Decode::Identity);
+            let mut bytes = 0;
+            let mut sink = |buf: &[u8]| {
+                bytes += buf.len();
+                Ok(())
+            };
+            response
+                .feed(
+                    b"HTTP/1.0 200 OK\r\nContent-Encoding: identity\r\n\r\n",
+                    &mut sink,
+                )
+                .unwrap();
+            for _ in 0..1800 {
+                response.feed(&chunk, &mut sink).unwrap();
+            }
+            let refused = HttpResponse::new(Decode::Identity).feed(
+                b"HTTP/1.0 200 OK\r\nContent-Encoding: deflate\r\n\r\n",
+                &mut |_| Ok(()),
+            );
+            (bytes, refused)
+        });
+        assert_eq!(received, 1800 * chunk.len());
+        assert_eq!(
+            refused,
+            Err(Error::Parse("compressed answer not asked for"))
+        );
+        assert!(largest < 4096, "allocated {largest} bytes");
     }
 
     /// A server may answer deflate whatever was asked. To a request that did not offer it,

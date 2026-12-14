@@ -343,6 +343,42 @@ pub fn wifi_credentials_clear(nvs: &EspDefaultNvsPartition) -> Result<bool> {
 /// started (and its buffers stay allocated) for as long as this value lives.
 pub struct WifiStation {
     wifi: BlockingWifi<EspWifi<'static>>,
+    /// Since when the station has been associated without an address, as the node's Wi-Fi
+    /// check saw it (see [`recovery`]).
+    address_missing_since: Option<Instant>,
+}
+
+/// How long a disconnect may take before reconnecting goes ahead anyway. The blocking
+/// `disconnect` waits for the driver's event with no limit.
+const DISCONNECT_WAIT: Duration = Duration::from_secs(3);
+/// How long one reconnect waits to be associated, and then for its address. The node's loop
+/// does nothing else meanwhile (it was 15 s each, plus the disconnect).
+const ASSOCIATE_WAIT: Duration = Duration::from_secs(10);
+const ADDRESS_WAIT: Duration = Duration::from_secs(10);
+/// How long a station may stay associated without an address before it leaves and joins
+/// again: DHCP that has not answered in this long is not going to.
+const ADDRESS_PATIENCE: Duration = Duration::from_secs(30);
+
+/// What to do about a station that is not up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recovery {
+    /// Still associated, only the address missing (DHCP pending): wait for it, bounded, and
+    /// leave the association alone.
+    WaitForAddress,
+    /// Not associated, or associated without an address for [`ADDRESS_PATIENCE`]: leave and
+    /// join again.
+    Reassociate,
+}
+
+/// Which [`Recovery`] a station needs. `address_missing_for`: how long it has been associated
+/// without an address. Tearing down an association whose DHCP was merely slow restarted
+/// DHCP each time, so a lease that took longer than one wait never arrived.
+fn recovery(associated: bool, address_missing_for: Duration) -> Recovery {
+    if associated && address_missing_for < ADDRESS_PATIENCE {
+        Recovery::WaitForAddress
+    } else {
+        Recovery::Reassociate
+    }
 }
 
 /// Result of one scan. SSIDs are deliberately not kept: the logs get shared.
@@ -374,7 +410,10 @@ impl WifiStation {
         // A node answers requests all day and is not on a battery; each circuit round trip
         // was costing about 330 ms with it on.
         sys::esp!(unsafe { sys::esp_wifi_set_ps(sys::wifi_ps_type_t_WIFI_PS_NONE) })?;
-        Ok(Self { wifi })
+        Ok(Self {
+            wifi,
+            address_missing_since: None,
+        })
     }
 
     /// Run one blocking active scan over all channels.
@@ -415,16 +454,66 @@ impl WifiStation {
         Ok(ip)
     }
 
-    pub fn is_connected(&self) -> bool {
-        self.wifi.is_connected().unwrap_or(false)
+    /// Associated and with an address: what the node needs. (Associated alone, which this
+    /// used to check, is also true while DHCP has not answered.)
+    pub fn is_up(&mut self) -> bool {
+        let up = self.wifi.is_up().unwrap_or(false);
+        if up {
+            self.address_missing_since = None;
+        }
+        up
     }
 
-    /// Associate again with the network already configured by `connect` (after the access
-    /// point dropped the station, or a first attempt timed out).
+    /// Leave the network, as a lost connection would (the diagnostics' `wifi-reconnect`).
+    #[cfg(feature = "diag")]
+    pub fn disconnect(&mut self) -> Result<()> {
+        self.leave()
+    }
+
+    /// Leave the network, waiting at most [`DISCONNECT_WAIT`] for the driver to say so.
+    fn leave(&mut self) -> Result<()> {
+        self.wifi
+            .wifi_mut()
+            .disconnect()
+            .context("wifi disconnect")?;
+        self.wifi
+            .wifi_wait_while(|| self.wifi.is_connected(), Some(DISCONNECT_WAIT))
+            .context("wifi disconnect")
+    }
+
+    /// Get the station up again with the network already configured by `connect` (after the
+    /// access point dropped it, a first attempt timed out, or DHCP has not answered); see
+    /// [`recovery`]. Blocks for at most 3 + 10 + 10 s.
     pub fn reconnect(&mut self) -> Result<Ipv4Addr> {
-        let _ = self.wifi.disconnect();
-        self.wifi.connect().context("wifi connect")?;
-        self.wifi.wait_netif_up().context("wait for DHCP")?;
+        let associated = self.wifi.is_connected().unwrap_or(false);
+        let missing_for = if associated {
+            self.address_missing_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+        } else {
+            Duration::ZERO
+        };
+        if recovery(associated, missing_for) == Recovery::Reassociate {
+            self.address_missing_since = None;
+            // Also ends an attempt the driver may still be making. Bounded, and the
+            // reconnect goes ahead whether or not the driver confirms it.
+            if let Err(error) = self.leave() {
+                log::debug!("{error:#}; reconnecting anyway");
+            }
+            self.wifi.wifi_mut().connect().context("wifi connect")?;
+            self.wifi
+                .wifi_wait_while(
+                    || self.wifi.is_connected().map(|up| !up),
+                    Some(ASSOCIATE_WAIT),
+                )
+                .context("wifi connect")?;
+            // DHCP's patience counts from here.
+            self.address_missing_since = Some(Instant::now());
+        }
+        self.wifi
+            .ip_wait_while(|| self.wifi.is_up().map(|up| !up), Some(ADDRESS_WAIT))
+            .context("wait for DHCP")?;
+        self.address_missing_since = None;
         Ok(self.wifi.wifi().sta_netif().get_ip_info()?.ip)
     }
 }
@@ -459,7 +548,7 @@ const CONSOLE_STACK: usize = 6144;
 #[cfg(not(feature = "diag"))]
 const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | setup [unreachable] | status | reboot | help";
 #[cfg(feature = "diag")]
-const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | setup [unreachable] | status | reboot | help | diagnostics: heap-blocks | hog <KB> [<piece KB>] | publish | link-drop";
+const CONSOLE_HELP: &str = "commands: wifi <ssid> [password] | wifi-clear | set <key> <value> | get <key> | unset <key> | drain on|off | refresh [deflate|identity] | heap | heap-regions | setup [unreachable] | status | reboot | help | diagnostics: heap-blocks | hog <KB> [<piece KB>] | publish | link-drop | wifi-reconnect | proof-probe | heap-probe";
 
 /// The operator's drain switch (`drain on` / `drain off`), read by the node loop. Not stored:
 /// a reboot clears it.
@@ -486,6 +575,18 @@ pub static DIAG_PUBLISH: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 #[cfg(feature = "diag")]
 pub static DIAG_LINK_DROP: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// Diagnostics: check the fixture proof with the live verifier (`proof-probe`); run twelve
+/// empty jobs on job tasks, then sample the next six RPC calls' heap (`heap-probe`).
+#[cfg(feature = "diag")]
+pub static DIAG_PROOF_PROBE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+#[cfg(feature = "diag")]
+pub static DIAG_HEAP_PROBE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+/// Diagnostics: leave the Wi-Fi network once and let the node recover (`wifi-reconnect`).
+#[cfg(feature = "diag")]
+pub static DIAG_WIFI_DROP: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 /// Node settings the console may store (see `node.rs` for what each means), and the keys of
@@ -772,6 +873,21 @@ fn console_command(command: &str, nvs: &EspDefaultNvsPartition) -> Result<()> {
                 heap_free(),
                 heap_largest()
             );
+        }
+        #[cfg(feature = "diag")]
+        "proof-probe" => {
+            DIAG_PROOF_PROBE.store(true, core::sync::atomic::Ordering::Relaxed);
+            println!("CONSOLE ok cmd=proof-probe queued=1");
+        }
+        #[cfg(feature = "diag")]
+        "heap-probe" => {
+            DIAG_HEAP_PROBE.store(true, core::sync::atomic::Ordering::Relaxed);
+            println!("CONSOLE ok cmd=heap-probe queued=1");
+        }
+        #[cfg(feature = "diag")]
+        "wifi-reconnect" => {
+            DIAG_WIFI_DROP.store(true, core::sync::atomic::Ordering::Relaxed);
+            println!("CONSOLE ok cmd=wifi-reconnect queued=1");
         }
         #[cfg(feature = "diag")]
         "hog" => {

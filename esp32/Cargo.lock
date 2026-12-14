@@ -963,6 +963,7 @@ name = "microtor"
 version = "0.1.0"
 dependencies = [
  "aes",
+ "allocator-api2",
  "ctr",
  "curve25519-dalek",
  "ed25519-dalek",

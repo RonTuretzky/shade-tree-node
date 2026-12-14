@@ -331,6 +331,9 @@ pub struct Link {
     pub peer_time: u32,
     pub link_version: u16,
     pub last_rx: Instant,
+    /// Cells received for circuits that were open (relay cells, CREATED, DESTROY); padding
+    /// and cells for unknown circuits do not count. See `first_hop_silent` in `circuit`.
+    pub(crate) circuit_cells_in: u64,
 }
 
 impl Link {
@@ -348,10 +351,10 @@ impl Link {
         // and no relay sees a connection that was never going to be used.
         let mut read_buf = crate::util::try_vec(TLS_READ_BUF)?;
         read_buf.resize(TLS_READ_BUF, 0);
-        let mut read_buf = read_buf.into_boxed_slice();
+        let read_buf = read_buf.into_boxed_slice();
         let mut write_buf = crate::util::try_vec(TLS_WRITE_BUF)?;
         write_buf.resize(TLS_WRITE_BUF, 0);
-        let mut write_buf = write_buf.into_boxed_slice();
+        let write_buf = write_buf.into_boxed_slice();
         let outbox = Rc::new(RefCell::new(Outbox::new()?));
         let stream = lane.connect(SocketAddr::V4(peer), timeout).map_err(|e| {
             if lane.is_bound() {
@@ -366,6 +369,30 @@ impl Link {
             },
             false => None,
         };
+        let mut link = Self::assemble(peer, stream, lane_addr, read_buf, write_buf, outbox)?;
+        let config = TlsConfig::new();
+        link.tls
+            .open(TlsContext::new(
+                &config,
+                UnsecureProvider::new::<Aes128GcmSha256>(SysRng),
+            ))
+            .map_err(|e| {
+                log::debug!("tls open to {peer} failed: {e:?}");
+                Error::Tls
+            })?;
+        link.handshake()?;
+        Ok(link)
+    }
+
+    /// A link over `stream` with the buffers given, before any handshake.
+    fn assemble(
+        peer: SocketAddrV4,
+        stream: TcpStream,
+        lane_addr: Option<Ipv4Addr>,
+        mut read_buf: Box<[u8]>,
+        mut write_buf: Box<[u8]>,
+        outbox: Rc<RefCell<Outbox>>,
+    ) -> Result<Self> {
         stream.set_nodelay(true).ok();
         stream.set_nonblocking(true)?;
         let stream = Rc::new(stream);
@@ -382,19 +409,9 @@ impl Link {
             stream: stream.clone(),
             outbox: outbox.clone(),
         };
-        let mut tls: TlsConnection<'static, Sock, Aes128GcmSha256> =
+        let tls: TlsConnection<'static, Sock, Aes128GcmSha256> =
             TlsConnection::new(sock, read_ref, write_ref);
-        let config = TlsConfig::new();
-        tls.open(TlsContext::new(
-            &config,
-            UnsecureProvider::new::<Aes128GcmSha256>(SysRng),
-        ))
-        .map_err(|e| {
-            log::debug!("tls open to {peer} failed: {e:?}");
-            Error::Tls
-        })?;
-
-        let mut link = Self {
+        Ok(Self {
             tls,
             _read_buf: read_buf,
             _write_buf: write_buf,
@@ -409,9 +426,8 @@ impl Link {
             peer_time: 0,
             link_version: 0,
             last_rx: Instant::now(),
-        };
-        link.handshake()?;
-        Ok(link)
+            circuit_cells_in: 0,
+        })
     }
 
     fn handshake(&mut self) -> Result<()> {
@@ -593,6 +609,26 @@ impl Link {
             }
         }
     }
+}
+
+/// A link over a loopback connection that has had no handshake, for tests of the link table
+/// and of what happens to circuits when links go.
+#[cfg(test)]
+pub(crate) fn loopback_test_link() -> Link {
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let SocketAddr::V4(peer) = listener.local_addr().unwrap() else {
+        unreachable!()
+    };
+    let buf = |n: usize| vec![0u8; n].into_boxed_slice();
+    Link::assemble(
+        peer,
+        TcpStream::connect(peer).unwrap(),
+        None,
+        buf(TLS_READ_BUF),
+        buf(TLS_WRITE_BUF),
+        Rc::new(RefCell::new(Outbox::new().unwrap())),
+    )
+    .unwrap()
 }
 
 #[cfg(test)]

@@ -43,8 +43,51 @@ fn connection() -> Result<EspHttpConnection, String> {
     .map_err(|e| e.to_string())
 }
 
+/// RPC calls still to be sampled for the diagnostics' `heap-probe`.
+#[cfg(feature = "diag")]
+static RPC_HEAP_SAMPLES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Log the free heap before and after each of the next six ordinary RPC calls (none is
+/// made for the purpose). From hudsonhrh's 20adc7b.
+#[cfg(feature = "diag")]
+pub fn sample_next_rpc_calls() {
+    RPC_HEAP_SAMPLES.store(6, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl Http for EspHttp {
+    #[cfg(feature = "diag")]
     fn post_json(&self, url: &str, body: &str) -> Result<String, String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let sampled = RPC_HEAP_SAMPLES
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            .is_ok();
+        let before = crate::platform::heap_free();
+        let reply = self.post_json_once(url, body);
+        if sampled {
+            println!(
+                "HEAP_PROBE rpc_ok={} before={before} after={} reply_capacity={}",
+                reply.is_ok() as u8,
+                crate::platform::heap_free(),
+                reply
+                    .as_ref()
+                    .map_or_else(String::capacity, String::capacity)
+            );
+        }
+        reply
+    }
+
+    #[cfg(not(feature = "diag"))]
+    fn post_json(&self, url: &str, body: &str) -> Result<String, String> {
+        self.post_json_once(url, body)
+    }
+
+    fn get_status(&self, url: &str) -> Result<(u16, bool), String> {
+        self.get_status_once(url)
+    }
+}
+
+impl EspHttp {
+    fn post_json_once(&self, url: &str, body: &str) -> Result<String, String> {
         make_room()?;
         let mut conn = connection()?;
         let length = body.len().to_string();
@@ -78,7 +121,7 @@ impl Http for EspHttp {
         String::from_utf8(out).map_err(|_| "response is not UTF-8".to_string())
     }
 
-    fn get_status(&self, url: &str) -> Result<(u16, bool), String> {
+    fn get_status_once(&self, url: &str) -> Result<(u16, bool), String> {
         make_room()?;
         let mut conn = connection()?;
         let headers = [

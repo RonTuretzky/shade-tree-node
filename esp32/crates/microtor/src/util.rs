@@ -443,6 +443,20 @@ mod tests {
         }
     }
 
+    /// From hudsonhrh's 5693eed: with the room already there, wrapping allocates nothing
+    /// (no whole encoding first).
+    #[test]
+    fn base64_lines_into_room_allocate_nothing() {
+        for len in [0usize, 1, 2, 47, 48, 49, 95, 96, 97, 10_048] {
+            let data: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let mut out = String::with_capacity(len.div_ceil(48) * 65);
+            let (result, peak) =
+                crate::test_alloc::largest_allocation(|| b64_lines(&data, &mut out));
+            result.unwrap();
+            assert_eq!(peak, 0, "len {len}");
+        }
+    }
+
     #[test]
     fn base64_decodes_in_place_like_into_a_new_buffer() {
         for len in [0usize, 1, 2, 3, 47, 48, 49, 1000] {

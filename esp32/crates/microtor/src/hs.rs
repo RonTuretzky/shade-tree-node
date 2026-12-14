@@ -433,6 +433,8 @@ struct State {
     stats: ServiceStats,
     /// At least one descriptor upload has succeeded since the last change.
     reachable: bool,
+    /// [`Tor::transport_resets`] when the publish that made the service reachable began.
+    published_resets: u64,
     /// A refresh asked for from outside (the console), not yet started.
     refresh_requested: Option<RefreshMode>,
 }
@@ -482,6 +484,7 @@ impl OnionService {
                 seen_cookies: VecDeque::new(),
                 stats: ServiceStats::default(),
                 reachable: false,
+                published_resets: 0,
                 refresh_requested: None,
             })),
         }
@@ -503,9 +506,14 @@ impl OnionService {
         self.state.borrow().stats.clone()
     }
 
-    /// True once a descriptor naming live introduction points has been uploaded.
+    /// True once a descriptor naming live introduction points has been uploaded, and none
+    /// of its introduction points has been lost with the transport since: after
+    /// [`Tor::reset_transport`] it is false until a descriptor built afterwards has landed.
+    /// (It used to stay true through an outage, and an announce could name the service while
+    /// its published descriptor still listed the dead introduction points.)
     pub fn is_published(&self) -> bool {
-        self.state.borrow().reachable
+        let s = self.state.borrow();
+        s.reachable && s.published_resets == self.tor.transport_resets()
     }
 
     /// Give memory back when the application cannot get what it needs: close the rendezvous
@@ -851,25 +859,27 @@ impl OnionService {
     async fn intro_task(self, slot: usize) {
         let mut attempt = 0u32;
         loop {
-            match self.intro_once(slot).await {
-                Ok(()) => attempt = 0,
-                Err(e) => {
-                    log::info!("introduction point {slot}: {e}");
-                    attempt += 1;
-                }
-            }
-            {
+            let e = match self.intro_once(slot).await {
+                Ok(never) => match never {},
+                Err(e) => e,
+            };
+            log::info!("introduction point {slot}: {e}");
+            let held = {
                 let mut s = self.state.borrow_mut();
                 s.intro_relays[slot] = None;
-                if s.intros[slot].take().is_some() {
+                let lost = s.intros[slot].take();
+                if lost.is_some() {
                     s.dirty = true;
                 }
-            }
-            sleep(backoff(attempt.min(5))).await;
+                lost.map(|intro| intro.age())
+            };
+            attempt = next_intro_attempt(attempt, held);
+            sleep(backoff(attempt)).await;
         }
     }
 
-    async fn intro_once(&self, slot: usize) -> Result<()> {
+    /// Runs until the introduction point is lost, which is the only way it ends.
+    async fn intro_once(&self, slot: usize) -> Result<core::convert::Infallible> {
         // Avoid relays other slots already use or are building to.
         let used: Vec<RelayInfo> = self
             .state
@@ -1101,7 +1111,12 @@ impl OnionService {
         );
         slot.idle_since.set(Instant::now());
         slot.joined.set(true);
+        self.serve_streams(&circ, slot).await
+    }
 
+    /// Hand the client's streams on a joined rendezvous circuit to the application until the
+    /// client closes it, it sits idle for [`REND_IDLE`], or its slot is given away.
+    async fn serve_streams(&self, circ: &Circuit, slot: &RendSlot) -> Result<()> {
         let mut idle_since = Instant::now();
         loop {
             if slot.evicted.get() {
@@ -1123,7 +1138,10 @@ impl OnionService {
                         s.incoming.push_back(pending);
                     }
                 }
-                Err(Error::Timeout(_)) => {
+                // A second with no new stream on a circuit that is still open. A closed
+                // circuit answers at once, and its close reason can itself be a timeout: taken
+                // for an idle second, that spun this loop without yielding until REND_IDLE.
+                Err(Error::Timeout(_)) if circ.check().is_ok() => {
                     let busy = circ.stream_count() > 0;
                     slot.busy.set(busy);
                     if busy {
@@ -1144,6 +1162,7 @@ impl OnionService {
     async fn publish(&self) {
         let _turn = crate::rt::background().await;
         let now = now_unix();
+        let resets = self.tor.transport_resets();
         let (intros, jobs) = {
             let mut s = self.state.borrow_mut();
             s.dirty = false;
@@ -1236,19 +1255,26 @@ impl OnionService {
             ok += tally.borrow().0;
             failed += tally.borrow().1;
         }
+        self.uploads_done(resets, ok, failed);
+        log::info!(
+            "descriptor published to {ok} directories ({failed} failed), {} introduction points",
+            intros.len()
+        );
+    }
+
+    /// What a publish that began after `resets` transport resets achieved: `ok` uploads that
+    /// landed, `failed` that did not.
+    fn uploads_done(&self, resets: u64, ok: u64, failed: u64) {
         let mut s = self.state.borrow_mut();
         s.stats.uploads_ok += ok;
         s.stats.uploads_failed += failed;
         if ok > 0 {
             s.reachable = true;
+            s.published_resets = resets;
         } else {
             // Nothing landed: try again soon.
             s.dirty = true;
         }
-        log::info!(
-            "descriptor published to {ok} directories ({failed} failed), {} introduction points",
-            intros.len()
-        );
     }
 
     async fn upload(&self, dir: &RelayInfo, descriptor: &Descriptor) -> Result<()> {
@@ -1493,9 +1519,30 @@ async fn connect_via(
 }
 
 impl IntroSlot {
-    #[allow(dead_code)]
     fn age(&self) -> Duration {
         self.established.elapsed()
+    }
+}
+
+/// The longest wait before an introduction point is built again: `backoff(5)`, 64 s.
+const INTRO_BACKOFF_MAX: u32 = 5;
+
+/// How long an introduction point must have been up for its loss to start the backoff
+/// afresh: as long as the longest wait, so a relay that keeps accepting and then dropping
+/// the circuit never has it rebuilt more often than a fully backed-off slot would.
+const INTRO_HEALTHY: Duration = Duration::from_secs(2 << INTRO_BACKOFF_MAX);
+
+/// The backoff step after an introduction point is lost or fails to come up. `held`: how long
+/// it had been established, `None` if it never was. One that held for [`INTRO_HEALTHY`]
+/// counts as the first failure since boot; anything shorter as one more in a row. The reset
+/// used to be on an `Ok` that the introduction loop never returns, so after five losses a
+/// slot waited 64 s before every rebuild for the rest of the node's life, every recovery
+/// from a lost network included.
+fn next_intro_attempt(attempt: u32, held: Option<Duration>) -> u32 {
+    if held.is_some_and(|h| h >= INTRO_HEALTHY) {
+        1
+    } else {
+        attempt.saturating_add(1).min(INTRO_BACKOFF_MAX)
     }
 }
 
@@ -2125,5 +2172,110 @@ mod tests {
         // Memory granted: the slot follows.
         let got = run(async { room_then_heavy(async { Ok(()) }).await.map(drop) });
         assert_eq!(got, Ok(()));
+    }
+
+    /// A transport reset takes the service off the air until a publish begun after it lands;
+    /// one begun before it, or one that landed nowhere, does not put it back.
+    #[test]
+    fn a_transport_reset_unpublishes_until_the_next_publish() {
+        let svc = service();
+        assert!(!svc.is_published());
+        let before = svc.tor().transport_resets();
+        svc.uploads_done(before, 3, 1);
+        assert!(svc.is_published());
+        svc.tor().reset_transport();
+        assert!(!svc.is_published());
+        svc.uploads_done(before, 2, 0);
+        assert!(!svc.is_published(), "a publish begun before the reset");
+        let after = svc.tor().transport_resets();
+        svc.uploads_done(after, 0, 4);
+        assert!(!svc.is_published(), "nothing landed");
+        svc.uploads_done(after, 1, 3);
+        assert!(svc.is_published());
+    }
+
+    /// Introduction points that fail to come up, or come up and drop at once, back off to
+    /// 64 s; one that held for 64 s starts the backoff afresh, so a node that lost its
+    /// network rebuilds after 4 s however many losses came before.
+    #[test]
+    fn the_intro_backoff_resets_after_a_healthy_introduction_point() {
+        assert_eq!(INTRO_HEALTHY, backoff(INTRO_BACKOFF_MAX));
+        let mut attempt = 0;
+        let mut waits = Vec::new();
+        for held in [
+            None,
+            Some(Duration::ZERO),
+            None,
+            Some(Duration::from_secs(1)),
+            None,
+            None,
+        ] {
+            attempt = next_intro_attempt(attempt, held);
+            waits.push(backoff(attempt).as_secs());
+        }
+        assert_eq!(waits, [4, 8, 16, 32, 64, 64]);
+        // Just short of healthy: still backing off.
+        let short = next_intro_attempt(attempt, Some(INTRO_HEALTHY - Duration::from_millis(1)));
+        assert_eq!(backoff(short), Duration::from_secs(64));
+        // Held for an hour, then lost with the network: the first wait again.
+        let healthy = next_intro_attempt(attempt, Some(Duration::from_secs(3600)));
+        assert_eq!(backoff(healthy), Duration::from_secs(4));
+        // And a relay that accepts and drops after that backs off from there.
+        assert_eq!(
+            backoff(next_intro_attempt(healthy, Some(Duration::ZERO))),
+            Duration::from_secs(8)
+        );
+    }
+
+    /// A joined rendezvous circuit closed underneath its wait for streams ends that wait on
+    /// the next turn, whatever the close reason. A circuit closed with a timeout as its reason
+    /// (the silent-guard drop used one) answered every wait at once with that timeout, which
+    /// the loop took for an idle second: one executor turn then spun until `REND_IDLE`, 60 s
+    /// with no pump, no Wi-Fi check and no status line.
+    #[test]
+    fn a_closed_rendezvous_circuit_ends_its_wait_at_once() {
+        for reason in [
+            Error::Timeout("closed with a timeout"),
+            crate::circuit::SILENT_GUARD,
+            Error::Closed(end_reason::DESTROY),
+        ] {
+            let svc = service();
+            let core = svc.tor().core().clone();
+            let link = core
+                .borrow_mut()
+                .add_link(crate::link::loopback_test_link());
+            let circ = Circuit::new_on(&core, link);
+            let slot = Rc::new(RendSlot {
+                joined: Cell::new(true),
+                busy: Cell::new(false),
+                idle_since: Cell::new(Instant::now()),
+                evicted: Cell::new(false),
+            });
+            let out: Rc<RefCell<Option<Result<()>>>> = Rc::default();
+            let (o, s) = (out.clone(), slot.clone());
+            spawn(async move {
+                let result = svc.serve_streams(&circ, &s).await;
+                *o.borrow_mut() = Some(result);
+            });
+            let mut exec = Executor::new();
+            // Waiting for a stream on an open circuit.
+            for _ in 0..5 {
+                exec.turn();
+            }
+            assert!(out.borrow().is_none());
+            core.borrow_mut().drop_link(link, reason.clone());
+            let started = Instant::now();
+            exec.turn();
+            let took = started.elapsed();
+            assert!(
+                took < Duration::from_millis(500),
+                "one turn took {took:?} after a close with {reason:?}"
+            );
+            let ended = out.borrow_mut().take().expect("the wait did not end");
+            match reason {
+                Error::Closed(_) => assert_eq!(ended, Ok(())),
+                other => assert_eq!(ended, Err(other)),
+            }
+        }
     }
 }
