@@ -367,6 +367,9 @@ fn flood(limits: Limits, circuits: usize) {
                             continue;
                         }
                     }
+                    // A quiet moment on a circuit still open; a closed one ends the task,
+                    // whatever its close reason (a timeout reason would answer every wait).
+                    Err(microtor::Error::Timeout(_)) if circ.check().is_err() => return,
                     Err(microtor::Error::Timeout(_)) if !held.is_empty() => {}
                     Err(microtor::Error::Timeout(_)) => continue,
                     Err(_) => return,

@@ -711,6 +711,12 @@ impl Drop for Circuit {
     }
 }
 
+/// Why the circuits on a guard link that stopped answering were closed (see
+/// [`Circuit::create`]). A transport failure, not an [`Error::Timeout`]: every circuit on the
+/// link carries this as its close reason, and a task that waits on a circuit with a timeout of
+/// its own reads a `Timeout` as "nothing yet, wait again".
+pub const SILENT_GUARD: Error = Error::Io(std::io::ErrorKind::TimedOut);
+
 /// Whether a link received nothing for its circuits between two readings of
 /// `circuit_cells_in` (`None`: the link was gone).
 fn first_hop_silent(before: Option<u64>, after: Option<u64>) -> bool {
@@ -718,7 +724,7 @@ fn first_hop_silent(before: Option<u64>, after: Option<u64>) -> bool {
 }
 
 impl Circuit {
-    fn new_on(core: &Shared, link: usize) -> Self {
+    pub(crate) fn new_on(core: &Shared, link: usize) -> Self {
         let (id, graveyard) = {
             let mut c = core.borrow_mut();
             (c.new_circ(link), c.graveyard.clone())
@@ -808,7 +814,7 @@ impl Circuit {
             let reading = !c.rx_blocked() && !c.link(link).is_some_and(Link::backlogged);
             if reading && first_hop_silent(before, after) {
                 log::warn!("guard did not answer CREATE2 and its link is silent; reconnecting");
-                c.drop_link(link, Error::Timeout("silent guard"));
+                c.drop_link(link, SILENT_GUARD);
             }
         }
         let reply = reply?;

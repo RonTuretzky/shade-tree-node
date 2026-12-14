@@ -1101,7 +1101,12 @@ impl OnionService {
         );
         slot.idle_since.set(Instant::now());
         slot.joined.set(true);
+        self.serve_streams(&circ, slot).await
+    }
 
+    /// Hand the client's streams on a joined rendezvous circuit to the application until the
+    /// client closes it, it sits idle for [`REND_IDLE`], or its slot is given away.
+    async fn serve_streams(&self, circ: &Circuit, slot: &RendSlot) -> Result<()> {
         let mut idle_since = Instant::now();
         loop {
             if slot.evicted.get() {
@@ -1123,7 +1128,10 @@ impl OnionService {
                         s.incoming.push_back(pending);
                     }
                 }
-                Err(Error::Timeout(_)) => {
+                // A second with no new stream on a circuit that is still open. A closed
+                // circuit answers at once, and its close reason can itself be a timeout: taken
+                // for an idle second, that spun this loop without yielding until REND_IDLE.
+                Err(Error::Timeout(_)) if circ.check().is_ok() => {
                     let busy = circ.stream_count() > 0;
                     slot.busy.set(busy);
                     if busy {
@@ -2125,5 +2133,57 @@ mod tests {
         // Memory granted: the slot follows.
         let got = run(async { room_then_heavy(async { Ok(()) }).await.map(drop) });
         assert_eq!(got, Ok(()));
+    }
+
+    /// A joined rendezvous circuit closed underneath its wait for streams ends that wait on
+    /// the next turn, whatever the close reason. A circuit closed with a timeout as its reason
+    /// (the silent-guard drop used one) answered every wait at once with that timeout, which
+    /// the loop took for an idle second: one executor turn then spun until `REND_IDLE`, 60 s
+    /// with no pump, no Wi-Fi check and no status line.
+    #[test]
+    fn a_closed_rendezvous_circuit_ends_its_wait_at_once() {
+        for reason in [
+            Error::Timeout("closed with a timeout"),
+            crate::circuit::SILENT_GUARD,
+            Error::Closed(end_reason::DESTROY),
+        ] {
+            let svc = service();
+            let core = svc.tor().core().clone();
+            let link = core
+                .borrow_mut()
+                .add_link(crate::link::loopback_test_link());
+            let circ = Circuit::new_on(&core, link);
+            let slot = Rc::new(RendSlot {
+                joined: Cell::new(true),
+                busy: Cell::new(false),
+                idle_since: Cell::new(Instant::now()),
+                evicted: Cell::new(false),
+            });
+            let out: Rc<RefCell<Option<Result<()>>>> = Rc::default();
+            let (o, s) = (out.clone(), slot.clone());
+            spawn(async move {
+                let result = svc.serve_streams(&circ, &s).await;
+                *o.borrow_mut() = Some(result);
+            });
+            let mut exec = Executor::new();
+            // Waiting for a stream on an open circuit.
+            for _ in 0..5 {
+                exec.turn();
+            }
+            assert!(out.borrow().is_none());
+            core.borrow_mut().drop_link(link, reason.clone());
+            let started = Instant::now();
+            exec.turn();
+            let took = started.elapsed();
+            assert!(
+                took < Duration::from_millis(500),
+                "one turn took {took:?} after a close with {reason:?}"
+            );
+            let ended = out.borrow_mut().take().expect("the wait did not end");
+            match reason {
+                Error::Closed(_) => assert_eq!(ended, Ok(())),
+                other => assert_eq!(ended, Err(other)),
+            }
+        }
     }
 }
