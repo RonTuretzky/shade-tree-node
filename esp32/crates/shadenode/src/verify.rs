@@ -151,6 +151,9 @@ impl Verifier {
     /// A pairing job for the fixture proof (`firmware/fixtures/proof.json`, valid under the
     /// built-in key), for the diagnostics' `proof-probe`: the live verifier, its task and its
     /// stack, checked on a serving node. Touches no admission state. From hudsonhrh's 7ef647f.
+    /// Only in a diagnostics build (and the tests): a release image carries neither the
+    /// fixture nor this.
+    #[cfg(any(test, feature = "diag"))]
     pub fn reference_proof_job(&self) -> Result<PairingJob, String> {
         let fixture: Value =
             serde_json::from_slice(include_bytes!("../../../firmware/fixtures/proof.json"))

@@ -5,6 +5,11 @@ edition = "2021"
 license = "MIT"
 description = "A ShadeNet Shade Tree node (proof-gated Tor egress) small enough for an ESP32"
 
+[features]
+# Diagnostics for the firmware's diagnostics build (`proof-probe`): the fixture proof and
+# the self-test that checks it.
+diag = []
+
 [dependencies]
 microtor = { path = "../microtor" }
 # Same proof stack as crates/shadenet-rln (ark 0.5), verification only.
