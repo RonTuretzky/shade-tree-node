@@ -186,7 +186,8 @@ benchmarks of the verifier.
   all as soon as it sees the loss anyway (`Tor::reset_transport`), which only makes that
   happen then rather than at the first pump after reconnecting. The consensus and the guard
   stay; once the network is back the introduction points are rebuilt and the descriptor is
-  published again under the same onion address. Until it is, the service does not count as
+  published again under the same onion address (once all are back, or 10 s after the first,
+  so that one descriptor covers them rather than one for each). Until it is, the service does not count as
   published: no announce goes to an Elder, and `NODE state=published` is printed again when it
   is. (The service counts as published while at least one introduction point named in the
   last descriptor that landed is up, so the same holds when the points go without the

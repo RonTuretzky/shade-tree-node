@@ -761,7 +761,10 @@ impl OnionService {
             let svc = self.clone();
             spawn(async move { svc.intro_task(slot).await });
         }
-        let started = Instant::now();
+        // When the grace for publishing with fewer than every introduction point began, and
+        // how long it is (see [`enough_to_publish`]).
+        let mut grace_from = Instant::now();
+        let mut grace = PUBLISH_GRACE;
         let mut schedule = RefreshSchedule::default();
         loop {
             sleep(Duration::from_millis(500)).await;
@@ -842,11 +845,16 @@ impl OnionService {
                     continue;
                 }
             }
-            // Publish when every introduction point is up, or after a grace period with at
-            // least one, so a single slow relay cannot keep the service dark.
+            // Every point lost after a publish (the network went): the grace starts again when
+            // they come back, so the first to return is not published on its own and then
+            // again with each of the others.
+            if ready == 0 && last.is_some() {
+                grace_from = Instant::now();
+                grace = PUBLISH_GRACE_AFTER_LOSS;
+            }
             let due = last.is_none_or(|t| t.elapsed() > REPUBLISH_EVERY);
-            let enough = ready == self.config.intro_points
-                || (ready > 0 && started.elapsed() > Duration::from_secs(45));
+            let enough =
+                enough_to_publish(ready, self.config.intro_points, grace_from.elapsed(), grace);
             if enough && (dirty || due) {
                 // Give a just-changed set a moment to settle so one upload covers it.
                 sleep(Duration::from_secs(2)).await;
@@ -1561,6 +1569,17 @@ const INTRO_HEALTHY: Duration = Duration::from_secs(2 << INTRO_BACKOFF_MAX);
 /// used to be on an `Ok` that the introduction loop never returns, so after five losses a
 /// slot waited 64 s before every rebuild for the rest of the node's life, every recovery
 /// from a lost network included.
+/// How long after the service starts it publishes with fewer than all its introduction points.
+const PUBLISH_GRACE: Duration = Duration::from_secs(45);
+/// The same after every point was lost, counted from when they start coming back.
+const PUBLISH_GRACE_AFTER_LOSS: Duration = Duration::from_secs(10);
+
+/// Publish when every introduction point is up, or once the grace is over with at least one,
+/// so a single slow relay cannot keep the service dark.
+fn enough_to_publish(ready: usize, wanted: usize, in_grace_for: Duration, grace: Duration) -> bool {
+    ready == wanted || (ready > 0 && in_grace_for > grace)
+}
+
 fn next_intro_attempt(attempt: u32, held: Option<Duration>) -> u32 {
     if held.is_some_and(|h| h >= INTRO_HEALTHY) {
         1
@@ -2221,6 +2240,22 @@ mod tests {
     /// transport or on its own).
     fn intro_lost(svc: &OnionService, slot: usize) {
         svc.state.borrow_mut().intros[slot] = None;
+    }
+
+    /// With every point up the service publishes at once; with fewer, once the grace is
+    /// over. The grace starts again after a loss, so the run loop, which resets it while no
+    /// point is up after a publish, does not publish the first point back alone.
+    #[test]
+    fn a_partial_set_is_published_only_after_the_grace() {
+        let s = Duration::from_secs;
+        assert!(enough_to_publish(3, 3, s(0), PUBLISH_GRACE));
+        assert!(!enough_to_publish(1, 3, s(44), PUBLISH_GRACE));
+        assert!(enough_to_publish(1, 3, s(46), PUBLISH_GRACE));
+        assert!(!enough_to_publish(0, 3, s(500), PUBLISH_GRACE));
+        // After a loss: the first point back 2 s after the network waits for the others.
+        assert!(!enough_to_publish(1, 3, s(2), PUBLISH_GRACE_AFTER_LOSS));
+        assert!(enough_to_publish(1, 3, s(11), PUBLISH_GRACE_AFTER_LOSS));
+        assert!(enough_to_publish(3, 3, s(4), PUBLISH_GRACE_AFTER_LOSS));
     }
 
     /// What the introduction task does when an attempt ends: a point that held for
