@@ -201,9 +201,17 @@ benchmarks of the verifier.
   and one the consensus no longer lists is given up once its link is down. A refresh whose
   circuit through the guard fails goes through a directory mirror instead (one such attempt
   blocks the loop for 16 s at most too, and the next goes on to other mirrors), so a guard that
-  refuses CREATE2 cannot keep the node from the consensus that would fix it. A search blocks the loop
+  refuses CREATE2 (one whose onion key rotated) cannot keep the node from the consensus that
+  would fix it. A mirror's link takes about 25 KB beside the guard's, so a refresh takes that
+  way only after two in a row failed through the guard, while no tunnel is open, and when the
+  heap holds the link on top of what the refresh needs, the large inflater given back first. A search blocks the loop
   for 16 s at most, the TLS and link handshakes included (a relay that accepts and then says
-  nothing no longer holds each handshake for its own 20 s), and one that found no guard is not repeated for 10 s. A network that goes
+  nothing no longer holds each handshake for its own 20 s), and one that found no guard is not repeated for 10 s. A bootstrap makes 16 attempts
+  at most, and a search or a bootstrap stops at once when a connect says the station has no
+  network (unreachable, no address) rather than that a relay is down. All told, one pass of the
+  loop can block for a guard search, a bootstrap and a reconnect, 16 + 16 + 23 = 55 s, and on
+  top of that for the 20 s an established link may wait for the rest of a TLS record (see
+  above). A network that goes
   away behind a station that stays associated is another matter, and TCP takes minutes to
   notice that: a CREATE2 that the guard does not answer while nothing at all arrives on its
   link drops that link. (From pull request #1 on the fork, which measured on a board: Wi-Fi

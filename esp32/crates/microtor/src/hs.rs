@@ -1562,12 +1562,6 @@ const INTRO_BACKOFF_MAX: u32 = 5;
 /// the circuit never has it rebuilt more often than a fully backed-off slot would.
 const INTRO_HEALTHY: Duration = Duration::from_secs(2 << INTRO_BACKOFF_MAX);
 
-/// The backoff step after an introduction point is lost or fails to come up. `held`: how long
-/// it had been established, `None` if it never was. One that held for [`INTRO_HEALTHY`]
-/// counts as the first failure since boot; anything shorter as one more in a row. The reset
-/// used to be on an `Ok` that the introduction loop never returns, so after five losses a
-/// slot waited 64 s before every rebuild for the rest of the node's life, every recovery
-/// from a lost network included.
 /// How long after the service starts it publishes with fewer than all its introduction points.
 const PUBLISH_GRACE: Duration = Duration::from_secs(45);
 /// The same after every point was lost, counted from when they start coming back.
@@ -1617,6 +1611,12 @@ fn enough_to_publish(ready: usize, wanted: usize, in_grace_for: Duration, grace:
     ready == wanted || (ready > 0 && in_grace_for > grace)
 }
 
+/// The backoff step after an introduction point is lost or fails to come up. `held`: how long
+/// it had been established, `None` if it never was. One that held for [`INTRO_HEALTHY`]
+/// counts as the first failure since boot; anything shorter as one more in a row. The reset
+/// used to be on an `Ok` that the introduction loop never returns, so after five losses a
+/// slot waited 64 s before every rebuild for the rest of the node's life, every recovery
+/// from a lost network included.
 fn next_intro_attempt(attempt: u32, held: Option<Duration>) -> u32 {
     if held.is_some_and(|h| h >= INTRO_HEALTHY) {
         1
