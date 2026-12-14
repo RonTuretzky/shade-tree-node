@@ -367,20 +367,34 @@ impl Link {
         let outbox = Rc::new(RefCell::new(Outbox::new()?));
         let stream = TcpStream::connect_timeout(&SocketAddr::V4(peer), timeout.min(left))?;
         let mut link = Self::assemble(peer, stream, read_buf, write_buf, outbox)?;
-        link.setup_deadline.set(Some(deadline));
-        let config = TlsConfig::new();
-        link.tls
-            .open(TlsContext::new(
-                &config,
-                UnsecureProvider::new::<Aes128GcmSha256>(SysRng),
-            ))
-            .map_err(|e| {
-                log::debug!("tls open to {peer} failed: {e:?}");
-                Error::Tls
-            })?;
-        link.handshake()?;
-        link.setup_deadline.set(None);
+        link.set_up_by(deadline, |link| {
+            let config = TlsConfig::new();
+            link.tls
+                .open(TlsContext::new(
+                    &config,
+                    UnsecureProvider::new::<Aes128GcmSha256>(SysRng),
+                ))
+                .map_err(|e| {
+                    log::debug!("tls open to {peer} failed: {e:?}");
+                    Error::Tls
+                })?;
+            link.handshake()
+        })?;
         Ok(link)
+    }
+
+    /// Run `setup` (the TLS and link handshakes) with every read bounded by `deadline`, and
+    /// lift that bound once it is done: an established link waits for the rest of a record
+    /// as long as it always has, whenever that is.
+    fn set_up_by(
+        &mut self,
+        deadline: Instant,
+        setup: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        self.setup_deadline.set(Some(deadline));
+        setup(self)?;
+        self.setup_deadline.set(None);
+        Ok(())
     }
 
     /// A link over `stream` with the buffers given, before any handshake.
@@ -647,6 +661,45 @@ mod tests {
             setup_deadline: Rc::new(std::cell::Cell::new(None)),
         };
         (sock, far)
+    }
+
+    /// Once set up, a link's reads no longer stop at the setup deadline: a record whose rest
+    /// comes after a pause longer than the deadline, read after the deadline has passed, is
+    /// read whole.
+    #[test]
+    fn an_established_link_reads_past_its_setup_deadline() {
+        use embedded_io::Read as _;
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let SocketAddr::V4(peer) = listener.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let near = TcpStream::connect(peer).unwrap();
+        let (mut far, _) = listener.accept().unwrap();
+        let buf = |n: usize| vec![0u8; n].into_boxed_slice();
+        let outbox = Rc::new(RefCell::new(Outbox::new().unwrap()));
+        let mut link =
+            Link::assemble(peer, near, buf(TLS_READ_BUF), buf(TLS_WRITE_BUF), outbox).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        link.set_up_by(deadline, |_| Ok(())).unwrap();
+        // The socket under the TLS layer, as the link's reads see it.
+        let mut sock = Sock {
+            stream: link.stream.clone(),
+            outbox: link.outbox.clone(),
+            setup_deadline: link.setup_deadline.clone(),
+        };
+        far.write_all(&[1]).unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            far.write_all(&[2]).unwrap();
+            far
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(Instant::now() > deadline);
+        let mut record = [0u8; 2];
+        sock.read_exact(&mut record).unwrap();
+        assert_eq!(record, [1, 2]);
+        drop(writer.join().unwrap());
     }
 
     #[test]

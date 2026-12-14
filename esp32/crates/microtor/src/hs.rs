@@ -774,10 +774,7 @@ impl OnionService {
             let svc = self.clone();
             spawn(async move { svc.intro_task(slot).await });
         }
-        // When the grace for publishing with fewer than every introduction point began, and
-        // how long it is (see [`enough_to_publish`]).
-        let mut grace_from = Instant::now();
-        let mut grace = PUBLISH_GRACE;
+        let mut grace = PublishGrace::new(Instant::now());
         let mut schedule = RefreshSchedule::default();
         loop {
             sleep(Duration::from_millis(500)).await;
@@ -858,16 +855,9 @@ impl OnionService {
                     continue;
                 }
             }
-            // Every point lost after a publish (the network went): the grace starts again when
-            // they come back, so the first to return is not published on its own and then
-            // again with each of the others.
-            if ready == 0 && last.is_some() {
-                grace_from = Instant::now();
-                grace = PUBLISH_GRACE_AFTER_LOSS;
-            }
+            grace.note(ready, last.is_some(), Instant::now());
             let due = last.is_none_or(|t| t.elapsed() > REPUBLISH_EVERY);
-            let enough =
-                enough_to_publish(ready, self.config.intro_points, grace_from.elapsed(), grace);
+            let enough = grace.enough(ready, self.config.intro_points, Instant::now());
             if enough && (dirty || due) {
                 // Give a just-changed set a moment to settle so one upload covers it.
                 sleep(Duration::from_secs(2)).await;
@@ -1583,6 +1573,44 @@ const PUBLISH_GRACE: Duration = Duration::from_secs(45);
 /// The same after every point was lost, counted from when they start coming back.
 const PUBLISH_GRACE_AFTER_LOSS: Duration = Duration::from_secs(10);
 
+/// The grace for publishing with fewer than every introduction point: when it began, and how
+/// long it is.
+struct PublishGrace {
+    from: Instant,
+    length: Duration,
+}
+
+impl PublishGrace {
+    /// From the service's start, [`PUBLISH_GRACE`] long.
+    fn new(now: Instant) -> Self {
+        Self {
+            from: now,
+            length: PUBLISH_GRACE,
+        }
+    }
+
+    /// The run loop's look at the set: `ready` points up, `published` once already. Every
+    /// point lost after a publish (the network went): the grace starts again, shorter, when
+    /// they come back, so the first to return is not published on its own and then again
+    /// with each of the others.
+    fn note(&mut self, ready: usize, published: bool, now: Instant) {
+        if ready == 0 && published {
+            self.from = now;
+            self.length = PUBLISH_GRACE_AFTER_LOSS;
+        }
+    }
+
+    /// Whether `ready` of `wanted` points are enough to publish now.
+    fn enough(&self, ready: usize, wanted: usize, now: Instant) -> bool {
+        enough_to_publish(
+            ready,
+            wanted,
+            now.saturating_duration_since(self.from),
+            self.length,
+        )
+    }
+}
+
 /// Publish when every introduction point is up, or once the grace is over with at least one,
 /// so a single slow relay cannot keep the service dark.
 fn enough_to_publish(ready: usize, wanted: usize, in_grace_for: Duration, grace: Duration) -> bool {
@@ -2278,6 +2306,26 @@ mod tests {
         assert!(!enough_to_publish(1, 3, s(2), PUBLISH_GRACE_AFTER_LOSS));
         assert!(enough_to_publish(1, 3, s(11), PUBLISH_GRACE_AFTER_LOSS));
         assert!(enough_to_publish(3, 3, s(4), PUBLISH_GRACE_AFTER_LOSS));
+    }
+
+    /// The run loop's grace: from the start at boot, whatever the set does before a publish;
+    /// started again, shorter, when every point is lost after one.
+    #[test]
+    fn the_publish_grace_starts_again_after_every_point_was_lost() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut grace = PublishGrace::new(t0);
+        grace.note(0, false, at(5));
+        grace.note(1, false, at(6));
+        assert!(!grace.enough(1, 3, at(44)), "boot: 45 s from the start");
+        assert!(grace.enough(1, 3, at(46)));
+        // Published, then every point lost at 600 s; the first back at 602 s.
+        grace.note(0, true, at(600));
+        grace.note(1, true, at(602));
+        assert!(!grace.enough(1, 3, at(602)), "the first back waits");
+        assert!(!grace.enough(2, 3, at(609)));
+        assert!(grace.enough(3, 3, at(605)));
+        assert!(grace.enough(1, 3, at(611)));
     }
 
     /// What the introduction task does when an attempt ends: a point that held for

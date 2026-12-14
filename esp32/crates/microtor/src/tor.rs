@@ -622,17 +622,26 @@ impl Tor {
         };
         let mut inner = self.inner.borrow_mut();
         inner.scratch = Some(scratch);
+        drop(inner);
         let (netdir, queries) = result?;
-        inner.netdir = Some(Rc::new(netdir));
-        // The candidates may have changed: the next search starts at the head again.
-        inner.guard_cursor = 0;
-        inner.ring = queries
+        let ring = queries
             .iter()
             .map(|q| (q.target, q.relays().cloned().collect()))
             .collect();
-        drop(inner);
-        self.sync_guard();
+        self.install(netdir, ring);
         Ok(())
+    }
+
+    /// Put a new consensus in place, with the answers to its ring queries.
+    fn install(&self, netdir: NetDir, ring: Vec<([u8; 32], Vec<RelayInfo>)>) {
+        {
+            let mut inner = self.inner.borrow_mut();
+            inner.netdir = Some(Rc::new(netdir));
+            inner.ring = ring;
+            // The candidates may have changed: the next search starts at the head again.
+            inner.guard_cursor = 0;
+        }
+        self.sync_guard();
     }
 
     /// A one-hop circuit to the guard, for directory requests.
@@ -827,7 +836,12 @@ mod tests {
 
     fn tor_with_guards(guards: Vec<RelayInfo>) -> Tor {
         let tor = Tor::new(Box::<crate::netdir::MemScratch>::default(), [1; 32]);
-        tor.inner.borrow_mut().netdir = Some(Rc::new(NetDir {
+        tor.inner.borrow_mut().netdir = Some(Rc::new(netdir_with(guards)));
+        tor
+    }
+
+    fn netdir_with(guards: Vec<RelayInfo>) -> NetDir {
+        NetDir {
             meta: ConsensusMeta::default(),
             guards,
             pool: Vec::new(),
@@ -835,8 +849,7 @@ mod tests {
             fetched: Instant::now(),
             wire_bytes: 0,
             consensus_bytes: 0,
-        }));
-        tor
+        }
     }
 
     /// A local port nothing listens on: a connect to it is refused at once.
@@ -1079,6 +1092,26 @@ mod tests {
         list_guards(&tor, vec![rotated.clone(), local(1)]);
         tor.sync_guard();
         assert_eq!(tor.guard_alive(), Some((link, rotated)));
+    }
+
+    /// Installing a new consensus starts the next search at the head of the candidates, and
+    /// takes the guard in use's details from it.
+    #[test]
+    fn a_new_consensus_resets_the_cursor_and_updates_the_guard_in_use() {
+        let tor = tor_with_guards(vec![local(9), local(1), local(2)]);
+        let (reached, _) = search(&tor, &[]);
+        assert_eq!(reached, Some(9));
+        tor.inner.borrow_mut().guard_cursor = 1;
+        let rotated = RelayInfo {
+            ntor_key: [7; 32],
+            ..local(9)
+        };
+        tor.install(
+            netdir_with(vec![rotated.clone(), local(1), local(2)]),
+            Vec::new(),
+        );
+        assert_eq!(tor.inner.borrow().guard_cursor, 0);
+        assert_eq!(tor.guard_alive().map(|(_, g)| g), Some(rotated));
     }
 
     /// A guard the consensus no longer lists is kept while its link works, and given up once

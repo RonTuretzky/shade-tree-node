@@ -90,6 +90,13 @@ mod tests {
         assert!(took >= ms(120) && took < ms(170), "{took:?}");
         assert!(looks >= 3);
 
+        // A slice longer than what is left: the wait still ends at the deadline.
+        let started = Instant::now();
+        let got = wait_until(started + ms(100), Duration::from_secs(2), || Check::Pending);
+        let took = started.elapsed();
+        assert_eq!(got, Check::Pending);
+        assert!(took >= ms(100) && took < ms(600), "{took:?}");
+
         // Failed on the third look: no waiting for the rest.
         let started = Instant::now();
         let mut looks = 0;
