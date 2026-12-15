@@ -30,12 +30,16 @@ pub fn std_spawn(name: &'static str, stack: usize, job: Job) -> Result<(), Strin
 /// The one result of a job, handed from its thread to whoever waits for it.
 ///
 /// Not `std::sync::mpsc`: a channel's state there is made of 64-byte-aligned parts
-/// (`CachePadded`), and a function that holds an over-aligned value has its stack realigned.
-/// For Xtensa, LLVM does that by moving the stack pointer after `entry` without `MOVSP`, which
-/// the windowed ABI forbids: the window-overflow handler then reads the caller's stack pointer
-/// from the wrong place and writes saved registers over another frame's. On the ESP32-S3 that
-/// overwrote return addresses on the event loop's task (a `Double exception` within minutes,
-/// with any future that made a channel). Nothing here is aligned to more than a word.
+/// (`CachePadded`), and a function that holds a value aligned past 32 bytes has its stack
+/// realigned. For Xtensa, LLVM does that by rounding the stack pointer after `entry` with
+/// plain arithmetic instead of `MOVSP` (espressif/llvm-project#140, esp-rs/rust#284). The
+/// windowed ABI finds a caller's saved registers through the stack pointer, so if they are
+/// spilled between `entry` and that addition (an interrupt there is enough) they are read back
+/// from the wrong place and the caller returns to garbage. With a channel made in a future
+/// that is polled on every turn of the event loop, the ESP32-S3 reset with
+/// `Double exception` within minutes. Nothing here is aligned to more than a word, which
+/// [`oneshot`] checks for the target at compile time; `firmware/tools/check_stack_realign.py`
+/// checks the built image for the same thing from any other source.
 struct Slot<T> {
     state: Mutex<State<T>>,
     changed: Condvar,
@@ -83,6 +87,9 @@ impl<T> Drop for Sender<T> {
 
 /// A slot for one result: the [`Sender`] goes to the job, the [`Pending`] stays.
 pub fn oneshot<T>() -> (Sender<T>, Pending<T>) {
+    // The target's layout, for every `T` this is used with (see [`Slot`]). LLVM realigns
+    // above 32; the stack itself is aligned to 16.
+    const { assert!(core::mem::align_of::<Slot<T>>() <= 16) };
     let slot = Arc::new(Slot {
         state: Mutex::new(State::Waiting),
         changed: Condvar::new(),
@@ -224,15 +231,6 @@ mod tests {
         });
         assert!(rx.wait_blocking().is_err());
         dropper.join().unwrap();
-    }
-
-    /// Nothing in the slot is aligned to more than a word (see [`oneshot`]): an over-aligned
-    /// value on the event loop's stack is what broke the ESP32-S3 build.
-    #[test]
-    fn the_oneshot_needs_no_stack_realignment() {
-        assert!(core::mem::align_of::<Slot<Result<bool, String>>>() <= 8);
-        assert!(core::mem::align_of::<Pending<Result<bool, String>>>() <= 8);
-        assert!(core::mem::align_of::<Sender<Result<bool, String>>>() <= 8);
     }
 
     #[test]

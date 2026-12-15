@@ -1,0 +1,7 @@
+# std's channels hold 64-byte-aligned parts, and on Xtensa a function with such a value on its
+# stack is miscompiled (see crates/shadenode/src/worker.rs and
+# firmware/tools/check_stack_realign.py). Use shadenode::worker::oneshot.
+disallowed-methods = [
+    { path = "std::sync::mpsc::channel", reason = "miscompiled on Xtensa (stack realignment); use shadenode::worker::oneshot" },
+    { path = "std::sync::mpsc::sync_channel", reason = "miscompiled on Xtensa (stack realignment); use shadenode::worker::oneshot" },
+]

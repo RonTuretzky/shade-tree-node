@@ -321,6 +321,8 @@ fn flood(limits: Limits, circuits: usize) {
     let SocketAddr::V4(addr) = listener.local_addr().unwrap() else {
         unreachable!()
     };
+    // A test on the host: the channel is only a problem in code built for the board.
+    #[allow(clippy::disallowed_methods)]
     let (go_tx, go) = mpsc::channel();
     let signals = Arc::new(Signals {
         backed_up: AtomicBool::new(false),

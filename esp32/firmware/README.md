@@ -96,7 +96,8 @@ cargo build --release
 
 # flash: IDF-built bootloader + partitions.csv + app; NVS and scratch are left alone
 tools/flash.sh release
-# ... which runs:
+# ... which checks the ELF with tools/check_stack_realign.py (do the same before flashing any
+# other way), then runs:
 #   espflash flash --chip esp32 --port /dev/cu.usbserial-0001 --baud 460800 \
 #     --non-interactive --skip-update-check --flash-size 4mb --flash-mode dio --flash-freq 80mhz \
 #     --bootloader target/xtensa-esp32-espidf/release/bootloader.bin \
