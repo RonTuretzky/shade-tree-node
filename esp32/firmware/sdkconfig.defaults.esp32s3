@@ -21,3 +21,8 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
 CONFIG_ESP32S3_DATA_CACHE_64KB=y
 CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+
+# Panic at once (a "Stack canary watchpoint triggered" Guru Meditation naming the task) when a
+# task writes into the last 32 bytes of its stack, instead of corrupting whatever lies below.
+# Costs one of the two hardware data watchpoints (a debugger has the other).
+CONFIG_FREERTOS_WATCHPOINT_END_OF_STACK=y
