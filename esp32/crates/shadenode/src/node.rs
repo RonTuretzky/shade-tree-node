@@ -246,16 +246,15 @@ impl Node {
     pub fn new(service: OnionService, config: NodeConfig) -> Result<Self, String> {
         // Parsing the key checks its G2 points are in the subgroup (and for a key other than
         // the built-in one computes a pairing); that runs on a thread with the verifier's stack.
-        let (tx, key) = std::sync::mpsc::channel();
+        // Not `std::sync::mpsc` (see `worker::oneshot`).
+        let (tx, key) = crate::worker::oneshot();
         (config.spawn)(
             "vkey",
             config.verify_stack,
-            Box::new(move || {
-                let _ = tx.send(VerifyingKey::builtin());
-            }),
+            Box::new(move || tx.send(VerifyingKey::builtin())),
         )?;
         let key = Arc::new(
-            key.recv()
+            key.wait_blocking()
                 .map_err(|_| "verification key thread died".to_string())??,
         );
         let artifact_id = artifact_id_of("rln", BUILTIN_VKEY);

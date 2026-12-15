@@ -136,7 +136,8 @@ fn run() -> Result<()> {
     }
 
     println!(
-        "STACK main_free_min={} idle0_free_min={} idle1_free_min={}",
+        "STACK main={} main_free_min={} idle0_free_min={} idle1_free_min={}",
+        platform::stack_range_text(esp_idf_svc::sys::CONFIG_ESP_MAIN_TASK_STACK_SIZE as usize),
         platform::stack_high_water(),
         platform::idle_stack_high_water(0),
         platform::idle_stack_high_water(1),

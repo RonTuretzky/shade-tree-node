@@ -90,6 +90,16 @@ pub fn stack_high_water() -> usize {
     unsafe { sys::uxTaskGetStackHighWaterMark(core::ptr::null_mut()) as usize }
 }
 
+/// The calling task's stack as `0x<lowest>-0x<end>` and the current stack pointer, for the
+/// boot log: with these a crash dump's SP and EXCVADDR say at once whether a fault was on the
+/// main stack, how deep, or past its end.
+pub fn stack_range_text(size: usize) -> String {
+    let start = unsafe { sys::pxTaskGetStackStart(core::ptr::null_mut()) } as usize;
+    let here = 0u8;
+    let sp = core::ptr::addr_of!(here) as usize;
+    format!("0x{start:08x}-0x{:08x} sp=0x{sp:08x}", start + size)
+}
+
 /// Never-touched stack bytes of the idle task of `core`.
 pub fn idle_stack_high_water(core: i32) -> usize {
     unsafe {

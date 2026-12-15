@@ -57,6 +57,8 @@ src/bench.rs          verifier benchmark                         (feature "bench
 src/rln_verify.rs     vendored upstream verify.rs, MIT           (feature "bench")
 fixtures/             proof.json, envelope.json, gen/ (host generator)
 tools/flash.sh        flash a build (also the cargo runner)
+tools/check_stack_realign.py
+                      refuse an ELF in which a function realigns its stack (flash.sh runs it)
 tools/capture.py      reset the board and capture UART0 to a file
 tools/provision.py    store Wi-Fi credentials and node settings over the serial console
 ```

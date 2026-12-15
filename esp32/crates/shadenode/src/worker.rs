@@ -8,8 +8,7 @@
 //! the ESP32 firmware creates FreeRTOS tasks directly.
 
 use std::future::poll_fn;
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -28,19 +27,89 @@ pub fn std_spawn(name: &'static str, stack: usize, job: Job) -> Result<(), Strin
         .map_err(|e| format!("could not start the {name} thread: {e}"))
 }
 
+/// The one result of a job, handed from its thread to whoever waits for it.
+///
+/// Not `std::sync::mpsc`: a channel's state there is made of 64-byte-aligned parts
+/// (`CachePadded`), and a function that holds an over-aligned value has its stack realigned.
+/// For Xtensa, LLVM does that by moving the stack pointer after `entry` without `MOVSP`, which
+/// the windowed ABI forbids: the window-overflow handler then reads the caller's stack pointer
+/// from the wrong place and writes saved registers over another frame's. On the ESP32-S3 that
+/// overwrote return addresses on the event loop's task (a `Double exception` within minutes,
+/// with any future that made a channel). Nothing here is aligned to more than a word.
+struct Slot<T> {
+    state: Mutex<State<T>>,
+    changed: Condvar,
+}
+
+enum State<T> {
+    Waiting,
+    Ready(T),
+    /// The sender was dropped without sending, or the value was taken.
+    Gone,
+}
+
+impl<T> Slot<T> {
+    fn lock(&self) -> MutexGuard<'_, State<T>> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// The sending half of [`oneshot`]: a job's thread sends its result once. Dropped without
+/// sending (the job panicked, or never ran), the waiter is told the thread is gone.
+pub struct Sender<T> {
+    slot: Arc<Slot<T>>,
+}
+
+impl<T> Sender<T> {
+    pub fn send(self, value: T) {
+        *self.slot.lock() = State::Ready(value);
+        self.slot.changed.notify_all();
+        // `drop` finds the value in place and leaves it.
+    }
+}
+
+impl<T> Drop for Sender<T> {
+    fn drop(&mut self) {
+        let mut state = self.slot.lock();
+        if matches!(*state, State::Waiting) {
+            *state = State::Gone;
+            drop(state);
+            self.slot.changed.notify_all();
+        }
+    }
+}
+
+/// A slot for one result: the [`Sender`] goes to the job, the [`Pending`] stays.
+pub fn oneshot<T>() -> (Sender<T>, Pending<T>) {
+    let slot = Arc::new(Slot {
+        state: Mutex::new(State::Waiting),
+        changed: Condvar::new(),
+    });
+    (Sender { slot: slot.clone() }, Pending { slot })
+}
+
 /// The result of a job, to be polled or awaited.
 pub struct Pending<T> {
-    result: Receiver<T>,
+    slot: Arc<Slot<T>>,
 }
 
 impl<T> Pending<T> {
+    fn take(state: &mut State<T>) -> Option<Result<T, String>> {
+        match std::mem::replace(state, State::Gone) {
+            State::Ready(value) => Some(Ok(value)),
+            State::Gone => Some(Err("worker thread is gone".to_string())),
+            State::Waiting => {
+                *state = State::Waiting;
+                None
+            }
+        }
+    }
+
     /// `None` while the job is queued or running.
     pub fn poll(&self) -> Option<Result<T, String>> {
-        match self.result.try_recv() {
-            Ok(value) => Some(Ok(value)),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err("worker thread is gone".to_string())),
-        }
+        Self::take(&mut self.slot.lock())
     }
 
     /// Wait from a task without blocking the event loop.
@@ -54,9 +123,17 @@ impl<T> Pending<T> {
 
     /// Wait on the calling thread (start-up only).
     pub fn wait_blocking(self) -> Result<T, String> {
-        self.result
-            .recv()
-            .map_err(|_| "worker thread is gone".to_string())
+        let mut state = self.slot.lock();
+        loop {
+            if let Some(result) = Self::take(&mut state) {
+                return result;
+            }
+            state = self
+                .slot
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
     }
 }
 
@@ -79,7 +156,7 @@ pub async fn run_on_thread<T: Send + 'static>(
     let slot = Arc::new(Mutex::new(Some(work)));
     let deadline = Instant::now() + patience;
     loop {
-        let (tx, result) = channel();
+        let (tx, result) = oneshot();
         let job_slot = slot.clone();
         let started = spawn(
             name,
@@ -87,12 +164,12 @@ pub async fn run_on_thread<T: Send + 'static>(
             Box::new(move || {
                 let work = job_slot.lock().ok().and_then(|mut slot| slot.take());
                 if let Some(work) = work {
-                    let _ = tx.send(work());
+                    tx.send(work());
                 }
             }),
         );
         match started {
-            Ok(()) => return Pending { result }.wait().await,
+            Ok(()) => return result.wait().await,
             Err(e) if Instant::now() >= deadline => return Err(e),
             Err(_) => {
                 // Most likely the stack could not be allocated: ask for memory back, then
@@ -112,20 +189,51 @@ pub fn spawn_once<T: Send + 'static>(
     stack: usize,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<Pending<T>, String> {
-    let (tx, result) = channel();
-    spawn(
-        name,
-        stack,
-        Box::new(move || {
-            let _ = tx.send(work());
-        }),
-    )?;
-    Ok(Pending { result })
+    let (tx, result) = oneshot();
+    spawn(name, stack, Box::new(move || tx.send(work())))?;
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_oneshot_hands_over_one_value_or_says_its_sender_is_gone() {
+        let (tx, rx) = oneshot::<u32>();
+        assert!(rx.poll().is_none());
+        tx.send(7);
+        assert_eq!(rx.poll(), Some(Ok(7)));
+
+        let (tx, rx) = oneshot::<u32>();
+        drop(tx);
+        assert_eq!(rx.poll(), Some(Err("worker thread is gone".to_string())));
+
+        // Waiting on another thread wakes for the value, and for a sender that went away.
+        let (tx, rx) = oneshot::<u32>();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            tx.send(9);
+        });
+        assert_eq!(rx.wait_blocking(), Ok(9));
+        sender.join().unwrap();
+        let (tx, rx) = oneshot::<u32>();
+        let dropper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(tx);
+        });
+        assert!(rx.wait_blocking().is_err());
+        dropper.join().unwrap();
+    }
+
+    /// Nothing in the slot is aligned to more than a word (see [`oneshot`]): an over-aligned
+    /// value on the event loop's stack is what broke the ESP32-S3 build.
+    #[test]
+    fn the_oneshot_needs_no_stack_realignment() {
+        assert!(core::mem::align_of::<Slot<Result<bool, String>>>() <= 8);
+        assert!(core::mem::align_of::<Pending<Result<bool, String>>>() <= 8);
+        assert!(core::mem::align_of::<Sender<Result<bool, String>>>() <= 8);
+    }
 
     #[test]
     fn spawn_once_returns_the_result() {

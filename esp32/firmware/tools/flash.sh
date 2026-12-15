@@ -18,6 +18,10 @@
 # Writes the ESP-IDF bootloader that the build produced (so it matches sdkconfig.defaults),
 # our partition table and the application. Nothing else on the flash is touched: NVS and the
 # scratch partition keep their contents.
+#
+# Before anything is written, tools/check_stack_realign.py reads the ELF and refuses a build
+# in which a function realigns its stack (a miscompilation that corrupts stack frames; see
+# that file).
 set -eu
 cd "$(dirname "$0")/.."
 target="${1:-release}"
@@ -29,6 +33,7 @@ else
     out="target/xtensa-esp32-espidf/$target"
     elf="$out/shadenet-esp32"
 fi
+python3 tools/check_stack_realign.py "$elf" >&2 || { echo "flash.sh: nothing flashed" >&2; exit 2; }
 exec "${ESPFLASH:-espflash}" flash \
     --chip esp32 \
     --port "${PORT:-/dev/cu.usbserial-0001}" \
